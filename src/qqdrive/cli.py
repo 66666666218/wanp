@@ -83,15 +83,61 @@ async def _boards(guild_id: str) -> int:
     return 0
 
 
-async def _collect(guild_id: str, pages: int, get_type: int) -> int:
+async def _collect(guild_id: str, pages: int, get_type: int, all_channels: bool = False) -> int:
     app = build_app()
+    targets: list[str] = []
     try:
-        run = await app.collector.collect_guild(guild_id, pages=pages, get_type=get_type)
+        if all_channels:
+            targets = [c.guild_id for c in app.store.list_channels(enabled_only=True)]
+            if not targets:
+                _err("[跳过] 本地没有已登记的频道，先跑 `qqdrive search <关键词>`")
+                return 1
+            _err(f"[批量] 共 {len(targets)} 个频道，每频道最多 {pages} 页")
+        else:
+            targets = [guild_id]
+
+        total = {"channels": 0, "feeds_new": 0, "list_requests": 0,
+                 "detail_requests": 0, "rate_limited": 0, "errors": 0}
+        for i, gid in enumerate(targets, 1):
+            try:
+                run = await app.collector.collect_guild(gid, pages=pages, get_type=get_type)
+            except QQDriveError as exc:
+                total["errors"] += 1
+                _err(f"  [{i}/{len(targets)}] {gid} 失败: {type(exc).__name__}: {exc}")
+                continue
+            s = run.summary()
+            total["channels"] += 1
+            for k in ("feeds_new", "list_requests", "detail_requests", "rate_limited"):
+                total[k] += s.get(k, 0)
+            total["errors"] += len(s.get("errors") or [])
+            name = (app.store.get_channel(gid).name if app.store.get_channel(gid) else gid)
+            _err(f"  [{i}/{len(targets)}] {name}: +{s['feeds_new']} 条 "
+                 f"(请求{s['list_requests']+s['detail_requests']} 限流{s['rate_limited']})")
+            # 一个频道限流了，就别继续硬冲其余频道
+            if s.get("rate_limited"):
+                _err("  [中止] 已触发限流，停止后续频道采集")
+                break
     finally:
         await app.client.aclose()
         app.store.close()
-    _err(f"[成功] {json.dumps(run.summary(), ensure_ascii=False)}")
+
+    _err(f"[完成] {json.dumps(total, ensure_ascii=False)}")
+    probe = _rate_probe_after()
+    if probe:
+        _err(f"[配额] {json.dumps(probe, ensure_ascii=False)}")
     return 0
+
+
+def _rate_probe_after(hours: int = 1) -> dict[str, Any] | None:
+    """采集完顺手看一眼配额（用采集运行记录反推）。"""
+    try:
+        app = build_app(need_sign_service=False)
+        try:
+            return app.store.rate_probe(hours=hours)
+        finally:
+            app.store.close()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 async def _resolve(guild_id: str, limit: int) -> int:
@@ -208,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("guild_id")
 
     s = sub.add_parser("collect", help="采集频道帖子")
-    s.add_argument("guild_id")
+    s.add_argument("guild_id", nargs="?", default="", help="频道 ID；用 --all 则省略")
+    s.add_argument("--all", action="store_true", help="采集本地全部已登记频道")
     s.add_argument("--pages", type=int, default=3)
     s.add_argument("--get-type", type=int, default=2, choices=(1, 2))
 
@@ -246,7 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "boards":
         return asyncio.run(_boards(a.guild_id))
     if a.cmd == "collect":
-        return asyncio.run(_collect(a.guild_id, a.pages, a.get_type))
+        if not a.guild_id and not a.all:
+            p.error("collect 需要 guild_id，或用 --all")
+        return asyncio.run(_collect(a.guild_id, a.pages, a.get_type, a.all))
     if a.cmd == "resolve":
         return asyncio.run(_resolve(a.guild_id, a.limit))
     if a.cmd == "links":

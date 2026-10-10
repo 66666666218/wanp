@@ -57,8 +57,11 @@ class ChannelConfig:
     #: CLI 可执行文件路径；为空时按平台自动探测
     cli_bin: str = field(default_factory=lambda: _env_str("CLI_BIN", ""))
 
-    #: 全局 QPS 上限（令牌桶）
-    qps: float = field(default_factory=lambda: _env_float("RATE_LIMIT_QPS", 1.0))
+    #: 全局 QPS 上限（令牌桶）。
+    #: ⚠️ **实测校准值（2026-10-11）**：平台限的是**滚动窗口配额**（约 25-30 次/分钟），
+    #: 不是纯 QPS。持续 2.0 QPS 在第 13 次即触发 `153`；0.5 QPS 在第 17 次触发；
+    #: 而 ≈0.29 QPS（139 次批量采集）零限流。故可持续速率约 **0.4 QPS**。
+    qps: float = field(default_factory=lambda: _env_float("RATE_LIMIT_QPS", 0.4))
 
     #: 命中 153 后是否退避重试
     retry_on_153: bool = field(
