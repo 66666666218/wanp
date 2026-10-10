@@ -29,7 +29,11 @@ from ctypes import wintypes
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
 # 凭据条目筛选关键字（小写匹配 TargetName / UserName）
-MATCH_KEYWORDS = ("qqcli", "tencent-channel", "tencent_channel", "channel-cli", "qqdrive")
+# 实测条目名为 "qq-cli:token"（用户名 "token"），另有一条 "qq-cli:device-id"
+MATCH_KEYWORDS = ("qq-cli", "qqcli", "tencent-channel", "tencent_channel", "channel-cli")
+
+#: 明确排除的非 Token 条目（同一命名空间下的其他凭据）
+EXCLUDE_KEYWORDS = ("device-id",)
 
 CRED_TYPE_GENERIC = 1
 
@@ -72,9 +76,11 @@ def enumerate_credentials() -> list[CREDENTIALW]:
 
 
 def pick(creds: list[CREDENTIALW]) -> CREDENTIALW | None:
-    """挑出腾讯频道 CLI 的凭据条目。"""
+    """挑出腾讯频道 CLI 的 Token 条目。"""
     for c in creds:
         hay = f"{c.TargetName or ''} {c.UserName or ''}".lower()
+        if any(k in hay for k in EXCLUDE_KEYWORDS):
+            continue
         if any(k in hay for k in MATCH_KEYWORDS):
             return c
     return None
@@ -112,6 +118,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="导出腾讯频道 CLI 的 Token 到本地文件")
     ap.add_argument("--out", default=os.path.expanduser("~/.qqdrive/token"))
     ap.add_argument("--list-only", action="store_true", help="只列出凭据名称，不读取内容")
+    ap.add_argument("--all", action="store_true",
+                    help="配合 --list-only：列出全部条目（默认只列匹配项）")
     args = ap.parse_args()
 
     try:
@@ -123,7 +131,11 @@ def main() -> int:
     print(f"[信息] 凭据管理器中共有 {len(creds)} 条通用凭据")
 
     if args.list_only:
-        for c in creds:
+        # 默认只展示疑似相关的条目，避免把无关凭据刷屏
+        shown = creds if args.all else [c for c in creds if pick([c])]
+        if not shown:
+            print("[信息] 未匹配到腾讯频道 CLI 的条目；可用 --all 查看全部名称")
+        for c in shown:
             print(f"  - 名称: {c.TargetName!r}   用户名: {c.UserName!r}")
         return 0
 
