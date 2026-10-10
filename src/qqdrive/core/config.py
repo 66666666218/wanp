@@ -1,0 +1,115 @@
+"""配置。
+
+所有可调项集中在此，禁止在业务代码里散落魔法数字。
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# MCP 网关端点（腾讯频道官方 CLI 底层使用的接口）
+DEFAULT_MCP_ENDPOINT = "https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp"
+
+# Windows 上 npm 全局安装的 CLI 二进制（实测路径结构）
+_WIN_BIN_CANDIDATES = (
+    Path("D:/nodejs/node_global/node_modules/tencent-channel-cli/node_modules/")
+    / "tencent-channel-cli-win32-x64/bin/tencent-channel-cli.exe",
+)
+
+
+def _env_str(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelConfig:
+    """通道层配置。"""
+
+    #: 传输方式：mcp（纯协议，主）/ cli（子进程，降级）
+    transport: str = field(default_factory=lambda: _env_str("CHANNEL_TRANSPORT", "mcp"))
+
+    mcp_endpoint: str = field(
+        default_factory=lambda: _env_str("MCP_ENDPOINT", DEFAULT_MCP_ENDPOINT)
+    )
+
+    #: CLI 可执行文件路径；为空时按平台自动探测
+    cli_bin: str = field(default_factory=lambda: _env_str("CLI_BIN", ""))
+
+    #: 全局 QPS 上限（令牌桶）
+    qps: float = field(default_factory=lambda: _env_float("RATE_LIMIT_QPS", 1.0))
+
+    #: 命中 153 后是否退避重试
+    retry_on_153: bool = field(
+        default_factory=lambda: _env_str("RETRY_ON_153", "true").lower() == "true"
+    )
+    retry_153_sleep_s: int = field(
+        default_factory=lambda: _env_int("RETRY_153_SLEEP_S", 70)
+    )
+
+    http_timeout_s: float = field(default_factory=lambda: _env_float("HTTP_TIMEOUT_S", 30.0))
+
+    #: Token 来源：env | file | none（none 表示交给 CLI 自己管理鉴权）
+    token_source: str = field(default_factory=lambda: _env_str("TOKEN_SOURCE", "file"))
+    token_env_var: str = field(default_factory=lambda: _env_str("TOKEN_ENV_VAR", "QQDRIVE_TOKEN"))
+    token_file: Path = field(
+        default_factory=lambda: Path(
+            os.path.expanduser(_env_str("TOKEN_FILE", "~/.qqcli/.env"))
+        )
+    )
+
+    def resolve_cli_bin(self) -> str:
+        """解析 CLI 可执行文件路径。
+
+        Windows 上直接指向平台二进制，避免 .cmd/.ps1 在无交互环境下卡死。
+        """
+        if self.cli_bin:
+            return self.cli_bin
+        for cand in _WIN_BIN_CANDIDATES:
+            if cand.exists():
+                return str(cand)
+        return "tencent-channel-cli"
+
+
+@dataclass(frozen=True, slots=True)
+class CollectConfig:
+    """采集配置。"""
+
+    page_size: int = field(default_factory=lambda: _env_int("COLLECT_PAGE_SIZE", 20))
+    max_pages: int = field(default_factory=lambda: _env_int("COLLECT_MAX_PAGES", 50))
+    #: 详情补全比例（0~1），控制配额消耗
+    detail_sample_ratio: float = field(
+        default_factory=lambda: _env_float("DETAIL_SAMPLE_RATIO", 0.3)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class AppConfig:
+    channel: ChannelConfig = field(default_factory=ChannelConfig)
+    collect: CollectConfig = field(default_factory=CollectConfig)
+
+
+def load_config() -> AppConfig:
+    """从环境变量装载配置。"""
+    return AppConfig()

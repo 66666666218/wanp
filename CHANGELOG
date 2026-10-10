@@ -8,6 +8,7 @@ Type 取值：`FEAT` 新功能 / `FIX` 修复 / `REFACTOR` 重构 / `DOCS` 文�
 
 ---
 
+- [2026-10-11 01:20] FEAT: M1 通道层落地——新增 qqdrive Python 包：通道抽象（MCPClient/CliClient 双实现）、TokenProvider、令牌桶+153 退避、命令注册表、领域异常；实测确认链接 href 存在于原始响应 `feed.contents.contents[].urlContent.url`，被 CLI 主动「不透传」丢弃；19 个单测通过，CLI 通道端到端冒烟通过 (Files: pyproject.toml, .env.example, src/qqdrive/**, tests/test_channels.py, CHANGELOG)
 - [2026-10-11 00:55] FEAT: 打通腾讯频道真实采集链路——完成扫码登录（Token 落系统密钥链）、验证「未加入频道即可采集公开频道」、采集 2 频道 120 条帖子 + 24 条详情并产出第一轮分析报告；修正协议文档中 MCP 实参为 camelCase（guildId/getType/sortOption）；新增链接承载方式（口令/内联/汉字混淆）的实测结论 (Files: doc/采集分析报告-第一轮.md, doc/技术侦察-腾讯频道CLI.md, doc/开发文档.md, CHANGELOG)
 - [2026-10-11 00:20] REFACTOR: 架构基座切换——废弃 QQ 开放平台机器人方案，改用腾讯频道官方 CLI/MCP 协议（本人账号，无需机器人）；一期范围收敛为「采集 + 发帖模式分析」，以 Agent 形式承载；新增协议侦察笔记与 64 条命令全表 (Files: doc/技术侦察-腾讯频道CLI.md, doc/开发文档.md, doc/API.md, doc/参考项目调研.md, README.md, CHANGELOG)
 - [2026-10-10 23:58] DOCS: 立项。完成 QQ频道网盘资源采集与自动发帖系统的开发文档、GitHub 开源项目调研报告、API 文档，并初始化 Git 仓库 (Files: doc/开发文档.md, doc/参考项目调研.md, doc/API.md, CHANGELOG, README.md, .gitignore)
