@@ -17,6 +17,7 @@ from qqdrive.analyzer.kouling import (
     classify,
     extract_resource_name,
     KEY_NUMBER_HEX,
+    KoulingResult,
     QuarkSignClient,
     KoulingError,
     find_candidates,
@@ -157,3 +158,27 @@ def test_extract_resource_name_none_for_empty():
 def test_extract_resource_name_from_lead_form():
     name = extract_resource_name("喜剧之王（2026）\n夸↓\n祄并另森二并闭里枫及次汢")
     assert name is not None and len(name) >= 2
+
+
+# --- 结果三态（2026-10-11 实测补充）---
+
+def test_result_defaults():
+    r = KoulingResult(ok=True, pwd_id="abc")
+    assert r.env_error is False
+    assert r.expired is False
+
+
+def test_expired_is_distinct_from_env_error():
+    """`success=True` 但无分享码 = 口令过期；与"签名服务没起"是两回事。"""
+    expired = KoulingResult(ok=False, expired=True, reason="服务端未给出分享码: success=True")
+    env = KoulingResult(ok=False, env_error=True, reason="签名服务不可用")
+    assert expired.expired and not expired.env_error
+    assert env.env_error and not env.expired
+
+
+def test_classify_covers_all_real_shapes():
+    """实测中出现的全部形态都要能被分类。"""
+    assert classify("/~4e553bMP5e~:/") == KIND_RESOLVED
+    assert classify("喜剧之王（2026） 夸↓ 祄并另森二并闭里枫及次汢") == KIND_CANDIDATE
+    assert classify("咐置外套的价格叩苓") == KIND_CANDIDATE
+    assert classify("《仙剑奇侠传1-3》｜ 仙侠传奇") == KIND_NOT_KOUling

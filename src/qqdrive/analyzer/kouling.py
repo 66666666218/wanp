@@ -20,6 +20,21 @@ redian 的实测结论：
 判据：把候选串粘进**夸克 App** 能否打开资源。因此本模块把中文形态标为
 **candidate（待验证）**，而不是直接当作可解析口令。
 
+## ✅ 2026-10-11 实测：**中文形态可以直接解析**
+
+签名服务起来后，本项目用真实样本实测（`doc/采集分析报告-第三轮-口令实测.md`）：
+
+* **带引导词的中文候选 17/17 全部解析成功**；
+* 端到端验证通过 —— 帖子标题与分享文件内容对应
+  （「喜剧之王」的口令 → 分享里是 `xjzw`）；
+* **`咐置…叩苓` 也能解析**，解出的是真实分享。
+
+⚠️ **订正 redian 的一条结论**：它写着"`咐置…叩苓` 是规避写法、机器解析不了"。
+那是它在**签名服务还没跑通时**的推断，不是实测 —— 复核时要注意旧结论的前提。
+
+因此本模块对中文形态的策略是：**标记为 candidate（识别），交给解析链去判定（解析）**，
+而不是预先假定它不可解。
+
 ## 解析链（需要本机签名服务）
 
 ```
@@ -120,6 +135,10 @@ class KoulingResult:
     #: True = **环境故障**（签名服务没起/网络失败），≠「这条没有口令」。
     #: 上层据此**不能**把线索判死，否则一次抖动会永久丢失它们。
     env_error: bool = False
+    #: True = 服务端收下了请求（`success=True`）但**没给出分享码**。
+    #: 实测最可能是**口令已过期**（夸克口令有时效）——
+    #: 这是独立的一态，不要与"解析失败"混为一谈。
+    expired: bool = False
 
 
 def find_candidates(text: str) -> list[KoulingCandidate]:
@@ -308,9 +327,11 @@ async def parse_candidate(
         pwd_id = m.group(1) if m else ""
         share_code = str(payload.get("shareCode") or payload.get("share_code") or "")
         ok = bool(resp.status_code == 200 and data.get("success") and pwd_id)
+        # `success=True` 但无 pwd_id —— 服务端收下了却没给分享码，实测多为口令过期
+        expired = bool(not ok and resp.status_code == 200 and data.get("success"))
 
         return KoulingResult(
-            ok=ok, pwd_id=pwd_id, share_code=share_code,
+            ok=ok, pwd_id=pwd_id, share_code=share_code, expired=expired,
             reason="" if ok else (f"服务端未给出分享码: HTTP {resp.status_code} "
                                   f"success={data.get('success')} code={data.get('code')}"),
         )

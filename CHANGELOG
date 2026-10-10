@@ -8,6 +8,7 @@ Type 取值：`FEAT` 新功能 / `FIX` 修复 / `REFACTOR` 重构 / `DOCS` 文�
 
 ---
 
+- [2026-10-11 03:50] FEAT: **口令端到端打通**——启动 redian 的本机 unidbg 签名服务（订正其 run.sh 的 Windows classpath 问题），实测：阳性对照通过（ground truth 与 ASCII 令牌解出同一 pwd_id）；**带引导词的中文候选 17/17 全部解析成功**；端到端验证帖题与分享文件对应（「喜剧之王」→ 文件 xjzw）；夸克分享 API 交叉验证（伪造串报 41006 分享不存在，我们的全部 code=0）；**推翻 redian「咐置…叩苓 机器解析不了」的结论**（那是其签名服务未跑通时的推断，非实测）；kouling 补 expired 态（success=True 但无分享码 = 口令过期）(Files: doc/采集分析报告-第三轮-口令实测.md, src/qqdrive/analyzer/kouling.py, tests/test_kouling.py, CHANGELOG)
 - [2026-10-11 03:15] FEAT: 深读 redian 项目并落地复用——新增 doc/复用-redian网盘能力.md（转存/识别/去重三条链路的可复用清单 + 70倍差异、静默失败等工程纪律）；kouling 补三态判定（resolved/candidate/not_a_kouling，识别≠解析）并锚定引导词收紧中文候选（真实语料误报 385→17，76% 正确判为非口令）；新增资源名兜底抽取（对口令解不出的场景，redian 实测此路命中 15/15）；81 项测试通过 (Files: doc/复用-redian网盘能力.md, src/qqdrive/analyzer/kouling.py, tests/test_kouling.py, CHANGELOG)
 - [2026-10-11 02:40] FEAT: 移植夸克口令（U口令）识别与解析——参考 D:\code\redian 的逆向成果：ASCII 形态 `/~TOKEN~:/` 与中文形态（随机汉字）；新增 QuarkSignClient（本机 unidbg 签名服务协议）；严格区分「环境故障」与「没有口令」，避免把一次抖动当成线索永久判死；72 项测试通过 (Files: src/qqdrive/analyzer/kouling.py, tests/test_kouling.py, CHANGELOG)
 - [2026-10-11 02:10] FIX: 纯协议打通并**推翻第一轮核心结论**——同一批 20 条样本，CLI 通道测得正文含链接 0/20，纯协议测得 8/20 (40%)；新增 analyzer/richtext.py 解析 `feed.contents.contents[]`（网盘类型优先用 urlContent.type，10=夸克）；新发现标题里的链接是服务端主动降级为 `[链接]` 字面量；57 项测试通过 (Files: src/qqdrive/analyzer/richtext.py, tests/test_richtext.py, doc/采集分析报告-第二轮-纯协议校正.md, doc/采集分析报告-第一轮.md, doc/技术侦察-腾讯频道CLI.md, .gitignore, CHANGELOG)
