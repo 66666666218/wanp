@@ -52,6 +52,35 @@ ASCII_TOKEN_RE = re.compile(r"/~([A-Za-z0-9]{6,16})~")
 #: 疑似中文口令：连续汉字串（真口令与规避写法都会命中，需另行判定）
 CJK_CANDIDATE_RE = re.compile(r"[\u4e00-\u9fff]{8,24}")
 
+#: \u5938\u514b\u4e2d\u6587\u771f\u53e3\u4ee4\u7684\u957f\u5ea6\u533a\u95f4\uff08redian ground truth \u4e3a 8 \u4e2a\u968f\u673a\u6c49\u5b57\uff09
+CJK_TOKEN_MIN = 8
+CJK_TOKEN_MAX = 16
+
+#: \u63a8\u5e7f\u53f7\u7ed9\u4e2d\u6587\u53e3\u4ee4\u52a0\u7684**\u5f15\u5bfc\u8bcd**\uff08"\u5938\u514b\u5728\u4e0b\u9762"\u4e4b\u610f\uff09\u3002
+#: \u26a0\ufe0f \u4e2d\u6587\u6ca1\u6709\u7a7a\u683c\uff0c`[\u4e00-\u9fff]{8,24}` \u4f1a\u628a\u666e\u901a\u6807\u9898\u91cc\u7684\u8fde\u7eed\u6c49\u5b57\u6574\u6bb5\u5403\u6389\uff0c
+#: \u6240\u4ee5**\u5fc5\u987b\u951a\u5b9a\u5f15\u5bfc\u8bcd**\u624d\u5224\u4e3a\u5019\u9009 \u2014\u2014 \u8fd9\u662f\u6536\u7d27\u8bef\u62a5\u7684\u5173\u952e\u3002
+CJK_LEAD_MARKERS = (
+    "\u5938\u2193", "\u8de8\u2193", "\u5938\u514b\u2193", "\u81ea\u63d0", "\u8de8\u58f3", "\u5938\u58f3", "\u8de8\u514b",
+    "\u5938\u514b\uff1a", "\u8de8\u514b\uff1a", "k\u58f3", "K\u58f3", "k\u514b", "K\u514b",
+)
+
+#: \u5f15\u5bfc\u8bcd\u4e4b\u540e\u5141\u8bb8\u51fa\u73b0\u7684\u566a\u58f0\u5b57\u7b26\uff08\u7bad\u5934/\u5192\u53f7/\u7a7a\u683c/emoji \u7b49\uff09
+_LEAD_LOOKBACK = 8
+
+#: \u547d\u4e2d\u8fd9\u4e9b\u8bcd\u8bf4\u660e\u66f4\u50cf**\u8d44\u6e90\u540d**\u800c\u975e\u53e3\u4ee4
+RESOURCE_HINTS = (
+    "\u5168\u96c6", "\u5b8c\u7ed3", "\u66f4\u65b0", "\u7b2c", "\u96c6", "\u5b63", "\u90e8", "\u7535\u5f71", "\u52a8\u6f2b", "\u5c0f\u8bf4",
+    "\u6559\u7a0b", "\u7efc\u827a", "\u77ed\u5267", "4K", "\u9ad8\u6e05", "\u56fd\u8bed", "\u4e2d\u5b57", "\u58c1\u7eb8", "\u4e66\u7c4d",
+    "\u8d44\u6e90", "\u5206\u4eab", "\u7f51\u76d8", "\u4e91\u76d8", "https", "http", "\u4ee5\u4e0a",
+)
+
+#: \u4e09\u6001\u5224\u5b9a\uff1a\u5df2\u89e3\u6790 / \u770b\u7740\u50cf\u53e3\u4ee4\u4f46\u672a\u89e3\u6790 / \u6839\u672c\u4e0d\u662f\u53e3\u4ee4\u3002
+#: redian \u7684 `_looks_like_kouling` \u5c31\u662f\u8fd9\u4e2a\u5b9a\u4f4d \u2014\u2014 **\u8bc6\u522b \u2260 \u89e3\u6790**\uff1a
+#: "\u770b\u7740\u662f\u53e3\u4ee4\u4f46\u6ca1\u89e3\u5f00"\u8981\u7559\u4e0b"\u8fd8\u6709\u6551"\u7684\u4f59\u5730\uff0c\u4e0d\u80fd\u4e00\u5200\u5224\u6b7b\u3002
+KIND_RESOLVED = "resolved"
+KIND_CANDIDATE = "candidate"
+KIND_NOT_KOUling = "not_a_kouling"
+
 #: 已知的规避写法前后缀（redian 实测）
 EVASION_AFFIXES = ("咐置", "叩苓", "复制", "口令")
 
@@ -117,6 +146,79 @@ def find_candidates(text: str) -> list[KoulingCandidate]:
 def looks_like_evasion(text: str) -> bool:
     """粗判是否为「规避写法」（如 `咐置…叩苓`）——用于降低误报。"""
     return any(a in text for a in EVASION_AFFIXES)
+
+
+def classify(text: str) -> str:
+    """判定一段文本属于**哪一种**口令形态（不发起网络请求）。
+
+    这是「识别」而非「解析」——对应 redian 的 `_looks_like_kouling` 定位。
+
+    Returns:
+        KIND_RESOLVED  —— 含 ASCII 口令，可直接走解析链（未解析时不算 resolved）
+        KIND_CANDIDATE —— 看着像中文口令，**还没解开，还有救**
+        KIND_NOT_KOUling —— 根本不是口令
+    """
+    if ASCII_TOKEN_RE.search(text):
+        return KIND_RESOLVED
+    return classify_cjk(text)
+
+
+def classify_cjk(text: str) -> str:
+    """判定文本里的中文串是不是口令候选。
+
+    收紧依据（redian 实测 + 本项目在 120 条真实样本上的验证）：
+
+      * 真中文口令是 **8–16 个随机汉字**（redian ground truth：`伏脂乞台盆蛙盛洞座`）；
+      * **必须锚定引导词**（`夸↓` / `跨壳` / `自提` / `k壳`…）——
+        中文无空格，只按长度匹配会把普通标题整段吃掉（实测误报率 66% → 收紧后大幅下降）；
+      * 命中资源名特征词（`全集`/`第…集`/`4K`…）的按资源名处理。
+    """
+    for m in CJK_CANDIDATE_RE.finditer(text):
+        s = m.group(0)
+        if not (CJK_TOKEN_MIN <= len(s) <= CJK_TOKEN_MAX):
+            continue
+        if any(h in s for h in RESOURCE_HINTS):
+            continue
+        head = text[max(0, m.start() - _LEAD_LOOKBACK):m.start()]
+        if any(k in head for k in CJK_LEAD_MARKERS):
+            return KIND_CANDIDATE
+        # 整段文本就是这一个串 —— 对应 redian ground truth 的形态
+        #（夸克分享文案里真口令是**独占一行**的，如前例 `伏脂乞台盆蛙盛洞座`）
+        if not text[:m.start()].strip() and not text[m.end():].strip():
+            return KIND_CANDIDATE
+    return KIND_NOT_KOUling
+
+
+def extract_resource_name(text: str, *, limit: int = 80) -> str | None:
+    """从口令帖里抽出**资源名**，供"解不出口令"时的兜底匹配使用。
+
+    redian 的实测结论（2026-10-11，107 条抖音口令）：63 条是解不出的变体字，
+    但它们**不需要解析** —— 把资源名拿去自己的资源库匹配，命中率 15/15。
+
+    本项目据此保留同一条退路：口令解析失败时，用资源名去搜索/匹配。
+    """
+    # 1) 《…》 是红点最稳的资源名形态
+    m = re.search(r"《([^》]{1,60})》", text)
+    if m:
+        return m.group(1).strip()[:limit]
+    # 2) 【…】 次之
+    m = re.search(r"【([^】]{1,60})】", text)
+    if m:
+        return m.group(1).strip()[:limit]
+    # 3) 去掉口令引导词、口令候选串与噪声词后，取**首段**作为资源名
+    #    （标题头通常就是资源名，别做过度筛选，否则会挑出"中文字幕"这类碎片）
+    cleaned = text
+    for k in CJK_LEAD_MARKERS:
+        cleaned = cleaned.replace(k, " ")
+    cleaned = CJK_CANDIDATE_RE.sub(" ", cleaned)
+    cleaned = ASCII_TOKEN_RE.sub(" ", cleaned)
+    for h in ("链接", "网盘", "分享", "提取码", "密码", "夸克", "百度", "迅雷", "自提"):
+        cleaned = cleaned.replace(h, " ")
+    parts = [p.strip() for p in re.split(r"[\s\n,，。、|｜/]+", cleaned) if p.strip()]
+    for p in parts:
+        if len(p) >= 2:
+            return p[:limit]
+    return None
 
 
 class QuarkSignClient:

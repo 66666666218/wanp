@@ -11,6 +11,11 @@ from __future__ import annotations
 import pytest
 
 from qqdrive.analyzer.kouling import (
+    KIND_CANDIDATE,
+    KIND_NOT_KOUling,
+    KIND_RESOLVED,
+    classify,
+    extract_resource_name,
     KEY_NUMBER_HEX,
     QuarkSignClient,
     KoulingError,
@@ -105,3 +110,50 @@ def test_sign_client_unreachable_raises():
 def test_key_number_hex_is_2ee1():
     """密钥号 12001 → 0x2ee1（redian 实测）。"""
     assert int(KEY_NUMBER_HEX, 16) == 12001
+
+
+# --- 三态判定（识别 ≠ 解析）---
+
+def test_classify_ascii_is_resolved():
+    assert classify("/~4e553bMP5e~:/") == KIND_RESOLVED
+
+
+def test_classify_real_cjk_token_is_candidate():
+    """redian ground truth 的真口令。"""
+    assert classify("伏脂乞台盆蛙盛洞座") == KIND_CANDIDATE
+
+
+def test_classify_plain_title_is_not_kouling():
+    """普通标题不该被当成口令 —— 收紧前这类噪声占绝大多数。"""
+    assert classify("《仙剑奇侠传1-3》｜ 仙侠传奇") == KIND_NOT_KOUling
+    assert classify("斗破苍穹214 绝世战魂210") == KIND_NOT_KOUling
+    assert classify("🔥死有对证 4K 全25集 已完结 国粤双语") == KIND_NOT_KOUling
+
+
+def test_classify_our_collected_sample_is_candidate():
+    """本项目采集到的「夸↓ + 12 字」形态。"""
+    assert classify("喜剧之王（2026）\n夸↓\n祄并另森二并闭里枫及次汢") == KIND_CANDIDATE
+
+
+def test_classify_too_long_string_is_not_kouling():
+    """超出口令长度区间的长串按资源名处理。"""
+    assert classify("现在就出发4更新第一期【4K高码】国语中字") == KIND_NOT_KOUling
+
+
+# --- 资源名兜底（redian 实测：解不出口令也能干活）---
+
+def test_extract_resource_name_from_book_title():
+    assert extract_resource_name("《渴望》｜ 女性命运写照 夸克网盘分享") == "渴望"
+
+
+def test_extract_resource_name_from_bracket():
+    assert extract_resource_name("【国漫】凡人修仙传4K-至195|228 链接：夸克网盘分享") == "国漫"
+
+
+def test_extract_resource_name_none_for_empty():
+    assert extract_resource_name("") is None
+
+
+def test_extract_resource_name_from_lead_form():
+    name = extract_resource_name("喜剧之王（2026）\n夸↓\n祄并另森二并闭里枫及次汢")
+    assert name is not None and len(name) >= 2
