@@ -59,7 +59,36 @@ internal/errors/    CLIError
 commands/pd/        feed · manage
 ```
 
-> **注意 `ToCamelKeys` / `snakeToCamel`**：CLI 对外用 `--kebab-case`，对内 MCP 参数用 `snake_case`，回复再转 camelCase。自己实现时要注意这个大小写转换层。
+> **注意 `ToCamelKeys` / `snakeToCamel`**：存在两层大小写转换，**实测已确认**：
+>
+> | 层 | 命名风格 | 示例 |
+> | --- | --- | --- |
+> | CLI 命令行 flag | **kebab-case** | `--guild-id` |
+> | CLI stdin JSON 入参 | **snake_case** | `{"guild_id": "..."}` |
+> | **MCP 实参（发往网关）** | **camelCase** | `{"guildId": "...", "getType": "2", "sortOption": "1"}` |
+> | MCP 响应（网关返回） | camelCase | CLI 再转为 snake_case 输出 |
+>
+> **实测证据**（CLI 自身的 verbose 日志）：
+>
+> ```json
+> {"event":"mcp_call_start","tool":"get_guild_feeds",
+>  "endpoint_host":"graph.qq.com",
+>  "arg_keys":["count","getType","guildId","sortOption"]}
+> {"message":"mcp args summary (redacted)",
+>  "args":{"count":"5","getType":"2","guildId":"627586724049914461","sortOption":"1"}}
+> ```
+>
+> 其他命令的实参（同样来自日志）：
+>
+> | MCP 工具 | 实参键 |
+> | --- | --- |
+> | `get_guild_info` | `filter`, `reqGuildInfos` |
+> | `get_share_url` | `guildId`, `isShortLink` |
+> | `get_guild_feeds` | `count`, `getType`, `guildId`, **`sortOption`**（CLI 自动补，默认 `1`） |
+>
+> ⚠️ **自己实现纯协议时必须用 camelCase 作为 MCP arguments 的键名。**
+
+**调试技巧**：`-v / --verbose` 会把 MCP 工具名与实际实参写进 `~/.qqcli/logs/tencent-channel-cli.log`（敏感值已脱敏），是逆向参数映射最省事的办法。
 
 ---
 
@@ -78,27 +107,40 @@ tencent-channel-cli doctor            # 连通性自检
 
 **Token 存储位置**（按优先级）：
 
-1. **系统密钥链**（Windows Credential Manager / macOS Keychain）
-2. **回退**：`~/.qqcli/.env`
-   - Windows 实测路径：`C:\Users\<用户名>\.qqcli\.env`
-   - 未登录时的错误信息会直接把这个路径打出来
-3. 设备授权中间态：`~/.qqcli/device_auth_state.json`
+1. **系统密钥链**（Windows Credential Manager / macOS Keychain）—— ✅ **2026-10-11 实测登录成功，落在此处**
+   （`login poll-token` 返回 `storage: {keychainOk: true, keychainMessage: "已写入系统密钥链"}`；
+   `login status` 返回 `{valid: true, tokenSource: "keychain"}`）
+2. **回退**：`~/.qqcli/.env`（本机实测**未生成**，因为密钥链可用）
+3. 设备授权中间态：`~/.qqcli/device_auth_state.json`（含 `device_id` / `device_code` / `interval` / `qr_code`）
 
-**实测未登录返回**：
+**设备码授权页（实测）**：
 
-```json
-{
-  "error": {
-    "hint": "请执行 `tencent-channel-cli login` 登录",
-    "message": "未登录（已查密钥链 → .env 文件）。...",
-    "type": "auth"
-  },
-  "success": false
-}
+```
+https://connect.qq.com/open-platform/device-bind?device_code=<64位hex>
 ```
 
+- 该页是 **SPA**（`connect.qq.com` → `qq-web-legacy.cdn-go.cn/connect.qq.com/<hash>/ai-dev-assets/`）
+- 路由声明带 `meta: { noAuth: true }`，**不需要登录即可访问**
+- 页面逻辑（反编译 `DeviceBind-*.js`）：
+
+```js
+deviceCode = new URLSearchParams(location.search).get('device_code') || ''
+...
+if (!deviceCode) return F.value = '缺少授权码参数', false     // ← 参数丢失时的报错
+const p_skey = getCookie('p_skey')                            // ← 仍需 QQ互联登录态
+await fetch('/http2rpc/gotrpc/auth/trpc...', {
+   credentials: 'include',
+   body: JSON.stringify({ type: CHECK, bindDeviceCodeReq: { deviceCode } }),
+   headers: { 'Content-Type': 'application/json', 'x-oidb': ... },
+})
+// retcode !== 0 → '授权码无效或已过期'
+```
+
+> ⚠️ **踩坑记录**：授权链接长 110+ 字符，**在终端里点击/复制极易被截断**，
+> `device_code` 一旦丢失，页面就报 **「缺少授权码参数」**。
+> **正确做法：把二维码 PNG 交给用户用手机 QQ 扫**（手机扫码会带完整参数），或整行复制链接。
+
 > **推荐策略**：登录交给官方 CLI（一次），业务调用走自己的 HTTP 客户端读取同一份 Token。
-> 若要完全自主，需要逆向设备码流程的 3 个 HTTP 端点（device_code 申请 / 轮询 / 刷新），当前版本未完全暴露，属于**后续可选项**。
 
 ---
 
@@ -269,24 +311,71 @@ tencent-channel-cli schema --search "发帖"       # 中文模糊搜索
 
 ---
 
-## 7. 数据模型
+## 7. 数据模型（**2026-10-11 实测校正**）
 
-### 7.1 帖子对象字段
+> 以下为**真实响应实测结果**，取代早期的二进制字符串推测。
 
-二进制中出现的字段名：
+### 7.1 列表接口 `feed get-guild-feeds`
+
+**顶层**：`{ feed_attach_info, feeds[], has_more }`
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `feed_id` | string | 如 `B_4754ca6a3efc0d00144...X60` |
+| `title` | string | 标题 |
+| `content_snippet` | string | **正文摘要，会被截断（结尾 `…`）** |
+| `author` / `author_id` | string | 作者昵称 / ID |
+| `guild_name` / `channel_name` | string | 频道名 / 版块名 |
+| `create_time` | string | `2026-10-10 23:05:43` |
+| `create_time_raw` | int | Unix 秒 |
+| `images` | string[] | 图片 URL |
+| `comment_count` / `prefer_count` | int | 互动数 |
+| ❌ `feed_type` | — | **不返回** |
+| ❌ `guild_id` / `channel_id` | — | 不返回（请求时已知） |
+
+### 7.2 详情接口 `feed get-feed-detail`
+
+顶层 `{ feed: {...} }`，字段：
 
 ```
-feed_id · feed_type · create_time · topic_names
-images · cover · videos · poster
-author_id · tiny_id · guild_name · channel_name
-attach_info（翻页令牌）
+author · author_id · channel_id · channel_name · comment_count
+content · content_richtext{at_users, images, sticker, text}
+create_time · create_time_raw · feed_id · feed_type
+guild_id · guild_name
+images[{height, picId, picUrl, width}]
+prefer_count · share_url · title · title_richtext
 ```
 
-正文为**内容片段数组**（text / link / at / image），由 `get-feed-detail` 返回。
+| 差异 | 列表 | 详情 |
+| --- | --- | --- |
+| `feed_type`（1 短贴 / 2 长贴） | ❌ | ✅ |
+| 正文 | 截断摘要 | `content` 完整 + `content_richtext` 结构化 |
+| `channel_id` / `guild_id` | ❌ | ✅ |
+| `share_url` | ❌ | ✅ `https://pd.qq.com/s/xxxxx` |
 
-### 7.2 互动消息类型（`get-notices`）
+### 7.3 版块接口 `manage get-guild-channel-list`
+
+`{ guild_id, count, channels[{channel_id, channel_name, guild_id}] }`
+
+> 存在名为 **「全部」** 的默认聚合版块。
+
+### 7.4 互动消息类型（`get-notices`）
 
 `1=顶帖 2=赞评论 3=赞回复 4=收到评论 5=收到回复 6=被@`
+
+### 7.5 ⚠️ 重要：网盘链接的真实承载方式
+
+实测 120 条样本，**仅 9% 含明文 `http`，且全是 `pd.qq.com/s/...` 自有短链，无一条网盘链接**。
+真实承载方式为：
+
+| 形态 | 示例 | 说明 |
+| --- | --- | --- |
+| **网盘口令** | `/~4e553bMP5e~:/` | 共 13 处，标准口令格式 |
+| **内联超链接** | `[夸克网盘分享](<夸克网盘分享>)` | **href 疑似被 CLI 丢弃/占位化**，待验证 |
+| **汉字替换混淆** | `夸↓ 祄二已词枫并闭木提及无汢` | 刻意字符替换（码位均在 CJK 区），同一明文字符映射同一密文字符 |
+| 谐音规避 | `跨壳`（=夸克） | 规避关键词检测 |
+
+> **禁止用正则从正文抽网盘 URL**——会一无所获。详见 [采集分析报告-第一轮.md](./采集分析报告-第一轮.md)。
 
 ---
 
@@ -330,10 +419,12 @@ attach_info（翻页令牌）
 | 步骤 | 动作 | 目的 |
 | --- | --- | --- |
 | 1 | 装 CLI，`login --json` + `login poll-token --json` | 拿到 Token |
-| 2 | 读 `~/.qqcli/.env` 或密钥链，取出 Token | 自研客户端复用 |
-| 3 | 用 `--dry-run -v` 逐个命令核对**参数名映射**（kebab → snake） | 确认 MCP arguments 键名 |
-| 4 | 用 `--dry-run` 之外的方式发一次真实只读请求，抓包比对 | 核对请求体/响应体的 camelCase 转换 |
+| 2 | Token 存入**系统密钥链**（`storage.tokenSource = keychain`） | 自研客户端直接读密钥链 |
+| 3 | 跑一次真实只读命令并加 `-v`，读 `~/.qqcli/logs/*.log` | **直接读出真实 MCP 工具名与 camelCase 实参**（已实测可行） |
+| 4 | 用 `--dry-run` 核对 CLI 入参 → MCP 实参的映射 | 补全参数表 |
 | 5 | 实现 `tools/call` 封装 | 全部业务纯协议 |
+
+> ✅ **已实测打通**：本机已完成步骤 1–3（登录成功、密钥链存储、日志读出 camelCase 实参）。
 
 ### 9.3 降级方案
 
