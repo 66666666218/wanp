@@ -1,0 +1,374 @@
+# 技术侦察笔记：腾讯频道 CLI 与底层协议
+
+> 侦察时间：2026-10-11
+> 对象：`tencent-channel-cli@1.0.10` / `tencent-channel-community`（腾讯频道Skill v1.1.5）
+> 方法：npm 包静态分析 + 官方二进制只读帮助命令 + 官方文档
+> 目的：判定「纯协议」路线的可行性，并为采集/发布模块提供接口依据
+
+---
+
+## 1. 结论速览
+
+| 问题 | 结论 |
+| --- | --- |
+| CLI 是什么 | 腾讯**官方**发布的 Go 程序（cobra 框架），实现为一个 **MCP 客户端** |
+| 有没有私有加密/签名 | **没有**。通信是标准 JSON-RPC 2.0 over MCP |
+| 能不能纯协议复刻 | **能**。业务调用全部可以自己发 HTTP |
+| 登录能纯协议吗 | 技术上能（OAuth 2.0 设备码流程），但端点常量未完全暴露；**建议用官方 CLI 登录一次拿 Token 即可** |
+| 需要机器人吗 | **不需要**。用当前账号自身的权限 |
+| 依赖 OpenClaw 吗 | **不依赖**。CLI 可独立安装使用（只有「消息通知」功能限定 OpenClaw） |
+
+---
+
+## 2. 整体架构
+
+```
+┌────────────────┐   JSON-RPC 2.0 (MCP)    ┌─────────────────────────────────────────┐
+│  你的程序 / CLI │ ──────────────────────▶ │ https://graph.qq.com/mcp_gateway/       │
+│                │  Authorization: Bearer  │        open_platform_agent_mcp/mcp      │
+└────────────────┘                         └───────────────────┬─────────────────────┘
+                                                               │ TRPC
+                                                               ▼
+                                   trpc.group_pro.open_developer_console
+                                          .OpenDeveloperConsoleV2Trpc
+```
+
+**二进制中直接可见的字符串证据**：
+
+```
+graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp
+trpc.group_pro.open_developer_console.OpenDeveloperConsoleV2Trpc
+jsonrpc
+initialize
+tools/call
+Authorization: Bearer
+retCode
+```
+
+**Go 包结构（从符号表还原）**：
+
+```
+internal/auth/      DeviceAuthState · DeviceCodeResult · pollDeviceTokenReq/Data
+internal/mcp/       client.go · caller.go · env_cookie.go · camelcase.go · mcporter.go
+                    CallMCP · CallMCPRaw · callMCPInternal · ResolveServerURL · endpointHost
+                    classifyHTTPError · classifyMCPError · classifyRetCodeError
+                    parseMCPBusinessError · IsLikelyTokenAuthFailure · ToCamelKeys · snakeToCamel
+internal/domain/    ServiceDef · GroupDef · ErrorDef
+internal/flow/      CompletedStep · FailedStepInfo · InputDef · ValidationError
+internal/errors/    CLIError
+commands/pd/        feed · manage
+```
+
+> **注意 `ToCamelKeys` / `snakeToCamel`**：CLI 对外用 `--kebab-case`，对内 MCP 参数用 `snake_case`，回复再转 camelCase。自己实现时要注意这个大小写转换层。
+
+---
+
+## 3. 认证（OAuth 2.0 设备码流程）
+
+CLI 的 `login` 就是标准的 **Device Authorization Grant**：
+
+```bash
+tencent-channel-cli login --json
+# → 返回 verification_uri（授权链接）+ 二维码图片路径 + expires_in_s
+tencent-channel-cli login poll-token --json
+# → 轮询，扫码完成后返回 status=authorized
+tencent-channel-cli login status      # 检查状态
+tencent-channel-cli doctor            # 连通性自检
+```
+
+**Token 存储位置**（按优先级）：
+
+1. **系统密钥链**（Windows Credential Manager / macOS Keychain）
+2. **回退**：`~/.qqcli/.env`
+   - Windows 实测路径：`C:\Users\<用户名>\.qqcli\.env`
+   - 未登录时的错误信息会直接把这个路径打出来
+3. 设备授权中间态：`~/.qqcli/device_auth_state.json`
+
+**实测未登录返回**：
+
+```json
+{
+  "error": {
+    "hint": "请执行 `tencent-channel-cli login` 登录",
+    "message": "未登录（已查密钥链 → .env 文件）。...",
+    "type": "auth"
+  },
+  "success": false
+}
+```
+
+> **推荐策略**：登录交给官方 CLI（一次），业务调用走自己的 HTTP 客户端读取同一份 Token。
+> 若要完全自主，需要逆向设备码流程的 3 个 HTTP 端点（device_code 申请 / 轮询 / 刷新），当前版本未完全暴露，属于**后续可选项**。
+
+---
+
+## 4. 调用约定
+
+### 4.1 两种传参模式
+
+```bash
+# stdin JSON
+echo '{"guild_id":"123","get_type":2}' | tencent-channel-cli feed get-guild-feeds
+
+# CLI flag
+tencent-channel-cli feed get-guild-feeds --guild-id 123 --get-type 2
+```
+
+### 4.2 通用开关
+
+| 开关 | 说明 |
+| --- | --- |
+| `-j, --json` | JSON 输出（脚本/程序调用**必须加**） |
+| `-d, --dry-run` | 预演：只回显将发送的参数，不实际执行 |
+| `-v, --verbose` | 调试日志（等价 `--log-level=debug`） |
+| `-y, --yes` | 跳过高风险操作确认 |
+| `--log-level` | `debug/info/warn/error` |
+
+**`--dry-run` 实测输出**（用于验证参数名，不消耗配额）：
+
+```json
+{"data":{"command":"tencent-channel-cli feed get-guild-feeds","dry_run":true,
+         "params":{"count":"5","guild_id":"123"}},"success":true}
+```
+
+### 4.3 参数自省
+
+```bash
+tencent-channel-cli schema feed.publish-feed     # 单命令完整参数定义（JSON）
+tencent-channel-cli schema --search "发帖"       # 中文模糊搜索
+```
+
+返回结构：`{ command, description, group, risk, flags[], examples[] }`，
+每个 flag 含 `name / type / required / default / enum / pattern / description`。
+
+### 4.4 统一响应包
+
+```json
+// 成功
+{ "data": { ... }, "success": true }
+// 失败
+{ "error": { "type": "auth|internal|...", "message": "...", "hint": "..." }, "success": false }
+```
+
+---
+
+## 5. 命令全表（64 条）
+
+### 5.1 feed 域（24 条）
+
+| 命令 | risk | 说明 |
+| --- | --- | --- |
+| `get-guild-feeds` | read | 获取频道主页帖子 |
+| `get-channel-timeline-feeds` | read | 获取版块帖子列表 |
+| `get-feed-detail` | read | 查看帖子详情 |
+| `get-feed-comments` | read | 查看帖子评论 |
+| `search-guild-feeds` | read | 频道内搜索帖子 |
+| `get-feed-share-url` | read | 获取帖子分享短链 |
+| `get-notices` | read | 查看互动消息 |
+| `get-next-page-replies` | read | 评论回复分页 |
+| `publish-feed` | write | 发表帖子 |
+| `alter-feed` | write | 编辑帖子 |
+| `do-comment` | write | 发表/删除评论 |
+| `do-reply` | write | 发表/删除回复 |
+| `do-like` | write | 评论/回复点赞 |
+| `do-feed-prefer` | write | 帖子点赞/取消 |
+| `top-feed` | write | 置顶/取消置顶 |
+| `set-feed-essence` | write | 设置/取消精华 |
+| `push-essence-feed` | write | 推送精华帖通知 |
+| `move-feed` | write | 移动帖子到其他版块 |
+| `del-feed` | **high-risk** | 删除帖子 |
+| `delete-and-mute` | **high-risk** | 搜帖删除并禁言 |
+| `quick-publish` | flow | 选择频道和版块，一键发帖 |
+| `search-and-comment` | flow | 搜索帖子并评论 |
+| `latest-feeds-detail` | flow | 最新帖子详情 |
+| `hot-feeds-detail` | flow | 热门帖子详情 |
+
+### 5.2 manage 域（40 条）
+
+| 命令 | risk | 说明 |
+| --- | --- | --- |
+| `get-my-join-guild-info` | read | 我加入的频道列表 |
+| `get-guild-info` | read | 频道资料 |
+| `get-guild-channel-list` | read | 版块列表 |
+| `search-guild-content` | read | 搜索频道/帖子/作者（跨频道） |
+| `get-share-info` | read | 解析分享链接 |
+| `get-guild-share-url` | read | 频道分享短链 |
+| `get-user-info` | read | 用户资料 |
+| `get-guild-member-list` | read | 成员列表（分页） |
+| `guild-member-search` | read | 按昵称搜索成员 |
+| `get-join-guild-setting` | read | 频道加入设置 |
+| `join-guild` | write | 加入频道 |
+| `leave-guild` | **high-risk** | 退出频道 |
+| `create-channel` / `modify-channel` | write | 创建/修改版块 |
+| `delete-channel` | **high-risk** | 删除版块 |
+| `update-guild-info` / `upload-guild-avatar` | write | 改频道名称简介/头像 |
+| `modify-guild-number` | write | 改频道号 |
+| `create-guild-role-group` / `modify-guild-role-group` | write | 身份组 |
+| `add-role-members` / `remove-role-members` | write / **high-risk** | 身份组成员 |
+| `add-admin` / `remove-admin` | write / **high-risk** | 超级管理员 |
+| `modify-member-shut-up` | write | 禁言/解禁 |
+| `kick-guild-member` | **high-risk** | 踢出成员 |
+| `create-theme-private-guild` | write | 创建频道（公开/私密） |
+| `push-group-dm-msg` | write | 频道私信 |
+| `update-join-guild-setting` | write | 改加入设置 |
+| `notices-on` / `notices-off` / `notices-status` | write/read | 消息通知 |
+| `check-notices` / `check-new-notices` / `subscribe-notices` / `unsubscribe-notices` / `get-recent-notices` / `deal-notice` / `notify-daemon` | — | 通知相关 |
+| `search-and-join` | flow | 搜索频道并加入 |
+
+### 5.3 顶层命令
+
+`login` · `logs` · `doctor` · `schema` · `version` · `completion` · `help`
+
+---
+
+## 6. 关键接口参数（已核实）
+
+### 6.1 `feed.publish-feed` — 发表帖子
+
+| flag | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `guild-id` | string(uint) | 普通用户模式**必填** | 作者身份全局发帖时不传或传 0 |
+| `channel-id` | string(uint) | 普通用户模式**必填** | 同上 |
+| `title` | string | 长贴必填 | 有标题**自动升级为长贴** |
+| `content` | string | 与 markdown 互斥 | 纯文本模式 |
+| `markdown-content` | string | 仅长贴 | 与 content 互斥；支持 `[(0,N)](@img)`、`[video:N]` 占位符 |
+| `content-file` | string | 否 | 从 txt/md 文件读正文 |
+| `feed-type` | int | 默认 1 | 1=短贴 2=长贴 |
+| `image` | string_array | 否 | 短贴≤18 / 长贴≤50 |
+| `video` | string_array | 否 | 短贴≤1 / 长贴≤5 |
+| `at-user` | string_array | 否 | 格式 `tinyid:昵称` |
+| `link` | string_array | 否 | 追加到正文末尾，格式 `url|显示文字`（推荐用内联语法） |
+| `topic-name` | string_array | 否 | 追加话题（仅短贴） |
+
+### 6.2 `feed.get-guild-feeds` — 主页帖子
+
+| flag | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `guild-id` | string | **必填** | 频道 ID |
+| `get-type` | int | 2 | **1=热门 2=最新**（必传，传 0 返回空） |
+| `count` | int | 20 | 每页数量 |
+| `feed-attach-info` | string | — | 翻页令牌 |
+
+### 6.3 `feed.get-channel-timeline-feeds` — 版块帖子
+
+`guild-id`(必填) · `channel-id`(必填) · `count` · `feed-attach-info`
+
+> ⚠️ stdin JSON 下该命令的翻页字段名是 `feed_attch_info`（**少一个 a**），与 `get-guild-feeds` 的 `feed_attach_info` 不同。
+
+### 6.4 `feed.get-feed-detail` — 帖子详情
+
+`feed-id`(必填) · `guild-id`(推荐) · `channel-id`
+
+### 6.5 `feed.search-guild-feeds` — 频道内搜索
+
+`guild-id`(必填) · `query` / `keyword`(别名) · `next-page-cookie`(翻页)
+
+### 6.6 `manage.get-guild-channel-list` — 版块列表
+
+`guild_id`（获取该频道下的所有版块及其 `channel_id`）
+
+---
+
+## 7. 数据模型
+
+### 7.1 帖子对象字段
+
+二进制中出现的字段名：
+
+```
+feed_id · feed_type · create_time · topic_names
+images · cover · videos · poster
+author_id · tiny_id · guild_name · channel_name
+attach_info（翻页令牌）
+```
+
+正文为**内容片段数组**（text / link / at / image），由 `get-feed-detail` 返回。
+
+### 7.2 互动消息类型（`get-notices`）
+
+`1=顶帖 2=赞评论 3=赞回复 4=收到评论 5=收到回复 6=被@`
+
+---
+
+## 8. 错误码
+
+| retCode | 含义 | 处置 |
+| --- | --- | --- |
+| `8011` | 鉴权失败 / 未登录 | 重新 `login` |
+| `153` | **接口调用超过频率上限** | **sleep 70s 后原样重试一次**；仍失败则放弃 |
+| `20047` | 频道需先加入才能浏览 | 引导 `search-and-join` |
+| `20006` | 加入频道后才可互动 | 先加入再评论/回复 |
+| `130000` | 搜索失败（未加入该频道） | 先加入再搜索 |
+| `10000` / `10001` | 通用错误码（二进制中出现） | 按 message 处理 |
+
+---
+
+## 9. 纯协议实施方案（推荐）
+
+### 9.1 架构
+
+```
+┌─────────────────────────────────────────────┐
+│  认证：官方 CLI 负责（一次性）                  │
+│  tencent-channel-cli login  →  Token          │
+│  读取：系统密钥链 → ~/.qqcli/.env              │
+└───────────────────┬─────────────────────────┘
+                    ▼
+┌─────────────────────────────────────────────┐
+│  传输层：自研 MCP 客户端                       │
+│  POST https://graph.qq.com/mcp_gateway/      │
+│       open_platform_agent_mcp/mcp            │
+│  headers: Authorization: Bearer <token>      │
+│  body: {"jsonrpc":"2.0","method":"tools/call",│
+│         "params":{"name":"publish_feed",     │
+│                   "arguments":{...}}}         │
+└─────────────────────────────────────────────┘
+```
+
+### 9.2 落地步骤
+
+| 步骤 | 动作 | 目的 |
+| --- | --- | --- |
+| 1 | 装 CLI，`login --json` + `login poll-token --json` | 拿到 Token |
+| 2 | 读 `~/.qqcli/.env` 或密钥链，取出 Token | 自研客户端复用 |
+| 3 | 用 `--dry-run -v` 逐个命令核对**参数名映射**（kebab → snake） | 确认 MCP arguments 键名 |
+| 4 | 用 `--dry-run` 之外的方式发一次真实只读请求，抓包比对 | 核对请求体/响应体的 camelCase 转换 |
+| 5 | 实现 `tools/call` 封装 | 全部业务纯协议 |
+
+### 9.3 降级方案
+
+若纯协议在某个命令上受阻，**回退到 CLI 子进程模式**（`--json` 输出），
+两者共用同一套上层业务逻辑——因此设计时应把「协议客户端」与「CLI 客户端」做成**同一接口的两个实现**。
+
+### 9.4 风险
+
+| 风险 | 说明 |
+| --- | --- |
+| 网关协议变更 | MCP 端点是内部接口，官方可能调整。故必须做**接口抽象 + 健康检查 + 快速切换** |
+| Token 失效 | 需实现 `8011` 检测 → 触发重新登录 / 告警 |
+| 限流 | `153` 全局退避 70s；配合本地令牌桶 |
+| 合规 | 用的是**自己账号的权限**，属官方允许路径；但**批量发帖**仍需克制的频率与内容合规 |
+
+---
+
+## 10. 附：侦察命令留档
+
+```bash
+# 包与二进制
+npm view tencent-channel-cli
+npm pack tencent-channel-cli
+npm pack tencent-channel-cli-win32-x64
+
+# 二进制字符串提取（不执行）
+grep -aoE 'https?://[^"]{4,120}' tencent-channel-cli.exe | sort -u
+grep -aoE '/(trpc|mcp|api)[a-zA-Z0-9._/-]{2,80}' tencent-channel-cli.exe | sort -u
+
+# 只读帮助（安全）
+tencent-channel-cli version
+tencent-channel-cli --help
+tencent-channel-cli schema feed.publish-feed
+tencent-channel-cli schema --search ""
+tencent-channel-cli feed get-guild-feeds --guild-id 123 --dry-run -j
+```
+
+> 声明：以上分析仅用于**只读**的接口理解，未执行任何登录、发帖、删除等操作。

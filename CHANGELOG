@@ -8,4 +8,5 @@ Type 取值：`FEAT` 新功能 / `FIX` 修复 / `REFACTOR` 重构 / `DOCS` 文�
 
 ---
 
+- [2026-10-11 00:20] REFACTOR: 架构基座切换——废弃 QQ 开放平台机器人方案，改用腾讯频道官方 CLI/MCP 协议（本人账号，无需机器人）；一期范围收敛为「采集 + 发帖模式分析」，以 Agent 形式承载；新增协议侦察笔记与 64 条命令全表 (Files: doc/技术侦察-腾讯频道CLI.md, doc/开发文档.md, doc/API.md, doc/参考项目调研.md, README.md, CHANGELOG)
 - [2026-10-10 23:58] DOCS: 立项。完成 QQ频道网盘资源采集与自动发帖系统的开发文档、GitHub 开源项目调研报告、API 文档，并初始化 Git 仓库 (Files: doc/开发文档.md, doc/参考项目调研.md, doc/API.md, CHANGELOG, README.md, .gitignore)

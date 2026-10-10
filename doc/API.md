@@ -2,9 +2,9 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 文档版本 | v0.1.0 |
-| 更新日期 | 2026-10-10 |
-| 适用范围 | ① 本系统对外 REST 接口 ② 对接的第三方/官方接口清单 |
+| 文档版本 | v0.2.0 |
+| 更新日期 | 2026-10-11 |
+| 适用范围 | ① 本系统对外 REST 接口 ② 对腾讯频道 CLI / MCP 的调用清单 ③（Phase 2）PanSou 对接 |
 
 ---
 
@@ -12,15 +12,22 @@
 
 - [一、约定](#一约定)
 - [二、本系统 REST 接口](#二本系统-rest-接口)
-  - [2.1 采集源 Source](#21-采集源-source)
-  - [2.2 采集任务与日志](#22-采集任务与日志)
-  - [2.3 资源库 Resource](#23-资源库-resource)
-  - [2.4 发布目标 PublishTarget](#24-发布目标-publishtarget)
-  - [2.5 发布任务 PublishTask](#25-发布任务-publishtask)
-  - [2.6 系统配置与统计](#26-系统配置与统计)
-  - [2.7 鉴权](#27-鉴权)
-- [三、对接 QQ 开放平台接口](#三对接-qq-开放平台接口)
-- [四、对接 PanSou 接口](#四对接-pansou-接口)
+  - [2.1 频道与版块](#21-频道与版块)
+  - [2.2 采集任务](#22-采集任务)
+  - [2.3 帖子数据](#23-帖子数据)
+  - [2.4 资源链接](#24-资源链接)
+  - [2.5 分析任务与产出](#25-分析任务与产出)
+  - [2.6 Agent](#26-agent)
+  - [2.7 统计与系统](#27-统计与系统)
+  - [2.8 鉴权](#28-鉴权)
+- [三、腾讯频道通道接口](#三腾讯频道通道接口)
+  - [3.1 通道抽象](#31-通道抽象)
+  - [3.2 MCP 协议（纯协议主通道）](#32-mcp-协议纯协议主通道)
+  - [3.3 CLI 降级通道](#33-cli-降级通道)
+  - [3.4 读接口清单](#34-读接口清单)
+  - [3.5 写接口清单（Phase 2）](#35-写接口清单phase-2)
+  - [3.6 关键接口参数](#36-关键接口参数)
+- [四、（Phase 2）PanSou 对接](#四phase-2pansou-对接)
 - [五、错误码](#五错误码)
 - [六、变更记录](#六变更记录)
 
@@ -33,159 +40,161 @@
 | 基础路径 | `/api/v1` |
 | 请求格式 | `Content-Type: application/json` |
 | 鉴权 | `Authorization: Bearer <JWT>` |
-| 时间格式 | ISO 8601（`2026-10-10T23:55:00+08:00`） |
-| 统一响应包装 | `{ "code": 0, "msg": "ok", "data": <T> }` |
+| 时间格式 | ISO 8601（`2026-10-11T00:10:00+08:00`） |
+| 统一响应 | `{ "code": 0, "msg": "ok", "data": <T> }` |
 | 分页参数 | `page`（从 1 开始）、`page_size`（默认 20，最大 100） |
 | 分页响应 | `{ "items": [...], "total": 100, "page": 1, "page_size": 20 }` |
 
-**标准成功响应**
+**失败响应**
 
 ```json
-{ "code": 0, "msg": "ok", "data": { } }
-```
-
-**标准失败响应**
-
-```json
-{ "code": 40001, "msg": "参数校验失败: page_size 超出范围", "data": null }
+{ "code": 42900, "msg": "触发平台频率限制（retCode 153），已退避重试", "data": null }
 ```
 
 ---
 
 ## 二、本系统 REST 接口
 
-### 2.1 采集源 Source
+### 2.1 频道与版块
 
-#### 2.1.1 获取采集源列表
+| 接口名称 | 方式 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 搜索频道 | `GET` | `/api/v1/guilds/search` | Query: `keyword`；对应 `search-guild-content` |
+| 我加入的频道 | `GET` | `/api/v1/guilds/mine` | 对应 `get-my-join-guild-info`；含是否已加入标记 |
+| 频道详情 | `GET` | `/api/v1/guilds/{guild_id}` | 对应 `get-guild-info` |
+| 登记频道到本地 | `POST` | `/api/v1/guilds` | 把目标频道加入采集范围 |
+| 更新频道配置 | `PATCH` | `/api/v1/guilds/{guild_id}` | 采集开关、备注等 |
+| 版块列表 | `GET` | `/api/v1/guilds/{guild_id}/boards` | 对应 `get-guild-channel-list` |
+| 解析分享链接 | `GET` | `/api/v1/resolve` | Query: `url`；对应 `get-share-info` |
+| 加入频道 | `POST` | `/api/v1/guilds/{guild_id}/join` | 对应 `join-guild` / `search-and-join` |
 
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 获取采集源列表 |
-| 请求方式 | `GET` |
-| URL 路径 | `/api/v1/sources` |
-| 请求参数 (Query) | `enabled` (bool, 可选) 过滤启停状态 |
+**搜索频道 - 响应示例**
+
+```json
+{
+  "code": 0, "msg": "ok",
+  "data": {
+    "items": [
+      { "guild_id": "123456", "guild_name": "示例资源频道",
+        "member_count": 12000, "is_public": true, "joined": false }
+    ],
+    "total": 1, "page": 1, "page_size": 20
+  }
+}
+```
+
+### 2.2 采集任务
+
+| 接口名称 | 方式 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 创建采集任务 | `POST` | `/api/v1/collect-jobs` | 见下 |
+| 采集任务列表 | `GET` | `/api/v1/collect-jobs` | Query: `guild_id`, `status`, `page`, `page_size` |
+| 立即执行 | `POST` | `/api/v1/collect-jobs/{job_id}/run` | |
+| 采集日志 | `GET` | `/api/v1/collect-logs` | Query: `job_id`, `ret_code`, `page`, `page_size` |
+| 配额探测报告 | `GET` | `/api/v1/collect-logs/rate-probe` | **反推平台真实限流阈值**（基于 `153` 记录） |
+
+**创建采集任务 - 请求参数**
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `guild_id` | string | 是 | 目标频道 |
+| `channel_ids` | string[] | 否 | 限定版块；空表示全部 |
+| `mode` | string | 是 | `snapshot`（全量基线）/ `incremental`（增量）/ `search`（关键词回溯） |
+| `keyword` | string | 否 | `mode=search` 时必填 |
+| `get_type` | int | 否 | 1=热门 2=最新，默认 2 |
+| `max_pages` | int | 否 | 默认 50 |
+| `with_detail` | bool | 否 | 是否补全帖子详情（消耗更多配额） |
+| `with_comments` | bool | 否 | 是否补全评论 |
+| `cron` | string | 否 | 增量模式的调度表达式 |
 
 **响应示例**
 
 ```json
+{ "code": 0, "msg": "ok", "data": { "job_id": 7, "status": "pending" } }
+```
+
+**配额探测报告 - 响应示例**
+
+```json
 {
-  "code": 0,
-  "msg": "ok",
+  "code": 0, "msg": "ok",
+  "data": {
+    "window": "2026-10-11T00:00+08:00/2026-10-11T01:00+08:00",
+    "requests": 120,
+    "rate_limited_153": 3,
+    "first_153_at": "2026-10-11T00:42:11+08:00",
+    "observed_min_interval_s": 1.8,
+    "suggested_qps": 0.5
+  }
+}
+```
+
+### 2.3 帖子数据
+
+| 接口名称 | 方式 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 帖子列表 | `GET` | `/api/v1/feeds` | Query: `guild_id`, `channel_id`, `author_tiny_id`, `feed_type`, `link_style`, `kw`, `since`, `until` |
+| 帖子详情 | `GET` | `/api/v1/feeds/{feed_id}` | 含内容片段与互动快照 |
+| 帖子原始响应 | `GET` | `/api/v1/feeds/{feed_id}/raw` | 返回采集时的原始 JSON（`feed.raw`） |
+| 帖子评论 | `GET` | `/api/v1/feeds/{feed_id}/comments` | |
+| 帖子互动趋势 | `GET` | `/api/v1/feeds/{feed_id}/metrics` | 多次快照序列 |
+| 作者列表 | `GET` | `/api/v1/authors` | Query: `guild_id`, 按发帖量排序 |
+| 作者画像 | `GET` | `/api/v1/authors/{tiny_id}` | |
+
+**帖子列表 - 响应示例**
+
+```json
+{
+  "code": 0, "msg": "ok",
+  "data": {
+    "items": [
+      {
+        "feed_id": "B_xxxx",
+        "guild_id": "123456",
+        "channel_id": "789012",
+        "channel_name": "资源分享",
+        "author_tiny_id": "1441152xxxxxxxx",
+        "feed_type": 2,
+        "title": "【合集】示例剧集 4K 全集",
+        "content_text": "……",
+        "is_markdown": true,
+        "topic_names": ["影视", "4K"],
+        "image_count": 3,
+        "video_count": 0,
+        "weighted_len": 420,
+        "link_style": "inline",
+        "create_time": "2026-10-10T20:15:00+08:00",
+        "collected_at": "2026-10-11T00:12:00+08:00",
+        "metrics": { "like_count": 12, "comment_count": 4 }
+      }
+    ],
+    "total": 1, "page": 1, "page_size": 20
+  }
+}
+```
+
+### 2.4 资源链接
+
+| 接口名称 | 方式 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 资源链接列表 | `GET` | `/api/v1/resource-links` | Query: `pan_type`, `guild_id`, `feed_id`, `page` |
+| 网盘类型分布 | `GET` | `/api/v1/resource-links/stats` | Query: `guild_id` |
+| 导出资源池 | `GET` | `/api/v1/resource-links/export` | Query: `format=csv\|json` |
+
+**资源链接 - 响应示例**
+
+```json
+{
+  "code": 0, "msg": "ok",
   "data": {
     "items": [
       {
         "id": 1,
-        "name": "pansou_api",
-        "type": "pansou_api",
-        "enabled": true,
-        "config": { "base_url": "http://pansou:8888", "keywords": ["4K", "合集"] },
-        "last_run_at": "2026-10-10T23:00:00+08:00",
-        "last_status": "success",
-        "created_at": "2026-10-10T20:00:00+08:00"
-      }
-    ],
-    "total": 1, "page": 1, "page_size": 20
-  }
-}
-```
-
-#### 2.1.2 新建采集源
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 新建采集源 |
-| 请求方式 | `POST` |
-| URL 路径 | `/api/v1/sources` |
-
-**请求参数 (Body)**
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `name` | string | 是 | 采集源名称，唯一 |
-| `type` | string | 是 | 采集器标识：`pansou_api` / `telegram` / `qqguild_scan` / `rss` / `manual` |
-| `enabled` | bool | 否 | 默认 `true` |
-| `config` | object | 是 | 采集器专属配置（凭证、关键词、频道等） |
-| `cron` | string | 否 | 调度表达式，默认 `0 */2 * * *` |
-
-**响应示例**
-
-```json
-{ "code": 0, "msg": "ok", "data": { "id": 2 } }
-```
-
-#### 2.1.3 更新 / 删除采集源
-
-| 接口名称 | 方式 | 路径 |
-| --- | --- | --- |
-| 更新采集源 | `PATCH` | `/api/v1/sources/{source_id}` |
-| 删除采集源 | `DELETE` | `/api/v1/sources/{source_id}` |
-
----
-
-### 2.2 采集任务与日志
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 手动触发采集 | `POST` | `/api/v1/sources/{source_id}/run` | 立即执行一次，返回 `log_id` |
-| 获取采集日志 | `GET` | `/api/v1/collect-logs` | Query: `source_id`, `status`, `page`, `page_size` |
-| 获取原始条目 | `GET` | `/api/v1/raw-items` | 查看采集层产出，用于排查 |
-
-**手动触发采集 - 响应示例**
-
-```json
-{ "code": 0, "msg": "ok", "data": { "log_id": 1024, "status": "running" } }
-```
-
----
-
-### 2.3 资源库 Resource
-
-#### 2.3.1 查询资源列表
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 查询资源列表 |
-| 请求方式 | `GET` |
-| URL 路径 | `/api/v1/resources` |
-
-**请求参数 (Query)**
-
-| 参数 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `kw` | string | 否 | 按标题模糊搜索 |
-| `category` | string | 否 | 分类过滤 |
-| `pan_type` | string | 否 | 网盘类型过滤，逗号分隔 |
-| `status` | string | 否 | `active` / `invalid` / `archived` |
-| `min_score` | int | 否 | 最低质量评分 |
-| `page` / `page_size` | int | 否 | 分页 |
-
-**响应示例**
-
-```json
-{
-  "code": 0,
-  "msg": "ok",
-  "data": {
-    "items": [
-      {
-        "id": 1001,
-        "title": "示例资源 4K 全集",
-        "title_norm": "示例资源 4k 全集",
-        "category": "剧集",
+        "feed_id": "B_xxxx",
         "pan_type": "quark",
-        "score": 85,
-        "status": "active",
-        "links": [
-          {
-            "pan_type": "quark",
-            "url": "https://pan.quark.cn/s/xxxxxxxx",
-            "password": "1234",
-            "alive": 1,
-            "checked_at": "2026-10-10T22:00:00+08:00"
-          }
-        ],
-        "collected_at": "2026-10-10T21:30:00+08:00",
-        "source_name": "pansou_api"
+        "url": "https://pan.quark.cn/s/xxxxxxxx",
+        "password": "1234",
+        "extracted_at": "2026-10-11T00:12:30+08:00"
       }
     ],
     "total": 1, "page": 1, "page_size": 20
@@ -193,380 +202,323 @@
 }
 ```
 
-#### 2.3.2 其他资源操作
+### 2.5 分析任务与产出
 
 | 接口名称 | 方式 | 路径 | 说明 |
 | --- | --- | --- | --- |
-| 获取资源详情 | `GET` | `/api/v1/resources/{resource_id}` | |
-| 手工创建资源 | `POST` | `/api/v1/resources` | Body: `title`, `links[]` |
-| 更新资源 | `PATCH` | `/api/v1/resources/{resource_id}` | 可改分类/评分/状态 |
-| 删除资源 | `DELETE` | `/api/v1/resources/{resource_id}` | |
-| 批量检测链接 | `POST` | `/api/v1/resources/check-links` | Body: `resource_ids[]`，异步执行 |
-| 单条资源发布 | `POST` | `/api/v1/resources/{resource_id}/publish` | Body: `target_ids[]`，创建发布任务 |
+| 创建分析任务 | `POST` | `/api/v1/analysis-runs` | 见下 |
+| 分析任务列表 | `GET` | `/api/v1/analysis-runs` | |
+| 分析任务详情 | `GET` | `/api/v1/analysis-runs/{run_id}` | 含进度与统计 |
+| 频道画像 | `GET` | `/api/v1/guilds/{guild_id}/profile` | `ChannelProfile` |
+| 发帖模板库 | `GET` | `/api/v1/guilds/{guild_id}/patterns` | `PostingPattern[]` |
+| 导出分析报告 | `GET` | `/api/v1/analysis-runs/{run_id}/report` | Query: `format=md\|html\|json` |
 
-**单条资源发布 - 请求/响应**
-
-```json
-// 请求
-{ "target_ids": [1, 2] }
-// 响应
-{ "code": 0, "msg": "ok", "data": { "task_ids": [5001, 5002] } }
-```
-
----
-
-### 2.4 发布目标 PublishTarget
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 获取发布目标列表 | `GET` | `/api/v1/publish-targets` | |
-| 新建发布目标 | `POST` | `/api/v1/publish-targets` | 见下 |
-| 更新发布目标 | `PATCH` | `/api/v1/publish-targets/{target_id}` | |
-| 删除发布目标 | `DELETE` | `/api/v1/publish-targets/{target_id}` | |
-| 获取目标当日配额使用 | `GET` | `/api/v1/publish-targets/{target_id}/quota` | 返回已用/剩余 |
-
-**新建发布目标 - 请求参数**
+**创建分析任务 - 请求参数**
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `guild_id` | string | 是 | 频道 ID |
-| `channel_id` | string | 是 | 子频道 ID，**必须是话题子频道** |
-| `mode` | string | 是 | `thread`（发帖，主通道） / `message`（发消息，补充） |
-| `template` | string | 否 | 模板名，默认 `thread_resource.md.j2` |
-| `daily_limit` | int | 否 | 每日本地配额上限 |
-| `enabled` | bool | 否 | 默认 `true` |
+| `guild_id` | string | 是 | 目标频道 |
+| `scope` | object | 否 | 样本范围：`since` / `until` / `channel_ids` / `limit` |
+| `dimensions` | string[] | 否 | 分析维度：`structure` / `link_style` / `semantics` / `authors` / `timing` |
+| `use_llm` | bool | 否 | 是否启用语义分析（默认 false） |
+| `llm_max_sample` | int | 否 | 送 LLM 最大样本数 |
+| `sample_strategy` | string | 否 | `stratified`（分层，默认）/ `recent` / `top` |
 
-**响应示例**
-
-```json
-{ "code": 0, "msg": "ok", "data": { "id": 3 } }
-```
-
-**配额查询 - 响应示例**
+**频道画像 - 响应示例**
 
 ```json
 {
   "code": 0, "msg": "ok",
   "data": {
-    "target_id": 3,
-    "date": "2026-10-10",
-    "daily_limit": 5,
-    "used": 2,
-    "remaining": 3,
-    "channel_type": "forum",
-    "channel_valid": true
-  }
-}
-```
-
----
-
-### 2.5 发布任务 PublishTask
-
-#### 2.5.1 查询发布任务
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 查询发布任务 |
-| 请求方式 | `GET` |
-| URL 路径 | `/api/v1/publish-tasks` |
-
-**请求参数 (Query)**：`status`、`target_id`、`resource_id`、`page`、`page_size`
-
-**响应示例**
-
-```json
-{
-  "code": 0, "msg": "ok",
-  "data": {
-    "items": [
+    "guild_id": "123456",
+    "feed_total": 1820,
+    "short_ratio": 0.62,
+    "top_topics": [["影视", 340], ["4K", 210], ["合集", 155]],
+    "pan_type_dist": { "quark": 420, "baidu": 310, "aliyun": 180, "115": 60 },
+    "active_authors": [["1441152xxx", 96], ["1441152yyy", 71]],
+    "peak_hours": [20, 21, 22, 12],
+    "link_style_dist": { "inline": 0.58, "link_flag": 0.12, "bare": 0.22, "none": 0.08 },
+    "patterns": [
       {
-        "id": 5001,
-        "resource_id": 1001,
-        "target_id": 3,
-        "status": "published",
-        "title": "示例资源 4K 全集",
-        "remote_task_id": "1645413752912602306",
-        "remote_thread_id": "B_59101362700301001441152186803328090X60-1645416537",
-        "retry_count": 0,
-        "error_msg": null,
-        "created_at": "2026-10-10T21:40:00+08:00",
-        "published_at": "2026-10-10T21:41:20+08:00"
+        "name": "剧集更新贴",
+        "feed_type": 2,
+        "title_template": "【合集】{title} {season} {quality}",
+        "body_structure": ["钩子", "简介", "链接区", "免责"],
+        "link_style": "inline",
+        "topic_names": ["影视", "合集"],
+        "image_range": [1, 6],
+        "typical_hours": [20, 21],
+        "sample_feed_ids": ["B_aaa", "B_bbb"],
+        "confidence": 0.82
       }
-    ],
-    "total": 1, "page": 1, "page_size": 20
+    ]
   }
 }
 ```
 
-**`status` 状态枚举**：`pending` / `rendering` / `publishing` / `auditing` / `published` / `rejected` / `failed`
+> `link_style_dist.bare` 的占比即是**低质发帖比例**（裸链接不可点击），是很有价值的运营指标。
 
-#### 2.5.2 其他发布操作
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 重试发布任务 | `POST` | `/api/v1/publish-tasks/{task_id}/retry` | 仅 `failed` / `rejected` 可重试 |
-| 撤回发布任务 | `POST` | `/api/v1/publish-tasks/{task_id}/revoke` | 调用 `DELETE /threads/{thread_id}` |
-| 获取发布日志 | `GET` | `/api/v1/publish-tasks/{task_id}/logs` | |
-
----
-
-### 2.6 系统配置与统计
+### 2.6 Agent
 
 | 接口名称 | 方式 | 路径 | 说明 |
 | --- | --- | --- | --- |
-| 获取仪表盘统计 | `GET` | `/api/v1/stats/dashboard` | 采集/入库/发布/审核通过率 |
-| 获取审核失败原因聚类 | `GET` | `/api/v1/stats/audit-failures` | 按原因聚合 |
+| 下发 Agent 任务 | `POST` | `/api/v1/agent/tasks` | Body: `goal`, `mode`, `budget` |
+| 查询任务 | `GET` | `/api/v1/agent/tasks/{task_id}` | 状态、步数、工具调用轨迹 |
+| 查询轨迹 | `GET` | `/api/v1/agent/tasks/{task_id}/trace` | 每步：工具、参数、结果摘要、耗时 |
+| 取消任务 | `POST` | `/api/v1/agent/tasks/{task_id}/cancel` | |
+| 可用工具列表 | `GET` | `/api/v1/agent/tools` | 返回工具名、描述、参数 schema |
+
+**下发 Agent 任务 - 请求示例**
+
+```json
+{
+  "goal": "分析频道 123456 的网盘资源发帖套路，并给出可复用模板",
+  "mode": "pipeline",
+  "budget": { "max_tool_calls": 200, "max_llm_cost_usd": 5 }
+}
+```
+
+**响应示例**
+
+```json
+{ "code": 0, "msg": "ok", "data": { "task_id": "t_20261011_001", "status": "running" } }
+```
+
+> **Phase 1 安全约束**：`/api/v1/agent/tools` 只返回 `read` 类工具；
+> 所有 `write` / `high-risk-write` 命令**不注册**，调用即返回 `40300`。
+
+### 2.7 统计与系统
+
+| 接口名称 | 方式 | 路径 | 说明 |
+| --- | --- | --- | --- |
+| 仪表盘 | `GET` | `/api/v1/stats/dashboard` | 采集量、帖子数、资源数、限流次数 |
+| 通道健康 | `GET` | `/api/v1/health/channel` | Token 状态、连通性、当前 transport |
+| 通道自检 | `POST` | `/api/v1/health/channel/probe` | 对应 CLI `doctor` |
 | 获取系统配置 | `GET` | `/api/v1/config` | 敏感项脱敏 |
 | 更新系统配置 | `PATCH` | `/api/v1/config` | |
-| 机器人健康检查 | `GET` | `/api/v1/health/qqbot` | WebSocket 在线状态、权限、私域 |
 
-**仪表盘统计 - 响应示例**
+**通道健康 - 响应示例**
 
 ```json
 {
   "code": 0, "msg": "ok",
   "data": {
-    "collected_today": 320,
-    "stored_today": 128,
-    "published_today": 4,
-    "audit_pass_rate": 0.75,
-    "pending_tasks": 12,
-    "failed_tasks": 3
+    "transport": "mcp",
+    "token_present": true,
+    "token_source": "file",
+    "authorized": true,
+    "connectivity": "ok",
+    "last_153_at": "2026-10-11T00:42:11+08:00",
+    "cli_version": "1.0.10"
   }
 }
 ```
 
----
-
-### 2.7 鉴权
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 登录 | `POST` | `/api/v1/auth/login` | Body: `username`, `password` |
-| 校验令牌 | `POST` | `/api/v1/auth/verify` | |
-| 登出 | `POST` | `/api/v1/auth/logout` | |
-
-**登录 - 响应示例**
-
-```json
-{ "code": 0, "msg": "ok", "data": { "token": "eyJhbGciOi...", "expires_in": 86400 } }
-```
-
----
-
-## 三、对接 QQ 开放平台接口
-
-> 来源：[bot-docs](https://github.com/tencent-connect/bot-docs)（官方）。此处仅列本项目实际使用的接口。
-
-### 3.1 鉴权
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 获取 AppAccessToken | `POST` | `/app/getAppAccessToken` | Body: `appId`, `clientSecret` |
-
-### 3.2 发布（核心）
-
-#### 3.2.1 发表帖子
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 发表帖子 |
-| 请求方式 | `PUT` |
-| URL 路径 | `/channels/{channel_id}/threads` |
-| 权限 | **`PrivateDomain`（私域机器人可用）** |
-| Content-Type | `application/json` |
-
-**请求参数 (Body)**
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `title` | string | 是 | 帖子标题 |
-| `content` | string | 是 | 帖子内容 |
-| `format` | uint32 | 是 | `1` 文本 / `2` HTML / `3` Markdown / `4` JSON(RichText) |
-
-**请求示例**
-
-```json
-{
-  "title": "示例资源 4K 全集",
-  "content": "**夸克网盘**：https://pan.quark.cn/s/xxxxxxxx （提取码：1234）",
-  "format": 3
-}
-```
-
-**响应示例**
-
-```json
-{ "task_id": "1645413752912602306", "create_time": "1645503180" }
-```
-
-> ⚠️ 返回 `task_id` **不等于发布成功**，需等待审核事件。
-
-#### 3.2.2 获取帖子列表
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 获取帖子列表 |
-| 请求方式 | `GET` |
-| URL 路径 | `/channels/{channel_id}/threads` |
-| 用途 | 审核超时兜底核对、`qqguild_scan` 采集器 |
-
-**响应示例**
-
-```json
-{
-  "threads": [
-    {
-      "guild_id": "75827011639035987",
-      "channel_id": "2324603",
-      "author_id": "144115218680332809",
-      "thread_info": {
-        "thread_id": "B_59101362700301001441152186803328090X60-1645416537",
-        "title": "帖子标题1",
-        "content": "{...RichText JSON...}",
-        "date_time": "2026-02-21T12:08:57+08:00"
-      }
-    }
-  ],
-  "is_finish": 1
-}
-```
-
-#### 3.2.3 获取 / 删除帖子
+### 2.8 鉴权
 
 | 接口名称 | 方式 | 路径 |
 | --- | --- | --- |
-| 获取帖子详情 | `GET` | `/channels/{channel_id}/threads/{thread_id}` |
-| 删除帖子 | `DELETE` | `/channels/{channel_id}/threads/{thread_id}` |
+| 登录（本系统后台） | `POST` | `/api/v1/auth/login` |
+| 校验令牌 | `POST` | `/api/v1/auth/verify` |
+| 登出 | `POST` | `/api/v1/auth/logout` |
+| 腾讯频道授权引导 | `POST` | `/api/v1/auth/channel/login` | 触发官方 CLI 登录流程，返回二维码/链接 |
 
-### 3.3 发消息（补充通道，受配额限制）
-
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 发送子频道消息 |
-| 请求方式 | `POST` |
-| URL 路径 | `/channels/{channel_id}/messages` |
-
-**请求参数 (Body)**
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `content` | string | 否 | 文本内容，支持内嵌格式 |
-| `msg_id` | string | 否 | 回复的消息 ID，**填了即为被动消息** |
-| `event_id` | string | 否 | 回复的事件 ID |
-| `image` | string | 否 | 图片 URL |
-| `markdown` | object | 否 | Markdown 消息对象 |
-| `ark` / `embed` | object | 否 | 卡片消息 |
-
-> `content`、`embed`、`ark`、`image`、`markdown` **至少填一个**。
-> **配额**：主动消息 20 条/天/子频道，2 子频道/天，5 条/秒/子频道。
-
-### 3.4 权限与信息
-
-| 接口名称 | 方式 | 路径 | 说明 |
-| --- | --- | --- | --- |
-| 获取当前机器人信息 | `GET` | `/users/@me` | |
-| 获取频道列表 | `GET` | `/users/@me/guilds` | |
-| 获取子频道列表 | `GET` | `/guilds/{guild_id}/channels` | 用于校验目标是否为话题子频道 |
-| 获取接口权限 | `GET` | `/guilds/{guild_id}/api_permission` | `auth_status=1` 表示已授权 |
-| 申请接口权限 | `POST` | `/guilds/{guild_id}/api_permission/demand` | 引导频道主授权 |
-
-### 3.5 事件（WebSocket 推送）
-
-| 事件 | Intents | 用途 |
-| --- | --- | --- |
-| `FORUM_THREAD_CREATE` | `FORUM_EVENT` | 回填 `remote_thread_id` |
-| `FORUM_THREAD_UPDATE` / `FORUM_THREAD_DELETE` | `FORUM_EVENT` | 状态同步 |
-| `FORUM_PUBLISH_AUDIT_RESULT` | `MESSAGE_AUDIT` | **发帖审核结果，落终态** |
-| `MESSAGE_AUDIT` | `MESSAGE_AUDIT` | 消息主动推送审核结果 |
-
-**审核事件示例**
-
-```json
-{
-  "guild_id": "47129941624960822",
-  "channel_id": "1661124",
-  "author_id": "144115218182563108",
-  "type": 1,
-  "result": 0,
-  "err_msg": "",
-  "thread_id": "B_8914b26116bb03001441152181867088220X60"
-}
-```
+> `auth/channel/login` **不实现**设备码协议，只负责**调起官方 CLI** 并回显 `verification_uri` 与二维码路径。
 
 ---
 
-## 四、对接 PanSou 接口
+## 三、腾讯频道通道接口
 
-> 来源：[fish2018/pansou](https://github.com/fish2018/pansou)。本项目**消费**其能力，不自建。
+### 3.1 通道抽象
 
-### 4.1 搜索资源
+所有频道能力经统一接口调用，屏蔽传输差异：
 
-| 项 | 值 |
-| --- | --- |
-| 接口名称 | 网盘资源聚合搜索 |
-| 请求方式 | `POST` / `GET` |
-| URL 路径 | `/api/search` |
-| 鉴权 | 取决于 `AUTH_ENABLED`，启用时携带 `Authorization: Bearer <token>` |
+```python
+class BaseChannelClient(ABC):
+    @abstractmethod
+    async def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """action: kebab-case 命令名（如 "get-guild-feeds"）
+        arguments: snake_case 参数（如 {"guild_id": "123", "get_type": 2}）"""
+```
 
-**请求参数 (Body)**
+| 实现 | 传输 | 用途 |
+| --- | --- | --- |
+| `MCPClient` | 直连 MCP 网关 | **主通道（纯协议）** |
+| `CLIClient` | `tencent-channel-cli` 子进程 | 降级兜底 |
 
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `kw` | string | 是 | 搜索关键词 |
-| `channels` | string[] | 否 | 搜索的 TG 频道列表 |
-| `plugins` | string[] | 否 | 指定插件 |
-| `res` | string | 否 | `all` / `results` / `merge`（默认 `merge`） |
-| `src` | string | 否 | `all` / `tg` / `plugin` |
-| `cloud_types` | string[] | 否 | `baidu` `aliyun` `quark` `guangya` `tianyi` `uc` `mobile` `115` `pikpak` `xunlei` `123` `magnet` `ed2k` |
-| `filter` | object | 否 | `{ "include": [...], "exclude": [...] }` |
-| `refresh` | bool | 否 | 强制刷新，跳过缓存 |
+配置 `CHANNEL_TRANSPORT=mcp|cli` 切换。
 
-**请求示例**
+### 3.2 MCP 协议（纯协议主通道）
+
+**端点**
+
+```http
+POST https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp
+Content-Type: application/json
+Authorization: Bearer <token>
+```
+
+**请求体（JSON-RPC 2.0）**
 
 ```json
 {
-  "kw": "示例资源",
-  "src": "all",
-  "res": "merge",
-  "cloud_types": ["quark", "baidu"],
-  "filter": { "include": ["全集", "合集"], "exclude": ["预告"] }
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "get_guild_feeds",
+    "arguments": { "guild_id": "123456", "get_type": 2, "count": 20 }
+  }
 }
 ```
 
-### 4.2 链接有效性检测
+**约定**
 
-| 项 | 值 |
+| 项 | 约定 |
 | --- | --- |
-| 接口名称 | 批量链接有效性检测 |
-| 请求方式 | `POST` |
-| URL 路径 | `/api/check/links` |
+| 命令名映射 | CLI `kebab-case` → MCP `snake_case`（如 `get-guild-feeds` → `get_guild_feeds`） |
+| 参数键名 | **snake_case**（与 CLI 的 stdin JSON 字段一致） |
+| 响应还原 | 网关返回可能为 camelCase，需统一还原为 snake_case 后交业务层 |
+| 错误分类 | `8011` → `AuthError`；`153` → `RateLimitError`；其他 → `ChannelError` |
 
-**请求参数 (Body)**
+**底层服务**
 
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| `items` | object[] | 是 | 待检测链接数组 |
-| `items[].disk_type` | string | 是 | `baidu` `aliyun` `quark` `tianyi` `uc` `mobile` `115` `xunlei` `123` |
-| `items[].url` | string | 是 | 完整分享链接 |
-| `items[].password` | string | 否 | 提取码 |
-| `proxy_url` | string | 否 | 本次检测使用的代理，支持 `http(s)://`、`socks5(h)://` |
-| `view_token` | string | 否 | 检测批次标识 |
-
-**请求示例**
-
-```json
-{
-  "items": [
-    { "disk_type": "quark", "url": "https://pan.quark.cn/s/abcdefg", "password": "1234" }
-  ],
-  "proxy_url": "socks5://127.0.0.1:1080",
-  "view_token": "quark-1710000000000"
-}
+```
+trpc.group_pro.open_developer_console.OpenDeveloperConsoleV2Trpc
 ```
 
-> **注意**：代理仅影响当前请求；使用代理时检测缓存按代理地址隔离。
+> 该端点为**内部接口**，官方可能调整。必须保留 `CLIClient` 作为降级路径。
+
+### 3.3 CLI 降级通道
+
+```bash
+# 通用形式
+tencent-channel-cli <domain> <action> [flags] --json
+
+# 推荐：stdin JSON 传参（避免转义与长度问题）
+echo '{"guild_id":"123456","get_type":2}' | tencent-channel-cli feed get-guild-feeds --json
+```
+
+| 项 | 约定 |
+| --- | --- |
+| 输出 | 统一为 `{"success":bool,"data":...}` / `{"success":false,"error":{...}}` |
+| Windows | 优先 `tencent-channel-cli.cmd`（`.ps1` 可能被策略拦截导致**卡死**） |
+| 超时 | 子进程必须设超时并强制 kill |
+| 自省 | `tencent-channel-cli schema <domain>.<action>` 查参数；`schema --search "<中文>"` 搜索 |
+| 预演 | `--dry-run` 只回显参数，不消耗配额（调试利器） |
+
+### 3.4 读接口清单
+
+> Phase 1 只允许调用本表。
+
+| domain | action | 说明 | 用途 |
+| --- | --- | --- | --- |
+| manage | `get-my-join-guild-info` | 我加入的频道 | 频道发现 |
+| manage | `search-guild-content` | 搜索频道/帖子/作者 | 频道发现 |
+| manage | `get-guild-info` | 频道资料 | 画像 |
+| manage | `get-guild-channel-list` | 版块列表 | 采集范围 |
+| manage | `get-share-info` | 解析分享链接 | 输入解析 |
+| manage | `get-guild-share-url` | 频道分享短链 | 展示 |
+| manage | `get-user-info` | 用户资料 | 作者画像 |
+| manage | `get-guild-member-list` | 成员列表 | 作者画像 |
+| manage | `guild-member-search` | 按昵称搜成员 | 作者画像 |
+| manage | `get-join-guild-setting` | 频道加入设置 | 加入前预检 |
+| feed | `get-guild-feeds` | **频道主页帖子** | 采集主接口 |
+| feed | `get-channel-timeline-feeds` | **版块帖子列表** | 采集主接口 |
+| feed | `get-feed-detail` | **帖子详情** | 正文片段 |
+| feed | `get-feed-comments` | 帖子评论 | 互动分析 |
+| feed | `get-next-page-replies` | 评论回复分页 | 互动分析 |
+| feed | `search-guild-feeds` | **频道内搜索帖子** | 关键词回溯 |
+| feed | `get-feed-share-url` | 帖子分享短链 | 展示 |
+| feed | `get-notices` | 互动消息 | （可选） |
+
+### 3.5 写接口清单（Phase 2）
+
+> **Phase 1 禁止注册**。
+
+| domain | action | risk | 说明 |
+| --- | --- | --- | --- |
+| feed | `publish-feed` | write | 发表帖子 |
+| feed | `alter-feed` | write | 编辑帖子 |
+| feed | `do-comment` | write | 发表/删除评论 |
+| feed | `do-reply` | write | 发表/删除回复 |
+| feed | `do-feed-prefer` | write | 帖子点赞 |
+| feed | `do-like` | write | 评论/回复点赞 |
+| feed | `del-feed` | **high-risk** | 删除帖子 |
+| feed | `move-feed` | write | 移动帖子 |
+| feed | `top-feed` | write | 置顶（需管理权限，本项目不可用） |
+| feed | `set-feed-essence` | write | 加精（需管理权限，本项目不可用） |
+| manage | `join-guild` / `search-and-join` | write | 加入频道 |
+| manage | `create-channel` / `modify-channel` | write | 版块管理（不可用） |
+| manage | `leave-guild` / `kick-guild-member` | **high-risk** | 不可用 |
+
+### 3.6 关键接口参数
+
+#### 3.6.1 `feed.get-guild-feeds` — 频道主页帖子
+
+| 参数 | 类型 | 默认 | 必填 | 说明 |
+| --- | --- | --- | --- | --- |
+| `guild_id` | string(uint) | — | ✅ | 频道 ID |
+| `get_type` | int | 2 | ✅ | **1=热门 2=最新**（传 0 返回空） |
+| `count` | int | 20 | | 每页数量 |
+| `feed_attach_info` | string | — | | 翻页令牌（上次返回原样透传） |
+
+#### 3.6.2 `feed.get-channel-timeline-feeds` — 版块帖子
+
+| 参数 | 类型 | 必填 |
+| --- | --- | --- |
+| `guild_id` | string | ✅ |
+| `channel_id` | string | ✅ |
+| `count` | int | |
+| `feed_attch_info` | string | |
+
+> ⚠️ stdin JSON 下该命令翻页字段名是 `feed_attch_info`（**少一个 a**），与 `get-guild-feeds` 的 `feed_attach_info` 不同。
+
+#### 3.6.3 `feed.get-feed-detail` — 帖子详情
+
+`feed_id`(✅) · `guild_id`(推荐) · `channel_id`
+
+#### 3.6.4 `feed.search-guild-feeds` — 频道内搜索
+
+`guild_id`(✅) · `query`（别名 `keyword`）· `next_page_cookie`（翻页）
+
+> 需**已加入**该频道，否则 `retCode 130000`。
+
+#### 3.6.5 `feed.publish-feed` — 发表帖子（Phase 2）
+
+| 参数 | 类型 | 说明 |
+| --- | --- | --- |
+| `guild_id` / `channel_id` | string(uint) | 普通用户模式**必填** |
+| `title` | string | 长贴必填；有标题**自动升级为长贴** |
+| `content` | string | 纯文本模式，**不渲染 Markdown**；与 `markdown_content` 互斥 |
+| `markdown_content` | string | **仅长贴**；支持 `[(0,N)](@img)`、`[video:N]` 占位符 |
+| `content_file` | string | 从 txt/md 读正文 |
+| `feed_type` | int | 1=短贴（默认）/ 2=长贴 |
+| `image` / `video` | string_array | 短贴 ≤18图/≤1视频；长贴 ≤50图/≤5视频 |
+| `at_user` | string_array | 格式 `tinyid:昵称`（**必须 tiny_id**） |
+| `link` | string_array | 格式 `url\|显示文字`（推荐内联语法） |
+| `topic_name` | string_array | 仅短贴支持 |
+
+**发布要点**
+
+- **裸 URL 不可点击** → 必须 `[显示文字](url)` 内联语法或 `--link`；
+- 短贴 ≤1000 **加权字**（中文=1，英文/数字=0.5）；长贴 ≤10000 字；
+- 长贴**不支持**话题标签，传入会直接报错；
+- 成功后**不返回 `feed_id`**，只返回分享短链。
+
+---
+
+## 四、（Phase 2）PanSou 对接
+
+用于扩充资源来源。接口同 v0.1：
+
+| 接口名称 | 方式 | 路径 |
+| --- | --- | --- |
+| 网盘资源聚合搜索 | `POST`/`GET` | `/api/search` |
+| 批量链接有效性检测 | `POST` | `/api/check/links` |
+
+参数与示例见 v0.1 版本记录；`cloud_types` 取值：
+`baidu` `aliyun` `quark` `guangya` `tianyi` `uc` `mobile` `115` `pikpak` `xunlei` `123` `magnet` `ed2k`。
 
 ---
 
@@ -579,26 +531,25 @@
 | `0` | 成功 |
 | `40001` | 参数校验失败 |
 | `40100` | 未认证 |
-| `40300` | 无权限 |
+| `40300` | 无权限（如 Phase 1 调用写工具） |
 | `40400` | 资源不存在 |
-| `40900` | 资源冲突（如重复采集源名称） |
-| `42200` | 业务规则拒绝（如非话题子频道、未过质量阈值） |
-| `42900` | **触发配额限制**（本地护栏或平台限频） |
+| `40900` | 资源冲突 |
+| `42200` | 业务规则拒绝（如未加入频道） |
+| `42900` | **触发平台频率限制（retCode 153）** |
 | `50000` | 服务内部错误 |
-| `50200` | 外部依赖异常（QQ API / PanSou / 检测服务） |
+| `50200` | 外部依赖异常（MCP 网关 / CLI） |
+| `50201` | **频道授权失效（retCode 8011），需重新登录** |
 
-### 5.2 QQ 开放平台错误
+### 5.2 腾讯频道 retCode
 
-详见官方错误码文档：[openapi/error/error.md](https://github.com/tencent-connect/bot-docs/blob/main/docs/develop/api-v2/openapi/error/error.md)
-
-**本项目重点关注的错误**
-
-| 场景 | 处理 |
-| --- | --- |
-| 主动消息失败 / 无权限 | 该通道不可用，改走发帖通道 |
-| 接口未授权（`auth_status != 1`） | 触发权限申请引导并告警 |
-| 频率限制 | 任务回退 `pending`，按退避策略延后 |
-| URL 未在白名单 | 发布前拦截，标记不可发布 |
+| retCode | 含义 | 处置 |
+| --- | --- | --- |
+| `8011` | 鉴权失败 / 未登录 | 重新 `login` |
+| `153` | 接口调用超过频率上限 | **sleep 70s 后重试一次**；仍失败则退避 |
+| `20047` | 频道需先加入才能浏览 | 引导 `search-and-join` |
+| `20006` | 加入频道后才可互动 | 先加入再评论/回复 |
+| `130000` | 搜索失败（未加入该频道） | 先加入再搜索 |
+| `10000` / `10001` | 通用错误 | 按 message 处理 |
 
 ---
 
@@ -606,4 +557,5 @@
 
 | 版本 | 日期 | 变更点 |
 | --- | --- | --- |
-| v0.1.0 | 2026-10-10 | 初稿：定义本系统 REST 接口、QQ 开放平台发帖/发消息接口对接清单、PanSou 搜索与检测接口对接清单 |
+| v0.2.0 | 2026-10-11 | **通道切换**：废弃 QQ 开放平台机器人接口，改为腾讯频道 CLI / MCP 网关；<br>新增「读接口清单 / 写接口清单 / MCP 协议 / CLI 降级通道」；<br>新增采集、分析、Agent、资源链接等本系统接口；<br>新增 `42900`、`50201` 错误码与频道 retCode 表 |
+| v0.1.0 | 2026-10-10 | 初稿：本系统 REST 接口、QQ 开放平台发帖/发消息对接、PanSou 对接 |
