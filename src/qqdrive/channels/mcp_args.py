@@ -1,0 +1,153 @@
+"""MCP 实参构造：把本项目统一的 snake_case 入参，转成网关真正要的形状。
+
+**为什么需要这一层**（都是实测踩出来的）：
+
+1. **工具名不一定等于命令名**
+   `search-guild-feeds` → `get_search_guild_feed`；`get-notices` → `get_interact_notice`
+2. **CLI 会自动补一堆默认参数，纯协议不补**
+   如 `get_guild_feeds` 少了 `sortOption` 就**只回 `feedAttachInfo`，没有 feeds**
+3. **参数名大小写不规则**
+   `keyword` → **`keyWord`**（大写 W）；`guild_id` → `guildIds: [...]`（复数 + 数组）
+4. **嵌套结构**：`channelSign` / `tab` / `filter` 等
+
+> 本模块的全部形状都来自 CLI 的 debug 日志（`mcp request body`），非猜测。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+#: 命令名 → MCP 工具名（不在此表中的按 kebab→snake 规则推导）
+MCP_TOOL_OVERRIDES: dict[str, str] = {
+    "search-guild-feeds": "get_search_guild_feed",
+    "get-notices": "get_interact_notice",
+}
+
+#: 我的调用会提供的**频道信息字段过滤**（照抄 CLI 的值）
+_GUILD_INFO_FILTER = {
+    "filter": {
+        "uint32CreateTime": 1, "uint32FaceSeq": 1, "uint32GuildName": 1,
+        "uint32GuildNumber": 1, "uint32MemberNum": 1, "uint32Profile": 1,
+    },
+    "userFilter": {"uint32Role": 1},
+}
+
+
+def mcp_tool_name(action: str) -> str:
+    """命令名 → MCP 工具名。"""
+    return MCP_TOOL_OVERRIDES.get(action, action.replace("-", "_"))
+
+
+# --- 逐个命令的实参构造 ---
+
+
+def _my_join_guild_info(a: dict) -> dict:
+    return {"bytesCookie": "", "filter": _GUILD_INFO_FILTER}
+
+
+def _guild_info(a: dict) -> dict:
+    return {
+        "filter": {"info": {"uint32CreateTime": 1, "uint32FaceSeq": 1,
+                            "uint32GuildName": 1, "uint32GuildNumber": 1,
+                            "uint32MemberNum": 1, "uint32Profile": 1}},
+        "reqGuildInfos": [{"guildId": str(a.get("guild_id") or "")}],
+    }
+
+
+def _guild_channel_list(a: dict) -> dict:
+    # 注意是**复数数组**
+    return {"guildIds": [str(a.get("guild_id") or "")]}
+
+
+def _search_guild_content(a: dict) -> dict:
+    return {
+        "keyWord": str(a.get("keyword") or a.get("key_word") or ""),
+        "tab": {"tabMask": "3"},
+        "channelConditionFilter": {"rankType": "CHANNEL_RANK_TYPE_SMART"},
+        "disableCorrectionQuery": False,
+        "sessionInfo": "",
+    }
+
+
+def _guild_feeds(a: dict) -> dict:
+    out: dict[str, Any] = {
+        "guildId": str(a.get("guild_id") or ""),
+        "getType": int(a.get("get_type") or 2),
+        "count": int(a.get("count") or 20),
+        "sortOption": int(a.get("sort_option") or 1),   # ★ 少了它会没有 feeds
+    }
+    if a.get("feed_attach_info"):
+        out["feedAttachInfo"] = a["feed_attach_info"]
+    return out
+
+
+def _feed_detail(a: dict) -> dict:
+    out = {"feedId": str(a.get("feed_id") or "")}
+    if a.get("guild_id"):
+        out["guildId"] = str(a["guild_id"])
+    if a.get("channel_id"):
+        out["channelId"] = str(a["channel_id"])
+    return out
+
+
+def _feed_comments(a: dict) -> dict:
+    return {
+        "feedId": str(a.get("feed_id") or ""),
+        "channelSign": {"guild_id": str(a.get("guild_id") or ""),
+                        "channel_id": str(a.get("channel_id") or "0")},
+        "listNum": int(a.get("list_num") or 20),
+        "rankingType": 0,
+        "render_sticker": True,
+        "replyListNum": 1,
+    }
+
+
+def _search_guild_feeds(a: dict) -> dict:
+    return {
+        "guildId": str(a.get("guild_id") or ""),
+        "query": str(a.get("query") or a.get("keyword") or ""),
+        "searchType": {"feedType": 0, "type": 2},
+    }
+
+
+def _notices(a: dict) -> dict:
+    return {"guildId": str(a.get("guild_id") or "0"),
+            "pageNum": int(a.get("page_num") or 20)}
+
+
+#: 命令名 → 构造器（未登记的走通用 camelCase 转换）
+_BUILDERS: dict[str, Callable[[dict], dict]] = {
+    "get-my-join-guild-info": _my_join_guild_info,
+    "get-guild-info": _guild_info,
+    "get-guild-channel-list": _guild_channel_list,
+    "search-guild-content": _search_guild_content,
+    "get-guild-feeds": _guild_feeds,
+    "get-feed-detail": _feed_detail,
+    "get-feed-comments": _feed_comments,
+    "search-guild-feeds": _search_guild_feeds,
+    "get-notices": _notices,
+}
+
+
+def build_mcp_args(action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """命令名 + 本项目入参 → MCP 实参。"""
+    builder = _BUILDERS.get(action)
+    if builder is not None:
+        return builder(arguments)
+    return _to_camel_keys(arguments)
+
+
+def _to_camel_keys(value: Any) -> Any:
+    """通用兜底：snake_case → camelCase。"""
+    if isinstance(value, dict):
+        return {_camel(k): _to_camel_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_camel_keys(v) for v in value]
+    return value
+
+
+def _camel(name: str) -> str:
+    if "_" not in name:
+        return name
+    head, *rest = name.split("_")
+    return head + "".join(p[:1].upper() + p[1:] for p in rest)

@@ -105,9 +105,38 @@ class CollectConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class StoreConfig:
+    """存储配置。"""
+
+    db_path: str = field(
+        default_factory=lambda: _env_str("DB_PATH", "data/qqdrive.db")
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SignConfig:
+    """本机夸克签名服务配置（用于口令解析）。
+
+    服务实现不在本仓库（见 redian 的 unidbg 签名机）。
+    未配置时口令解析会返回**环境故障**而不是"没有口令"。
+    """
+
+    host: str = field(default_factory=lambda: _env_str("QUARK_SIGN_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: _env_int("QUARK_SIGN_PORT", 29341))
+    token: str = field(default_factory=lambda: _env_str("QUARK_SIGN_TOKEN", ""))
+    timeout_s: float = field(default_factory=lambda: _env_float("QUARK_SIGN_TIMEOUT", 30.0))
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.token)
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     channel: ChannelConfig = field(default_factory=ChannelConfig)
     collect: CollectConfig = field(default_factory=CollectConfig)
+    store: StoreConfig = field(default_factory=StoreConfig)
+    sign: SignConfig = field(default_factory=SignConfig)
 
 
 def load_config() -> AppConfig:

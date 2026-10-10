@@ -30,6 +30,7 @@ import httpx
 
 from qqdrive.channels.actions import get_action
 from qqdrive.channels.base import BaseChannelClient
+from qqdrive.channels.mcp_args import build_mcp_args, mcp_tool_name
 from qqdrive.channels.ratelimit import TokenBucket, sleep_backoff
 from qqdrive.channels.token import TokenProvider
 from qqdrive.core.config import ChannelConfig
@@ -80,11 +81,16 @@ class MCPClient(BaseChannelClient):
 
     async def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         act = get_action(action)
+        arguments = act.resolve(arguments)
         payload = {
             "jsonrpc": "2.0",
             "id": next(self._ids),
             "method": "tools/call",
-            "params": {"name": act.mcp_tool, "arguments": to_camel_keys(arguments)},
+            "params": {
+                # 工具名与实参形状都由 `mcp_args` 统一决定（实测校准过）
+                "name": mcp_tool_name(action),
+                "arguments": build_mcp_args(action, arguments),
+            },
         }
         try:
             return await self._post(payload)

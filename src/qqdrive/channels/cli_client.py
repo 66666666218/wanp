@@ -38,7 +38,7 @@ class CLIClient(BaseChannelClient):
 
     async def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         act = get_action(action)
-        payload = json.dumps(arguments, ensure_ascii=False)
+        payload = json.dumps(act.resolve(arguments), ensure_ascii=False)
 
         try:
             return await self._run(act.domain, act.name, payload)

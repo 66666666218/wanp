@@ -182,16 +182,15 @@ def classify(text: str) -> str:
     return classify_cjk(text)
 
 
-def classify_cjk(text: str) -> str:
-    """判定文本里的中文串是不是口令候选。
+def find_cjk_tokens(text: str) -> list[str]:
+    """返回文本里**通过全部收紧条件**的中文口令串。
 
-    收紧依据（redian 实测 + 本项目在 120 条真实样本上的验证）：
-
-      * 真中文口令是 **8–16 个随机汉字**（redian ground truth：`伏脂乞台盆蛙盛洞座`）；
-      * **必须锚定引导词**（`夸↓` / `跨壳` / `自提` / `k壳`…）——
-        中文无空格，只按长度匹配会把普通标题整段吃掉（实测误报率 66% → 收紧后大幅下降）；
-      * 命中资源名特征词（`全集`/`第…集`/`4K`…）的按资源名处理。
+    与 `find_candidates` 不同：这里只给"锚定过引导词、长度合规、不含资源名特征词"
+    的串。**抽取阶段必须用它**，否则会把普通标题里的连续汉字整段收进来
+    （实测：120 条样本会误收 385 个片段）。
     """
+    out: list[str] = []
+    whole = text.strip()
     for m in CJK_CANDIDATE_RE.finditer(text):
         s = m.group(0)
         if not (CJK_TOKEN_MIN <= len(s) <= CJK_TOKEN_MAX):
@@ -199,13 +198,25 @@ def classify_cjk(text: str) -> str:
         if any(h in s for h in RESOURCE_HINTS):
             continue
         head = text[max(0, m.start() - _LEAD_LOOKBACK):m.start()]
-        if any(k in head for k in CJK_LEAD_MARKERS):
-            return KIND_CANDIDATE
-        # 整段文本就是这一个串 —— 对应 redian ground truth 的形态
-        #（夸克分享文案里真口令是**独占一行**的，如前例 `伏脂乞台盆蛙盛洞座`）
-        if not text[:m.start()].strip() and not text[m.end():].strip():
-            return KIND_CANDIDATE
-    return KIND_NOT_KOUling
+        anchored = any(k in head for k in CJK_LEAD_MARKERS)
+        # 整段文本就只有这一个串（redian ground truth 的形态）
+        standalone = (not text[:m.start()].strip() and not text[m.end():].strip())
+        if anchored or standalone or whole == s:
+            out.append(s)
+    return out
+
+
+def classify_cjk(text: str) -> str:
+    """判定文本里的中文串是不是口令候选。
+
+    收紧依据（redian 实测 + 本项目在 120 条真实样本上的验证）：
+
+      * 真中文口令是 **8-16 个随机汉字**（redian ground truth：`伏脂乞台盆蛙盛洞座`）；
+      * **必须锚定引导词**（`夸↓` / `跨壳` / `自提` / `k壳`…）——
+        中文无空格，只按长度匹配会把普通标题整段吃掉（实测误报 385 条）；
+      * 命中资源名特征词（`全集`/`第…集`/`4K`…）的按资源名处理。
+    """
+    return KIND_CANDIDATE if find_cjk_tokens(text) else KIND_NOT_KOUling
 
 
 def extract_resource_name(text: str, *, limit: int = 80) -> str | None:

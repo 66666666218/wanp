@@ -2,41 +2,92 @@
 
 一个**智能体（Agent）**，采集腾讯频道里的网盘资源帖子，并**分析别人是怎么发帖的**，为后续自动生成与发布打基础。
 
-> 当前状态：**M1 通道层已落地** —— 已能用自己写的客户端真实采集腾讯频道帖子；
-> 分析与 Agent 编排尚在设计中。
+> 当前状态：**Phase 1 完整系统已跑通** —— Agent 架构，采集/解析/分析/报告一条链贯通。
+> 真实实测：60 条帖子 → 46 条含资源线索（77%）→ 49 条解析成可用分享链（96%）。
 
 ---
 
 ## 快速开始
 
 ```bash
-# 1. 安装官方 CLI（提供通道能力）
+# 1. 官方 CLI（提供通道能力）
 npm install -g tencent-channel-cli
-
-# 2. 扫码登录（一次性）
-tencent-channel-cli login --json
+tencent-channel-cli login --json          # 扫码
 tencent-channel-cli login poll-token --json
 
-# 3. 安装本项目
+# 2. 装本项目
 pip install -e .
+cp .env.example .env                       # 按需修改
 
-# 4. 连通性自检
-CHANNEL_TRANSPORT=cli python -m qqdrive probe
+# 3. 通道自检
+python -m qqdrive probe
 
-# 5. 真实采集一个公开频道
-CHANNEL_TRANSPORT=cli python -m qqdrive feeds --guild-id 627586724049914461 --count 20
+# 4. 一句话跑完整条链路（Agent）
+python -m qqdrive agent "分析频道 627586724049914461 的网盘资源发帖套路"
 ```
 
-配置项见 [.env.example](./.env.example)。两种通道：
+**也可以分步来：**
+
+```bash
+python -m qqdrive tools                    # Agent 能用哪些工具
+python -m qqdrive search "网盘资源"          # 搜索并登记频道
+python -m qqdrive boards  <guild_id>        # 版块
+python -m qqdrive collect <guild_id>        # 采集帖子（含正文与资源链接）
+python -m qqdrive resolve                   # 口令 → 真实分享链接
+python -m qqdrive links --status ok         # 查看已解析的分享链
+python -m qqdrive analyze <guild_id>        # 频道画像（JSON）
+python -m qqdrive report  <guild_id> --out report.md
+```
+
+### 通道
 
 | 通道 | 说明 | 是否需要 Token |
 | --- | --- | --- |
 | `mcp` | **纯协议**直连 MCP 网关（主） | 需要 |
 | `cli` | 调 `tencent-channel-cli` 子进程（降级） | 不需要（CLI 自管鉴权） |
 
+> ⚠️ **纯协议路径必须用 MCP**：CLI 的简化输出会**丢弃链接 href**。
+> 实测同一批样本：CLI 测得正文含链接 **0/20**，纯协议测得 **8/20**。
+
+### 口令解析（可选）
+
+需要本机签名服务（redian 的 unidbg 签名机）：
+
 ```bash
-python -m pytest tests/ -q     # 19 项单测
+export QUARK_SIGN_TOKEN=<redian .env 里的值>
+export QUARK_SIGN_PORT=29341
 ```
+
+未配置时口令解析会返回 **环境故障**（而不是"没有口令"）—— 这是刻意的，避免一次抖动把整批线索永久判死。
+
+```bash
+python -m pytest tests/ -q     # 102 项测试
+```
+
+---
+
+## Agent 架构
+
+```
+                    ┌──────────────┐
+   目标（自然语言） → │ ChannelAgent │  pipeline（确定性）/ autonomous（LLM 驱动）
+                    └──────┬───────┘
+                           │ 调用
+                    ┌──────▼───────┐
+                    │ ToolRegistry │  只注册**只读**工具，写操作调不到
+                    └──────┬───────┘
+        ┌──────────┬───────┼────────┬──────────┐
+   search_ch  collect  resolve  analyze  build_report
+        └──────────┴───────┴────────┴──────────┘
+                           │
+              Collector / Resolver / Analyzer / Reporter
+                           │
+        MCPClient（纯协议） / CLIClient（降级）  ← BaseChannelClient 双实现
+                           │
+                    SQLite（幂等 upsert）
+```
+
+**护栏**：① 工具层只读；② 调用预算上限；③ 每步落审计轨迹；④ 失败不静默。
 
 ---
 

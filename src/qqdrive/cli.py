@@ -1,8 +1,19 @@
 """命令行入口。
 
-用法示例：
-    python -m qqdrive probe                      # 通道连通性自检
-    python -m qqdrive feeds --guild-id 627...    # 拉取频道帖子（原样输出 JSON）
+    python -m qqdrive <命令> [参数]
+
+命令一览：
+    probe                     通道连通性自检
+    tools                     列出 Agent 可用工具
+    search <关键词>            搜索腾讯频道并登记
+    channels                  列出本地已登记的频道
+    boards <guild_id>         列出频道版块
+    collect <guild_id>        采集帖子（含正文与资源链接）
+    resolve [--guild-id X]    解析资源线索（口令 → 分享链接）
+    links [--status S]        查看资源线索
+    analyze <guild_id>        频道画像（JSON）
+    report <guild_id>         生成 Markdown 报告
+    agent "<目标>"             Agent：一句话跑完整条链路
 """
 
 from __future__ import annotations
@@ -13,85 +24,241 @@ import json
 import sys
 from typing import Any
 
-from qqdrive.channels import build_client
-from qqdrive.core.config import load_config
+from qqdrive.app import build_app
 from qqdrive.core.errors import QQDriveError
 
 
-def _dump(obj: Any) -> None:
-    """以 UTF-8 安全地打印 JSON。"""
-    text = json.dumps(obj, ensure_ascii=False, indent=1)
+def _out(obj: Any) -> None:
+    """UTF-8 安全输出。"""
+    text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, indent=1)
     sys.stdout.buffer.write(text.encode("utf-8", "replace"))
     sys.stdout.buffer.write(b"\n")
 
 
-async def _probe(as_json: bool) -> int:
-    cfg = load_config()
-    client = build_client(cfg.channel)
-    print(f"[通道] transport={cfg.channel.transport}  端点={cfg.channel.mcp_endpoint}", file=sys.stderr)
+def _err(msg: str) -> None:
+    sys.stderr.buffer.write((msg + "\n").encode("utf-8", "replace"))
+
+
+# --- 异步命令 ---
+
+
+async def _probe() -> int:
+    app = build_app()
     try:
-        data = await client.call("get-my-join-guild-info", {})
+        data = await app.client.call("get-my-join-guild-info", {})
     except QQDriveError as exc:
-        print(f"[失败] {type(exc).__name__}: {exc}", file=sys.stderr)
+        _err(f"[失败] {type(exc).__name__}: {exc}")
         return 1
     finally:
-        await client.aclose()
-
-    total = data.get("total_count", 0)
-    print(f"[成功] 连通正常，已加入 {total} 个频道", file=sys.stderr)
-    if as_json:
-        _dump(data)
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[成功] 通道正常，transport={app.config.channel.transport}，"
+         f"已加入 {data.get('total_count', 0)} 个频道")
     return 0
 
 
-async def _feeds(guild_id: str, get_type: int, count: int, as_json: bool) -> int:
-    cfg = load_config()
-    client = build_client(cfg.channel)
+async def _search(keyword: str) -> int:
+    app = build_app()
     try:
-        data = await client.call(
-            "get-guild-feeds",
-            {"guild_id": guild_id, "get_type": get_type, "count": count},
-        )
-    except QQDriveError as exc:
-        print(f"[失败] {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+        chans = await app.collector.discover_channels(keyword)
     finally:
-        await client.aclose()
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[成功] 搜索到 {len(chans)} 个频道并已登记")
+    for c in chans:
+        _out(f"  {c.guild_id}  {c.name}  ({c.member_count} 人)")
+    return 0
 
-    feeds = data.get("feeds") or []
-    print(f"[成功] 取得 {len(feeds)} 条帖子 (has_more={data.get('has_more')})", file=sys.stderr)
-    if as_json:
-        _dump(data)
+
+async def _boards(guild_id: str) -> int:
+    app = build_app()
+    try:
+        boards = await app.collector.refresh_boards(guild_id)
+    finally:
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[成功] {len(boards)} 个版块")
+    for b in boards:
+        _out(f"  {b.channel_id}  {b.name}")
+    return 0
+
+
+async def _collect(guild_id: str, pages: int, get_type: int) -> int:
+    app = build_app()
+    try:
+        run = await app.collector.collect_guild(guild_id, pages=pages, get_type=get_type)
+    finally:
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[成功] {json.dumps(run.summary(), ensure_ascii=False)}")
+    return 0
+
+
+async def _resolve(guild_id: str, limit: int) -> int:
+    app = build_app()
+    try:
+        stats = await app.resolver.resolve_pending(guild_id=guild_id or None, limit=limit)
+    finally:
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[完成] {json.dumps(stats.as_dict(), ensure_ascii=False)}")
+    return 0
+
+
+async def _agent(goal: str, mode: str, budget: int) -> int:
+    app = build_app()
+    agent = app.build_agent(budget=budget)
+    try:
+        result = await agent.run(goal, mode=mode)
+    finally:
+        await app.client.aclose()
+        app.store.close()
+    _err("[Agent] " + json.dumps(result.summary(), ensure_ascii=False))
+    if not result.ok:
+        _err(f"[失败] {result.error}")
+        return 1
+    if result.report:
+        _out(result.report)
+    elif result.profile:
+        _out(result.profile)
+    return 0
+
+
+# --- 同步命令 ---
+
+
+def _channels() -> int:
+    app = build_app(need_sign_service=False)
+    try:
+        rows = [{"guild_id": c.guild_id, "name": c.name,
+                 "member_count": c.member_count,
+                 "feeds": len(app.store.list_feeds(guild_id=c.guild_id)),
+                 "last_collected_at": c.last_collected_at}
+                for c in app.store.list_channels()]
+    finally:
+        app.store.close()
+    _out(rows)
+    return 0
+
+
+def _links(status: str, guild_id: str, limit: int) -> int:
+    app = build_app(need_sign_service=False)
+    try:
+        links = app.store.list_links(status=status or None,
+                                     guild_id=guild_id or None, limit=limit)
+        rows = [{"kind": l.kind, "pan_type": l.pan_type, "status": l.resolve_status,
+                 "share_url": l.share_url, "raw": l.raw[:60], "feed_id": l.feed_id}
+                for l in links]
+    finally:
+        app.store.close()
+    _out(rows)
+    return 0
+
+
+def _analyze(guild_id: str) -> int:
+    from qqdrive.services.analyzer import analyze_guild
+    app = build_app(need_sign_service=False)
+    try:
+        profile = analyze_guild(app.store, guild_id).as_dict()
+    finally:
+        app.store.close()
+    _out(profile)
+    return 0
+
+
+def _report(guild_id: str, out_path: str) -> int:
+    from qqdrive.services.analyzer import analyze_guild
+    from qqdrive.services.reporter import render_markdown
+    app = build_app(need_sign_service=False)
+    try:
+        profile = analyze_guild(app.store, guild_id)
+        links = app.store.list_links(guild_id=guild_id, status="ok")
+        md = render_markdown(profile, raw_links=[
+            {"pan_type": l.pan_type, "share_url": l.share_url, "feed_id": l.feed_id}
+            for l in links])
+    finally:
+        app.store.close()
+    if out_path:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(md)
+        _err(f"[成功] 报告已写入 {out_path}")
     else:
-        for f in feeds:
-            print(f"  - {f.get('feed_id')}  {f.get('author')}  {(f.get('title') or '')[:50]}")
+        _out(md)
+    return 0
+
+
+def _tools() -> int:
+    from qqdrive.agent.builtin_tools import build_registry
+    _out(build_registry().describe())
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="qqdrive", description="腾讯频道网盘资源采集与分析 Agent")
-    parser.add_argument("--json", action="store_true", help="输出原始 JSON")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser(prog="qqdrive", description="腾讯频道网盘资源 Agent")
+    sub = p.add_subparsers(dest="cmd", required=True)
 
-    # 每个子命令也接受 --json，避免必须写在子命令之前
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true", help="输出原始 JSON")
+    sub.add_parser("probe", help="通道连通性自检")
+    sub.add_parser("tools", help="列出 Agent 可用工具")
+    sub.add_parser("channels", help="列出本地已登记的频道")
 
-    sub.add_parser("probe", parents=[common], help="通道连通性自检")
+    s = sub.add_parser("search", help="搜索腾讯频道并登记")
+    s.add_argument("keyword")
 
-    p_feeds = sub.add_parser("feeds", parents=[common], help="拉取频道帖子")
-    p_feeds.add_argument("--guild-id", required=True)
-    p_feeds.add_argument("--get-type", type=int, default=2, choices=(1, 2), help="1=热门 2=最新")
-    p_feeds.add_argument("--count", type=int, default=20)
+    s = sub.add_parser("boards", help="列出频道版块")
+    s.add_argument("guild_id")
 
-    args = parser.parse_args(argv)
+    s = sub.add_parser("collect", help="采集频道帖子")
+    s.add_argument("guild_id")
+    s.add_argument("--pages", type=int, default=3)
+    s.add_argument("--get-type", type=int, default=2, choices=(1, 2))
 
-    if args.cmd == "probe":
-        return asyncio.run(_probe(args.json))
-    if args.cmd == "feeds":
-        return asyncio.run(_feeds(args.guild_id, args.get_type, args.count, args.json))
+    s = sub.add_parser("resolve", help="解析资源线索（口令 → 分享链接）")
+    s.add_argument("--guild-id", default="")
+    s.add_argument("--limit", type=int, default=100)
 
-    parser.error(f"未知命令: {args.cmd}")
+    s = sub.add_parser("links", help="查看资源线索")
+    s.add_argument("--status", default="")
+    s.add_argument("--guild-id", default="")
+    s.add_argument("--limit", type=int, default=50)
+
+    s = sub.add_parser("analyze", help="频道画像")
+    s.add_argument("guild_id")
+
+    s = sub.add_parser("report", help="生成 Markdown 报告")
+    s.add_argument("guild_id")
+    s.add_argument("--out", default="")
+
+    s = sub.add_parser("agent", help="Agent：一句话跑完整条链路")
+    s.add_argument("goal")
+    s.add_argument("--mode", default="pipeline", choices=("pipeline", "autonomous"))
+    s.add_argument("--budget", type=int, default=200)
+
+    a = p.parse_args(argv)
+
+    if a.cmd == "probe":
+        return asyncio.run(_probe())
+    if a.cmd == "tools":
+        return _tools()
+    if a.cmd == "channels":
+        return _channels()
+    if a.cmd == "search":
+        return asyncio.run(_search(a.keyword))
+    if a.cmd == "boards":
+        return asyncio.run(_boards(a.guild_id))
+    if a.cmd == "collect":
+        return asyncio.run(_collect(a.guild_id, a.pages, a.get_type))
+    if a.cmd == "resolve":
+        return asyncio.run(_resolve(a.guild_id, a.limit))
+    if a.cmd == "links":
+        return _links(a.status, a.guild_id, a.limit)
+    if a.cmd == "analyze":
+        return _analyze(a.guild_id)
+    if a.cmd == "report":
+        return _report(a.guild_id, a.out)
+    if a.cmd == "agent":
+        return asyncio.run(_agent(a.goal, a.mode, a.budget))
+
+    p.error(f"未知命令: {a.cmd}")
     return 2
 
 

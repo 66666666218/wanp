@@ -24,16 +24,28 @@ class Action:
     mcp_tool: str      # snake_case，如 get_guild_feeds
     risk: str          # read / write / high-risk-write
     summary: str = ""
+    #: 调用时必须补的默认参数（snake_case）。
+    #: ⚠️ CLI 会自动补这些，**纯协议直调必须自己带上** ——
+    #: 实测漏掉 `sort_option` 时 `get_guild_feeds` 只回 `feedAttachInfo`，**没有 feeds**。
+    defaults: tuple[tuple[str, object], ...] = ()
+
+    def resolve(self, arguments: dict) -> dict:
+        """合并默认参数（调用方传的优先）。"""
+        merged = dict(self.defaults)
+        merged.update(arguments)
+        return merged
 
 
-def _mk(name: str, domain: str, risk: str, summary: str = "") -> Action:
+def _mk(name: str, domain: str, risk: str, summary: str = "",
+        defaults: tuple[tuple[str, object], ...] = ()) -> Action:
     return Action(name=name, domain=domain, mcp_tool=name.replace("-", "_"),
-                  risk=risk, summary=summary)
+                  risk=risk, summary=summary, defaults=defaults)
 
 
 # --- feed 域 ---
 _FEED = [
-    _mk("get-guild-feeds", "feed", READ, "获取腾讯频道主页帖子"),
+    _mk("get-guild-feeds", "feed", READ, "获取腾讯频道主页帖子",
+        defaults=(("sort_option", 1),)),
     _mk("get-channel-timeline-feeds", "feed", READ, "获取版块帖子列表"),
     _mk("get-feed-detail", "feed", READ, "查看帖子详情"),
     _mk("get-feed-comments", "feed", READ, "查看帖子评论"),

@@ -1,0 +1,357 @@
+"""SQLite 存储层。
+
+选 SQLite 的理由：Phase 1 是单机采集分析，**零运维**比并发重要；
+schema 与 repository 接口保持中立，将来换 PostgreSQL 只需替换本文件。
+
+工程纪律（照抄 redian 的教训）：
+    * **幂等**：所有写入都是 upsert，重复采集只更新不重复插入；
+    * **原始留存**：`feed.raw_json` 保留采集时的原始响应，
+      因为分析口径会迭代，没有原始数据就要重新采集；
+    * **失败要留痕**：`collect_run` 记录限流次数，用于反推平台配额。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from qqdrive.models.entities import (
+    Board,
+    Channel,
+    CollectRun,
+    Feed,
+    ResourceLink,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS channel (
+    guild_id          TEXT PRIMARY KEY,
+    name              TEXT NOT NULL DEFAULT '',
+    profile           TEXT NOT NULL DEFAULT '',
+    member_count      INTEGER NOT NULL DEFAULT 0,
+    guild_number      TEXT NOT NULL DEFAULT '',
+    share_url         TEXT NOT NULL DEFAULT '',
+    joined            INTEGER NOT NULL DEFAULT 0,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    last_collected_at INTEGER,
+    created_at        INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS board (
+    guild_id   TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (guild_id, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS feed (
+    feed_id          TEXT PRIMARY KEY,
+    guild_id         TEXT NOT NULL,
+    author           TEXT NOT NULL DEFAULT '',
+    author_id        TEXT NOT NULL DEFAULT '',
+    title            TEXT NOT NULL DEFAULT '',
+    content          TEXT NOT NULL DEFAULT '',
+    feed_type        INTEGER NOT NULL DEFAULT 0,
+    channel_id       TEXT NOT NULL DEFAULT '',
+    channel_name     TEXT NOT NULL DEFAULT '',
+    images           INTEGER NOT NULL DEFAULT 0,
+    comment_count    INTEGER NOT NULL DEFAULT 0,
+    prefer_count     INTEGER NOT NULL DEFAULT 0,
+    create_time      INTEGER NOT NULL DEFAULT 0,
+    create_time_str  TEXT NOT NULL DEFAULT '',
+    share_url        TEXT NOT NULL DEFAULT '',
+    detail_fetched   INTEGER NOT NULL DEFAULT 0,
+    collected_at     INTEGER NOT NULL DEFAULT 0,
+    raw_json         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_feed_guild ON feed(guild_id, create_time DESC);
+CREATE INDEX IF NOT EXISTS idx_feed_detail ON feed(detail_fetched);
+
+CREATE TABLE IF NOT EXISTS resource_link (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id        TEXT NOT NULL,
+    guild_id       TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    pan_type       TEXT NOT NULL DEFAULT 'unknown',
+    display_text   TEXT NOT NULL DEFAULT '',
+    raw            TEXT NOT NULL,
+    resolve_status TEXT NOT NULL DEFAULT 'pending',
+    pwd_id         TEXT NOT NULL DEFAULT '',
+    share_url      TEXT NOT NULL DEFAULT '',
+    resolve_reason TEXT NOT NULL DEFAULT '',
+    resolved_at    INTEGER,
+    UNIQUE (feed_id, kind, raw)
+);
+CREATE INDEX IF NOT EXISTS idx_link_status ON resource_link(resolve_status);
+CREATE INDEX IF NOT EXISTS idx_link_guild ON resource_link(guild_id, pan_type);
+
+CREATE TABLE IF NOT EXISTS collect_run (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id        TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    finished_at     INTEGER,
+    list_requests   INTEGER NOT NULL DEFAULT 0,
+    detail_requests INTEGER NOT NULL DEFAULT 0,
+    feeds_new       INTEGER NOT NULL DEFAULT 0,
+    feeds_updated   INTEGER NOT NULL DEFAULT 0,
+    rate_limited    INTEGER NOT NULL DEFAULT 0,
+    errors_json     TEXT NOT NULL DEFAULT '[]'
+);
+"""
+
+
+class Store:
+    """数据访问层。"""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._conn = sqlite3.connect(path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.executescript(SCHEMA)
+        self._conn.commit()
+
+    # --- 生命周期 ---
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        try:
+            yield self._conn
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    # --- channel ---
+
+    def upsert_channel(self, ch: Channel) -> None:
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO channel (guild_id,name,profile,member_count,guild_number,
+                                        share_url,joined,enabled,last_collected_at,created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(guild_id) DO UPDATE SET
+                     name=excluded.name, profile=excluded.profile,
+                     member_count=excluded.member_count, guild_number=excluded.guild_number,
+                     share_url=excluded.share_url, joined=excluded.joined""",
+                (ch.guild_id, ch.name, ch.profile, ch.member_count, ch.guild_number,
+                 ch.share_url, int(ch.joined), int(ch.enabled), ch.last_collected_at,
+                 ch.created_at),
+            )
+
+    def get_channel(self, guild_id: str) -> Channel | None:
+        row = self._conn.execute(
+            "SELECT * FROM channel WHERE guild_id=?", (guild_id,)
+        ).fetchone()
+        return _row_to_channel(row) if row else None
+
+    def list_channels(self, *, enabled_only: bool = False) -> list[Channel]:
+        sql = "SELECT * FROM channel"
+        if enabled_only:
+            sql += " WHERE enabled=1"
+        sql += " ORDER BY member_count DESC"
+        return [_row_to_channel(r) for r in self._conn.execute(sql)]
+
+    def mark_collected(self, guild_id: str, ts: int | None = None) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE channel SET last_collected_at=? WHERE guild_id=?",
+                      (ts or int(time.time()), guild_id))
+
+    # --- board ---
+
+    def upsert_boards(self, boards: list[Board]) -> int:
+        if not boards:
+            return 0
+        with self.tx() as c:
+            c.executemany(
+                """INSERT INTO board (guild_id,channel_id,name) VALUES (?,?,?)
+                   ON CONFLICT(guild_id,channel_id) DO UPDATE SET name=excluded.name""",
+                [(b.guild_id, b.channel_id, b.name) for b in boards],
+            )
+        return len(boards)
+
+    def list_boards(self, guild_id: str) -> list[Board]:
+        return [Board(guild_id=r["guild_id"], channel_id=r["channel_id"], name=r["name"])
+                for r in self._conn.execute(
+                    "SELECT * FROM board WHERE guild_id=? ORDER BY channel_id", (guild_id,))]
+
+    # --- feed ---
+
+    def upsert_feeds(self, feeds: list[Feed]) -> tuple[int, int]:
+        """写入帖子。返回 (新增, 更新)。"""
+        if not feeds:
+            return (0, 0)
+        ids = [f.feed_id for f in feeds]
+        existing = {r[0] for r in self._conn.execute(
+            f"SELECT feed_id FROM feed WHERE feed_id IN ({','.join('?' * len(ids))})", ids)}
+        with self.tx() as c:
+            c.executemany(
+                """INSERT INTO feed (feed_id,guild_id,author,author_id,title,content,feed_type,
+                        channel_id,channel_name,images,comment_count,prefer_count,create_time,
+                        create_time_str,share_url,detail_fetched,collected_at,raw_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(feed_id) DO UPDATE SET
+                     author=excluded.author, title=excluded.title,
+                     content=CASE WHEN excluded.content<>'' THEN excluded.content ELSE feed.content END,
+                     feed_type=CASE WHEN excluded.feed_type<>0 THEN excluded.feed_type ELSE feed.feed_type END,
+                     channel_id=CASE WHEN excluded.channel_id<>'' THEN excluded.channel_id ELSE feed.channel_id END,
+                     channel_name=CASE WHEN excluded.channel_name<>'' THEN excluded.channel_name ELSE feed.channel_name END,
+                     images=excluded.images, comment_count=excluded.comment_count,
+                     prefer_count=excluded.prefer_count, share_url=excluded.share_url,
+                     detail_fetched=MAX(feed.detail_fetched, excluded.detail_fetched),
+                     collected_at=excluded.collected_at, raw_json=excluded.raw_json""",
+                [(_feed_row(f)) for f in feeds],
+            )
+        new = len([i for i in ids if i not in existing])
+        return (new, len(ids) - new)
+
+    def list_feeds(self, *, guild_id: str | None = None, need_detail: bool = False,
+                   limit: int | None = None) -> list[Feed]:
+        sql, args = "SELECT * FROM feed", []
+        conds = []
+        if guild_id:
+            conds.append("guild_id=?")
+            args.append(guild_id)
+        if need_detail:
+            conds.append("detail_fetched=0")
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY create_time DESC"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return [_row_to_feed(r) for r in self._conn.execute(sql, args)]
+
+    # --- resource_link ---
+
+    def upsert_links(self, links: list[ResourceLink]) -> int:
+        if not links:
+            return 0
+        with self.tx() as c:
+            c.executemany(
+                """INSERT INTO resource_link (feed_id,guild_id,kind,pan_type,display_text,raw,
+                        resolve_status,pwd_id,share_url,resolve_reason,resolved_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(feed_id,kind,raw) DO UPDATE SET
+                     pan_type=excluded.pan_type, display_text=excluded.display_text,
+                     resolve_status=excluded.resolve_status, pwd_id=excluded.pwd_id,
+                     share_url=excluded.share_url, resolve_reason=excluded.resolve_reason,
+                     resolved_at=excluded.resolved_at""",
+                [(l.feed_id, l.guild_id, l.kind, l.pan_type, l.display_text, l.raw,
+                  l.resolve_status, l.pwd_id, l.share_url, l.resolve_reason, l.resolved_at)
+                 for l in links],
+            )
+        return len(links)
+
+    def list_links(self, *, status: str | None = None, guild_id: str | None = None,
+                   limit: int | None = None) -> list[ResourceLink]:
+        sql, args = "SELECT * FROM resource_link", []
+        conds = []
+        if status:
+            conds.append("resolve_status=?")
+            args.append(status)
+        if guild_id:
+            conds.append("guild_id=?")
+            args.append(guild_id)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY id DESC"
+        if limit:
+            sql += f" LIMIT {int(limit)}"
+        return [_row_to_link(r) for r in self._conn.execute(sql, args)]
+
+    async def _noop(self) -> None:  # 占位，保持接口形状稳定
+        return None
+
+    # --- collect_run ---
+
+    def start_run(self, guild_id: str) -> CollectRun:
+        run = CollectRun(guild_id=guild_id)
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT INTO collect_run (guild_id,started_at) VALUES (?,?)",
+                (guild_id, run.started_at))
+            run.id = int(cur.lastrowid or 0)
+        return run
+
+    def finish_run(self, run: CollectRun) -> None:
+        run.finished_at = int(time.time())
+        with self.tx() as c:
+            c.execute(
+                """UPDATE collect_run SET finished_at=?,list_requests=?,detail_requests=?,
+                       feeds_new=?,feeds_updated=?,rate_limited=?,errors_json=? WHERE id=?""",
+                (run.finished_at, run.list_requests, run.detail_requests, run.feeds_new,
+                 run.feeds_updated, run.rate_limited, json.dumps(run.errors, ensure_ascii=False),
+                 run.id),
+            )
+
+    def rate_probe(self, *, guild_id: str | None = None, hours: int = 24) -> dict[str, Any]:
+        """配额探测：用 `collect_run` 反推平台限流的真实阈值。"""
+        since = int(time.time()) - hours * 3600
+        sql = ("SELECT COUNT(*) n, COALESCE(SUM(list_requests+detail_requests),0) req,"
+               " COALESCE(SUM(rate_limited),0) rl FROM collect_run WHERE started_at>=?")
+        args: list[Any] = [since]
+        if guild_id:
+            sql += " AND guild_id=?"
+            args.append(guild_id)
+        row = self._conn.execute(sql, args).fetchone()
+        total_req = row["req"] or 0
+        return {
+            "window_hours": hours,
+            "runs": row["n"],
+            "requests": total_req,
+            "rate_limited_153": row["rl"],
+            "suggested_qps": round(1.0 / max(2.0, total_req / max(1, hours * 3600)), 3),
+        }
+
+
+# --- 行 → 实体 ---
+
+def _feed_row(f: Feed) -> tuple[Any, ...]:
+    return (f.feed_id, f.guild_id, f.author, f.author_id, f.title, f.content, f.feed_type,
+            f.channel_id, f.channel_name, f.images, f.comment_count, f.prefer_count,
+            f.create_time, f.create_time_str, f.share_url, int(f.detail_fetched),
+            f.collected_at, json.dumps(f.raw, ensure_ascii=False))
+
+
+def _row_to_channel(r: sqlite3.Row) -> Channel:
+    return Channel(guild_id=r["guild_id"], name=r["name"], profile=r["profile"],
+                   member_count=r["member_count"], guild_number=r["guild_number"],
+                   share_url=r["share_url"], joined=bool(r["joined"]),
+                   enabled=bool(r["enabled"]), last_collected_at=r["last_collected_at"],
+                   created_at=r["created_at"])
+
+
+def _row_to_feed(r: sqlite3.Row) -> Feed:
+    return Feed(feed_id=r["feed_id"], guild_id=r["guild_id"], author=r["author"],
+                author_id=r["author_id"], title=r["title"], content=r["content"],
+                feed_type=r["feed_type"], channel_id=r["channel_id"],
+                channel_name=r["channel_name"], images=r["images"],
+                comment_count=r["comment_count"], prefer_count=r["prefer_count"],
+                create_time=r["create_time"], create_time_str=r["create_time_str"],
+                share_url=r["share_url"], detail_fetched=bool(r["detail_fetched"]),
+                collected_at=r["collected_at"],
+                raw=json.loads(r["raw_json"] or "{}"))
+
+
+def _row_to_link(r: sqlite3.Row) -> ResourceLink:
+    return ResourceLink(feed_id=r["feed_id"], guild_id=r["guild_id"], kind=r["kind"],
+                        pan_type=r["pan_type"], display_text=r["display_text"],
+                        raw=r["raw"], resolve_status=r["resolve_status"],
+                        pwd_id=r["pwd_id"], share_url=r["share_url"],
+                        resolve_reason=r["resolve_reason"], resolved_at=r["resolved_at"])
