@@ -34,3 +34,7 @@ logs/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# --- 本机凭据（防御性忽略）---
+.qqdrive/
+token
