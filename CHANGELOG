@@ -1,0 +1,11 @@
+# CHANGELOG
+
+所有对本项目的代码与文档变更均记录于此，最新记录置顶。
+
+格式：`- [YYYY-MM-DD HH:MM] <Type>: <Description> (Files: <File list>)`
+
+Type 取值：`FEAT` 新功能 / `FIX` 修复 / `REFACTOR` 重构 / `DOCS` 文档 / `CHORE` 杂项
+
+---
+
+- [2026-10-10 23:58] DOCS: 立项。完成 QQ频道网盘资源采集与自动发帖系统的开发文档、GitHub 开源项目调研报告、API 文档，并初始化 Git 仓库 (Files: doc/开发文档.md, doc/参考项目调研.md, doc/API.md, CHANGELOG, README.md, .gitignore)

@@ -1,0 +1,36 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Node / 前端 ---
+node_modules/
+dist/
+*.local
+.vite/
+
+# --- 环境与凭证（严禁提交） ---
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+session/
+
+# --- 运行数据 ---
+data/
+logs/
+*.log
+*.db
+*.sqlite3
+
+# --- 编辑器 / 系统 ---
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
