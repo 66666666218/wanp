@@ -770,7 +770,13 @@ async def test_publisher_circuit_breaker_on_repeated_rate_limit(tmp_path):
 
 
 def test_publish_gap_default_is_conservative():
-    """发帖间隔默认必须是保守值 —— 实测连发 2 条（3s 间隔）就限流。"""
+    """发帖间隔默认必须保守。
+
+    实测（2026-10-11）：
+      · 发**自己的**频道：10/30/60 秒间隔均未限流
+      · 发**别人的**频道（普通成员）：3 秒间隔连发 2 条即「操作过于频繁」
+    取 30 秒覆盖两种场景。下限断言设 30，防止将来被改回个位数。
+    """
     from qqdrive.core.config import PublishConfig
     cfg = PublishConfig()
-    assert cfg.gap_seconds >= 60, f"发帖间隔 {cfg.gap_seconds}s 过于激进"
+    assert cfg.gap_seconds >= 30, f"发帖间隔 {cfg.gap_seconds}s 过于激进（实测 3s 会限流）"
