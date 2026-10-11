@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS collect_run (
     finished_at     INTEGER,
     list_requests   INTEGER NOT NULL DEFAULT 0,
     detail_requests INTEGER NOT NULL DEFAULT 0,
+    comment_requests INTEGER NOT NULL DEFAULT 0,
     feeds_new       INTEGER NOT NULL DEFAULT 0,
     feeds_updated   INTEGER NOT NULL DEFAULT 0,
     rate_limited    INTEGER NOT NULL DEFAULT 0,
@@ -116,7 +117,23 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    #: 后加的列 (表, 列名, 列定义) —— SQLite 不会自动补，必须显式 ADD COLUMN
+    _LATER_COLUMNS: tuple[tuple[str, str, str], ...] = (
+        ("collect_run", "comment_requests", "INTEGER NOT NULL DEFAULT 0"),
+    )
+
+    def _migrate(self) -> None:
+        """给已存在的老库补上后加的列。
+
+        不做版本表 —— 我们只加列、不改列，用 `PRAGMA table_info` 判断即可。
+        """
+        for table, column, decl in self._LATER_COLUMNS:
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     # --- 生命周期 ---
 
@@ -294,8 +311,10 @@ class Store:
         with self.tx() as c:
             c.execute(
                 """UPDATE collect_run SET finished_at=?,list_requests=?,detail_requests=?,
-                       feeds_new=?,feeds_updated=?,rate_limited=?,errors_json=? WHERE id=?""",
-                (run.finished_at, run.list_requests, run.detail_requests, run.feeds_new,
+                       comment_requests=?,feeds_new=?,feeds_updated=?,rate_limited=?,
+                       errors_json=? WHERE id=?""",
+                (run.finished_at, run.list_requests, run.detail_requests,
+                 run.comment_requests, run.feeds_new,
                  run.feeds_updated, run.rate_limited, json.dumps(run.errors, ensure_ascii=False),
                  run.id),
             )
@@ -303,7 +322,7 @@ class Store:
     def rate_probe(self, *, guild_id: str | None = None, hours: int = 24) -> dict[str, Any]:
         """配额探测：用 `collect_run` 反推平台限流的真实阈值。"""
         since = int(time.time()) - hours * 3600
-        sql = ("SELECT COUNT(*) n, COALESCE(SUM(list_requests+detail_requests),0) req,"
+        sql = ("SELECT COUNT(*) n, COALESCE(SUM(list_requests+detail_requests+comment_requests),0) req,"
                " COALESCE(SUM(rate_limited),0) rl FROM collect_run WHERE started_at>=?")
         args: list[Any] = [since]
         if guild_id:

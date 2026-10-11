@@ -21,6 +21,8 @@ from qqdrive.core.errors import QQDriveError, RateLimitError
 from qqdrive.models.entities import Board, Channel, CollectRun, Feed
 from qqdrive.services.normalize import (
     extract_links,
+    extract_links_from_comments,
+    normalize_comments,
     normalize_boards,
     normalize_channel_search,
     normalize_feed_detail,
@@ -61,7 +63,8 @@ class Collector:
     # --- 帖子 ---
 
     async def collect_guild(self, guild_id: str, *, pages: int = 3, get_type: int = 2,
-                            page_size: int = 20) -> CollectRun:
+                            page_size: int = 20, with_comments: bool = False,
+                            max_comment_fetches: int = 30) -> CollectRun:
         """采集一个频道的帖子。
 
         Args:
@@ -69,12 +72,17 @@ class Collector:
             pages: 最多翻多少页。
             get_type: 1=热门 2=最新。
             page_size: 每页数量。
+            with_comments: 是否对**正文没有线索**的帖子补取评论。
+                实测不少频道把口令藏在评论里（正文只写"自取⬇️"），
+                不取评论会把这批资源整批漏掉。
+            max_comment_fetches: 单次运行最多补多少条评论（控制配额消耗）。
 
         Returns:
             CollectRun: 本次运行的量化记录（含限流次数）。
         """
         run = self._store.start_run(guild_id)
         attach: str | None = None
+        all_feeds: list[Feed] = []
 
         for page in range(1, pages + 1):
             args: dict[str, Any] = {"guild_id": guild_id, "get_type": get_type,
@@ -97,6 +105,7 @@ class Collector:
                 break
 
             written = await self._persist(feeds, run)
+            all_feeds.extend(feeds)
 
             # 纯协议路径列表已含详情；CLI 路径需要补详情
             if any(not f.detail_fetched for f in feeds):
@@ -110,9 +119,38 @@ class Collector:
                 await self._pause()
             del written
 
+        if with_comments:
+            await self._fill_comments(guild_id, all_feeds, run,
+                                      limit=max_comment_fetches)
+
         self._store.mark_collected(guild_id)
         self._store.finish_run(run)
         return run
+
+    async def _fill_comments(self, guild_id: str, feeds: list[Feed],
+                             run: CollectRun, *, limit: int) -> None:
+        """对**正文没有线索**的帖子补取评论（`自取⬇️` 那类频道的资源在这里）。"""
+        linked = {l.feed_id for l in self._store.list_links(guild_id=guild_id)}
+        targets = [f for f in feeds if f.feed_id not in linked][:limit]
+        if not targets:
+            return
+
+        for f in targets:
+            try:
+                data = await self._client.call(
+                    "get-feed-comments", {"feed_id": f.feed_id, "guild_id": guild_id})
+            except RateLimitError as exc:
+                run.rate_limited += 1
+                run.errors.append(f"comments {f.feed_id} 限流: {exc}")
+                break
+            except QQDriveError as exc:
+                run.errors.append(f"comments {f.feed_id} 失败: {exc}")
+                continue
+            run.comment_requests += 1
+            links = extract_links_from_comments(normalize_comments(data), f)
+            if links:
+                self._store.upsert_links(links)
+            await self._pause()
 
     async def _persist(self, feeds: list[Feed], run: CollectRun) -> int:
         new, updated = self._store.upsert_feeds(feeds)

@@ -23,6 +23,7 @@ from qqdrive.analyzer import richtext
 from qqdrive.analyzer.kouling import ASCII_TOKEN_RE, find_cjk_tokens
 from qqdrive.analyzer.pan import find_pan_urls
 from qqdrive.models.entities import (
+    LINK_KIND_COMMENT,
     LINK_KIND_HYPERLINK,
     LINK_KIND_KOUling,
     LINK_KIND_PLAIN_URL,
@@ -106,6 +107,94 @@ def normalize_boards(data: dict[str, Any], guild_id: str) -> list[Board]:
                 out.append(Board(guild_id=gid, channel_id=cid,
                                  name=decode_b64(ch.get("channelName"))))
     return out
+
+
+# --- 评论（第四种承载方式）---
+#
+# ⚠️ 实测（2026-10-11）：不少频道**正文只写"自取⬇️"，资源口令藏在评论里**，
+# 而且评论的 `content` 是 **base64 编码的 protobuf**，解出来才是人话：
+#
+#     我用夸克网盘给你分享了「D 斗」，点击链接或复制整段内容，打开「夸克APP」即可获取。
+#     /~07f63apjcb~:/
+#
+# 资源名还被刻意打断（`H‑火‑柴‑盒‑.`、`C.此.处.通.往.星.`）以规避检测。
+
+_PRINTABLE_RE = None
+
+
+def decode_comment_content(content: Any) -> str:
+    """解开评论 `content`：base64 → 去掉控制字节的可读文本。
+
+    解不开就按原样返回 —— 有些通道的评论本来就是明文。
+    """
+    global _PRINTABLE_RE
+    if _PRINTABLE_RE is None:
+        import re
+        _PRINTABLE_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]+")
+
+    s = str(content or "")
+    if not s:
+        return ""
+    import base64
+    import binascii
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except (binascii.Error, ValueError):
+        return s                      # 不是 base64 → 本来就是明文
+    text = raw.decode("utf-8", "ignore")
+    if not text:
+        return s
+    return _PRINTABLE_RE.sub(" ", text).strip()
+
+
+def normalize_comments(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """归一化评论响应。兼容 `vecComment` 与 CLI 扁平形状。"""
+    items = data.get("vecComment")
+    if items is None:
+        items = data.get("comments") or []
+    if isinstance(items, dict):
+        items = [items]
+    out: list[dict[str, Any]] = []
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        out.append({
+            "comment_id": str(c.get("id") or ""),
+            "text": decode_comment_content(c.get("content")),
+            "create_time": int(str(c.get("createTime") or 0) or 0),
+            "author": str((c.get("postUser") or {}).get("nick") or ""),
+        })
+    return out
+
+
+def extract_links_from_comments(comments: list[dict[str, Any]],
+                                feed: Feed) -> list[ResourceLink]:
+    """从评论里抽资源线索（口令为主）。
+
+    这是**正文没线索时**的兜底 —— 正是那些被判"非资源号"的频道真正的资源所在。
+    """
+    links: list[ResourceLink] = []
+    seen: set[str] = set()
+    for c in comments:
+        text = str(c.get("text") or "")
+        if not text:
+            continue
+        for m in ASCII_TOKEN_RE.finditer(text):
+            key = m.group(0)
+            if key in seen:
+                continue
+            seen.add(key)
+            links.append(ResourceLink(feed_id=feed.feed_id, guild_id=feed.guild_id,
+                                      kind=LINK_KIND_COMMENT, pan_type="unknown_token",
+                                      display_text="评论口令", raw=key))
+        for token in find_cjk_tokens(text):
+            if token in seen:
+                continue
+            seen.add(token)
+            links.append(ResourceLink(feed_id=feed.feed_id, guild_id=feed.guild_id,
+                                      kind=LINK_KIND_COMMENT, pan_type="unknown_token",
+                                      display_text="评论口令", raw=token))
+    return links
 
 
 # --- 列表/详情响应 → Feed ---

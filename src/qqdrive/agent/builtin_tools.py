@@ -106,6 +106,18 @@ def build_registry() -> ToolRegistry:
             raw_links=[{"pan_type": l.pan_type, "share_url": l.share_url,
                         "feed_id": l.feed_id} for l in resolved])
 
+    # --- 频道质量 ---
+
+    @reg.tool("rank_channels",
+              "给本地频道按质量评级（A=强资源号 … D=非资源号），用于决定采谁")
+    async def rank_channels_tool(ctx: AgentContext) -> dict[str, Any]:
+        from qqdrive.services.quality import rank_channels, summarize
+        qs = rank_channels(ctx.store)
+        return {
+            "summary": summarize(qs),
+            "top": [q.as_dict() for q in qs[:15]],
+        }
+
     # --- 运维 ---
 
     @reg.tool("rate_probe", "查看平台限流情况（用于判断配额）",

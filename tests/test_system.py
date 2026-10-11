@@ -229,3 +229,128 @@ def test_tool_registry_rejects_unknown():
     reg = ToolRegistry()
     r = asyncio.run(reg.call("nope", None))
     assert r.ok is False and "未注册" in r.error
+
+
+# --- 频道质量评级 ---
+
+def test_quality_high_link_rate_is_grade_a():
+    from qqdrive.services.quality import Grade, rate_channel
+    q = rate_channel("G", "资源号", feeds=40, feeds_with_link=40, links=40,
+                     links_attempted=0, links_resolved=0)
+    assert q.grade is Grade.A
+    assert q.is_resource_channel is True
+
+
+def test_quality_pending_links_do_not_downgrade():
+    """回归：**还没尝试解析**不能说成"解析失败"。
+
+    2026-10-11 实测踩过：分母用了全部线索，导致 510 条 pending 把
+    100% 含线索率的好频道误降到 C 档。
+    """
+    from qqdrive.services.quality import Grade, rate_channel
+    q = rate_channel("G", "资源号", feeds=40, feeds_with_link=40, links=40,
+                     links_attempted=0, links_resolved=0)
+    assert q.grade is Grade.A, "pending 不该触发降档"
+    assert "尚未尝试解析" in q.reason
+
+
+def test_quality_low_resolve_rate_downgrades_when_attempted():
+    """已尝试且成功率低，才该降档。"""
+    from qqdrive.services.quality import Grade, rate_channel
+    q = rate_channel("G", "死链条", feeds=40, feeds_with_link=30, links=30,
+                     links_attempted=20, links_resolved=2)
+    assert q.grade is Grade.C
+    assert "疑似死链" in q.reason
+
+
+def test_quality_small_sample_unknown():
+    from qqdrive.services.quality import Grade, rate_channel
+    q = rate_channel("G", "新号", feeds=3, feeds_with_link=3, links=3,
+                     links_attempted=0, links_resolved=0)
+    assert q.grade is Grade.UNKNOWN
+
+
+def test_quality_non_resource_channel_is_d():
+    from qqdrive.services.quality import Grade, rate_channel
+    q = rate_channel("G", "闲聊群", feeds=40, feeds_with_link=1, links=1,
+                     links_attempted=1, links_resolved=1)
+    assert q.grade is Grade.D
+    assert q.is_resource_channel is False
+
+
+# --- 评论承载（第四种方式，2026-10-11 实测）---
+
+#: 真实评论 content（base64），解码后是「我用夸克网盘给你分享了…」
+_REAL_COMMENT_1 = ("CpEBCAESABqKAQqHAeaIkeeUqOWkuOWFi+e9keebmOe7meS9oOWIhuS6q+S6huOAjEQg"
+                   "5paX44CN77yM54K55Ye76ZO+5o6l5oiW5aSN5Yi25pW05q615YaF5a6577yM5omT5byA"
+                   "44CM5aS45YWLQVBQ44CN5Y2z5Y+v6I635Y+W44CCCi9+MDdmNjNhcGpjYn46Lw==")
+
+
+def test_decode_comment_content_base64():
+    from qqdrive.services.normalize import decode_comment_content
+    text = decode_comment_content(_REAL_COMMENT_1)
+    assert "我用夸克网盘给你分享了" in text
+    assert "/~07f63apjcb~:/" in text
+
+
+def test_decode_comment_content_passthrough_plain():
+    from qqdrive.services.normalize import decode_comment_content
+    assert decode_comment_content("普通评论") == "普通评论"
+    assert decode_comment_content("") == ""
+
+
+def test_normalize_comments_raw_shape():
+    from qqdrive.services.normalize import normalize_comments
+    data = {"vecComment": [{"id": "c_1", "content": _REAL_COMMENT_1,
+                            "createTime": "1791648233",
+                            "postUser": {"nick": "某人"}}]}
+    cs = normalize_comments(data)
+    assert len(cs) == 1
+    assert cs[0]["author"] == "某人"
+    assert "/~07f63apjcb~:/" in cs[0]["text"]
+
+
+def test_extract_links_from_comments():
+    """正文没线索时，评论就是资源所在 —— 被判'非资源号'的频道多半栽在这。"""
+    from qqdrive.services.normalize import (extract_links_from_comments,
+                                            normalize_comments)
+    data = {"vecComment": [{"id": "c_1", "content": _REAL_COMMENT_1}]}
+    feed = Feed(feed_id="B_9", guild_id="G1")
+    links = extract_links_from_comments(normalize_comments(data), feed)
+    assert len(links) == 1
+    assert links[0].kind == "comment_kouling"
+    # ASCII 正则捕获到 ~ 为止；后面的 `:/` 由 kouling.derive_fields 补回
+    assert links[0].raw == "/~07f63apjcb~"
+
+
+def test_extract_links_from_comments_empty():
+    from qqdrive.services.normalize import extract_links_from_comments
+    assert extract_links_from_comments([], Feed(feed_id="B", guild_id="G")) == []
+
+
+# --- 存储迁移 ---
+
+def test_store_migration_adds_later_column(tmp_path):
+    """老库没有后加的列时，Store 应自动补上而不是报错。"""
+    import sqlite3
+    from qqdrive.store.repository import Store
+    db = tmp_path / "old.db"
+    # 模拟"老版本建的库"：有基础列，但缺后加的 comment_requests
+    con = sqlite3.connect(db)
+    con.execute("""CREATE TABLE collect_run (
+        id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, started_at INTEGER NOT NULL,
+        finished_at INTEGER, list_requests INTEGER NOT NULL DEFAULT 0,
+        detail_requests INTEGER NOT NULL DEFAULT 0, feeds_new INTEGER NOT NULL DEFAULT 0,
+        feeds_updated INTEGER NOT NULL DEFAULT 0, rate_limited INTEGER NOT NULL DEFAULT 0,
+        errors_json TEXT NOT NULL DEFAULT '[]')""")
+    con.commit()
+    con.close()
+
+    s = Store(str(db))          # 应触发迁移
+    try:
+        run = s.start_run("G1")
+        run.comment_requests = 3
+        s.finish_run(run)        # 不报 no such column
+        assert s.rate_probe(hours=1)["requests"] == 3
+    finally:
+        s.close()

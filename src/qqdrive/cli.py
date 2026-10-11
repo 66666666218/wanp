@@ -83,36 +83,56 @@ async def _boards(guild_id: str) -> int:
     return 0
 
 
-async def _collect(guild_id: str, pages: int, get_type: int, all_channels: bool = False) -> int:
+async def _collect(guild_id: str, pages: int, get_type: int,
+                   all_channels: bool = False, min_grade: str = "",
+                   with_comments: bool = False, max_comments: int = 30) -> int:
     app = build_app()
     targets: list[str] = []
     try:
         if all_channels:
             targets = [c.guild_id for c in app.store.list_channels(enabled_only=True)]
+            if min_grade:
+                from qqdrive.services.quality import Grade, rank_channels
+                order = {"A": 0, "B": 1, "?": 2, "C": 3, "D": 4}
+                try:
+                    cutoff = order[Grade(min_grade).value]
+                except ValueError:
+                    _err(f"[错误] --min-grade 只能是 A/B/C/D，收到 {min_grade!r}")
+                    return 2
+                keep = {q.guild_id for q in rank_channels(app.store)
+                        if order[q.grade.value] <= cutoff and q.feeds > 0}
+                before = len(targets)
+                targets = [t for t in targets if t in keep]
+                _err(f"[筛选] --min-grade={min_grade}：{before} → {len(targets)} 个频道")
             if not targets:
-                _err("[跳过] 本地没有已登记的频道，先跑 `qqdrive search <关键词>`")
+                _err("[跳过] 没有符合条件的频道，先跑 `qqdrive search <关键词>` 与 `qqdrive collect --all`")
                 return 1
             _err(f"[批量] 共 {len(targets)} 个频道，每频道最多 {pages} 页")
         else:
             targets = [guild_id]
 
         total = {"channels": 0, "feeds_new": 0, "list_requests": 0,
-                 "detail_requests": 0, "rate_limited": 0, "errors": 0}
+                 "detail_requests": 0, "comment_requests": 0,
+                 "rate_limited": 0, "errors": 0}
         for i, gid in enumerate(targets, 1):
             try:
-                run = await app.collector.collect_guild(gid, pages=pages, get_type=get_type)
+                run = await app.collector.collect_guild(
+                    gid, pages=pages, get_type=get_type,
+                    with_comments=with_comments, max_comment_fetches=max_comments)
             except QQDriveError as exc:
                 total["errors"] += 1
                 _err(f"  [{i}/{len(targets)}] {gid} 失败: {type(exc).__name__}: {exc}")
                 continue
             s = run.summary()
             total["channels"] += 1
-            for k in ("feeds_new", "list_requests", "detail_requests", "rate_limited"):
+            for k in ("feeds_new", "list_requests", "detail_requests",
+                      "comment_requests", "rate_limited"):
                 total[k] += s.get(k, 0)
             total["errors"] += len(s.get("errors") or [])
             name = (app.store.get_channel(gid).name if app.store.get_channel(gid) else gid)
             _err(f"  [{i}/{len(targets)}] {name}: +{s['feeds_new']} 条 "
-                 f"(请求{s['list_requests']+s['detail_requests']} 限流{s['rate_limited']})")
+                 f"(请求{s['list_requests']+s['detail_requests']+s['comment_requests']} "
+                 f"评论{s['comment_requests']} 限流{s['rate_limited']})")
             # 一个频道限流了，就别继续硬冲其余频道
             if s.get("rate_limited"):
                 _err("  [中止] 已触发限流，停止后续频道采集")
@@ -201,6 +221,31 @@ def _links(status: str, guild_id: str, limit: int) -> int:
     return 0
 
 
+def _quality(min_grade: str, limit: int) -> int:
+    """频道质量评级。"""
+    from qqdrive.services.quality import Grade, rank_channels, summarize
+    app = build_app(need_sign_service=False)
+    try:
+        qs = rank_channels(app.store)
+    finally:
+        app.store.close()
+
+    order = {"A": 0, "B": 1, "?": 2, "C": 3, "D": 4}
+    if min_grade:
+        try:
+            cutoff = order[Grade(min_grade).value]
+        except ValueError:
+            _err(f"[错误] --min-grade 只能是 A/B/C/D，收到 {min_grade!r}")
+            return 2
+        qs = [q for q in qs if order[q.grade.value] <= cutoff]
+
+    s = summarize(qs)
+    _err(f"[概览] {s['channels']} 个频道，其中资源号 {s['resource_channels']} 个；"
+         f"各档: {s['by_grade']}")
+    _out([q.as_dict() for q in qs[:limit]])
+    return 0
+
+
 def _analyze(guild_id: str) -> int:
     from qqdrive.services.analyzer import analyze_guild
     app = build_app(need_sign_service=False)
@@ -258,6 +303,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--all", action="store_true", help="采集本地全部已登记频道")
     s.add_argument("--pages", type=int, default=3)
     s.add_argument("--get-type", type=int, default=2, choices=(1, 2))
+    s.add_argument("--min-grade", default="",
+                   help="仅采集不低于该质量档的频道（A/B/C/D），与 --all 配合")
+    s.add_argument("--with-comments", action="store_true",
+                   help="对正文没有线索的帖子补取评论（部分频道的口令藏在评论里）")
+    s.add_argument("--max-comments", type=int, default=30,
+                   help="单频道最多补取多少条评论，默认 30")
 
     s = sub.add_parser("resolve", help="解析资源线索（口令 → 分享链接）")
     s.add_argument("--guild-id", default="")
@@ -266,6 +317,10 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("links", help="查看资源线索")
     s.add_argument("--status", default="")
     s.add_argument("--guild-id", default="")
+    s.add_argument("--limit", type=int, default=50)
+
+    s = sub.add_parser("quality", help="频道质量评级（决定采谁）")
+    s.add_argument("--min-grade", default="", help="只看不低于该档的：A/B/C/D")
     s.add_argument("--limit", type=int, default=50)
 
     s = sub.add_parser("analyze", help="频道画像")
@@ -295,11 +350,14 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "collect":
         if not a.guild_id and not a.all:
             p.error("collect 需要 guild_id，或用 --all")
-        return asyncio.run(_collect(a.guild_id, a.pages, a.get_type, a.all))
+        return asyncio.run(_collect(a.guild_id, a.pages, a.get_type, a.all,
+                                    a.min_grade, a.with_comments, a.max_comments))
     if a.cmd == "resolve":
         return asyncio.run(_resolve(a.guild_id, a.limit))
     if a.cmd == "links":
         return _links(a.status, a.guild_id, a.limit)
+    if a.cmd == "quality":
+        return _quality(a.min_grade, a.limit)
     if a.cmd == "analyze":
         return _analyze(a.guild_id)
     if a.cmd == "report":

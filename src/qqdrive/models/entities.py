@@ -14,6 +14,10 @@ from typing import Any
 LINK_KIND_HYPERLINK = "hyperlink"    # 正文里的超链接（urlContent.url）
 LINK_KIND_KOUling = "kouling"        # 口令（ASCII 或中文）
 LINK_KIND_PLAIN_URL = "plain_url"    # 正文里的明文网盘 URL
+#: 评论区的口令。**实测第四种承载方式**（2026-10-11）：
+#: 不少频道正文只写"自取⬇️"，资源口令藏在评论里，且评论 content 是 **base64 编码**。
+#: 典型形态：`我用夸克网盘给你分享了「D 斗」，…  /~07f63apjcb~:/`
+LINK_KIND_COMMENT = "comment_kouling"
 
 RESOLVE_PENDING = "pending"          # 待解析
 RESOLVE_OK = "ok"                    # 解析成功，拿到 pwd_id
@@ -106,6 +110,7 @@ class CollectRun:
     finished_at: int | None = None
     list_requests: int = 0
     detail_requests: int = 0
+    comment_requests: int = 0
     feeds_new: int = 0
     feeds_updated: int = 0
     rate_limited: int = 0           # 命中 retCode 153 的次数
@@ -121,6 +126,7 @@ class CollectRun:
             "duration_s": self.duration_s,
             "list_requests": self.list_requests,
             "detail_requests": self.detail_requests,
+            "comment_requests": self.comment_requests,
             "feeds_new": self.feeds_new,
             "feeds_updated": self.feeds_updated,
             "rate_limited": self.rate_limited,
