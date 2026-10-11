@@ -317,6 +317,25 @@ def _formats(guild_id: str, across: bool, min_grade: str) -> int:
     return 0
 
 
+def _match(resource: str) -> int:
+    """频道匹配：哪些频道适合发（给定资源时）或整体定位清单。"""
+    from qqdrive.services.matching import build_match_table, suggest_targets
+    from qqdrive.services.quality import Grade, rank_channels
+    app = build_app(need_sign_service=False)
+    try:
+        qs = rank_channels(app.store)
+        order = {"A": 0, "B": 1, "?": 2, "C": 3, "D": 4}
+        gids = [q.guild_id for q in qs
+                if order[q.grade.value] <= 1 and q.feeds > 0]
+        if resource:
+            _out(suggest_targets(app.store, resource, gids))
+        else:
+            _out(build_match_table(app.store, gids))
+    finally:
+        app.store.close()
+    return 0
+
+
 def _analyze(guild_id: str) -> int:
     from qqdrive.services.analyzer import analyze_guild
     app = build_app(need_sign_service=False)
@@ -405,6 +424,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--across", action="store_true", help="跨频道汇总最通用的模板")
     s.add_argument("--min-grade", default="", help="跨频道时限定质量档，默认 B")
 
+    s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
+    s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
+
     s = sub.add_parser("analyze", help="频道画像")
     s.add_argument("guild_id")
 
@@ -444,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
         return _quality(a.min_grade, a.limit)
     if a.cmd == "formats":
         return _formats(a.guild_id, a.across, a.min_grade)
+    if a.cmd == "match":
+        return _match(a.resource)
     if a.cmd == "analyze":
         return _analyze(a.guild_id)
     if a.cmd == "report":

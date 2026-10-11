@@ -488,3 +488,45 @@ def test_quark_drive_requires_cookie():
     from qqdrive.services.quark import QuarkAuthError, QuarkDrive
     with pytest.raises(QuarkAuthError):
         QuarkDrive("")
+
+
+# --- 频道匹配 ---
+
+def test_classify_channel_from_name():
+    """频道名比帖子标题可靠 —— 这是本项目实际可用的分类信号。"""
+    from qqdrive.services.matching import classify_channel
+    assert classify_channel("四六级资料分享") == "学习资料"
+    assert classify_channel("红果短剧免费看") == "短剧"
+    assert classify_channel("二次元动漫资源库") == "动漫"
+    assert classify_channel("夸克网盘影视4k专区") == "影视"
+    assert classify_channel("夸克网盘资源共享站") == "网盘综合"
+    assert classify_channel("某个没听过的名字") == "未分类"
+
+
+def test_classify_content_is_weak_by_design():
+    """如实记录：资源标题基本判不出类别（实测 76% 落到「其他」）。
+
+    这条测试是**防止未来有人误以为它能用**。
+    """
+    from qqdrive.services.matching import classify_content
+    assert classify_content("闪电侠") == "其他"          # 是电影，但标题没说
+    assert classify_content("G 诡秘之主 特别篇（2026）") == "其他"
+    # 只有标题里明说了才判得出
+    assert classify_content("【韩剧】我的大叔") == "韩剧"
+
+
+def test_suggest_targets_falls_back_to_generic(tmp_path):
+    """资源判不出类别时，兜底推「网盘综合」号，而不是不给建议。"""
+    from qqdrive.services.matching import suggest_targets
+    store = Store(str(tmp_path / "m.db"))
+    try:
+        store.upsert_channel(Channel(guild_id="G1", name="夸克网盘资源共享站"))
+        store.upsert_feeds([Feed(feed_id=f"f{i}", guild_id="G1",
+                                 author=f"A{i}", title=f"片子{i}")
+                            for i in range(12)])
+        r = suggest_targets(store, "闪电侠", ["G1"])
+    finally:
+        store.close()
+    assert r["classified_as"] == "其他"
+    assert r["matched_by"].startswith("兜底")
+    assert r["candidates"] and r["candidates"][0]["guild_id"] == "G1"
