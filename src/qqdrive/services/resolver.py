@@ -25,6 +25,7 @@ from qqdrive.analyzer.kouling import (
     parse_candidate,
 )
 from qqdrive.models.entities import (
+    LINK_KIND_COMMENT,
     LINK_KIND_HYPERLINK,
     LINK_KIND_KOUling,
     LINK_KIND_PLAIN_URL,
@@ -44,6 +45,9 @@ SHARE_URL_TEMPLATES = {
 
 #: 能直接当分享链用的 kind（本身就是 URL）
 _DIRECT_KINDS = {LINK_KIND_HYPERLINK, LINK_KIND_PLAIN_URL}
+#: 需要走口令解析的 kind —— **必须包含评论口令**，
+#: 否则从评论里抽出来的那批会永远卡在 pending（实测漏过 55 条）。
+_KOUling_KINDS = {LINK_KIND_KOUling, LINK_KIND_COMMENT}
 
 
 @dataclass(slots=True)
@@ -74,11 +78,19 @@ class Resolver:
         self._signer = signer
 
     async def resolve_pending(self, *, guild_id: str | None = None,
-                              limit: int = 100) -> ResolveStats:
-        """解析所有 pending 的线索。"""
+                              limit: int = 100, retry_env_error: bool = True) -> ResolveStats:
+        """解析待处理的线索。
+
+        Args:
+            retry_env_error: 是否**重试**之前因环境故障（签名服务没起）而中断的线索。
+                这是必须的 —— `env_error` 的语义就是"稍后重试"，
+                只捡 `pending` 会让它们在签名服务恢复后**永远留在原地**。
+        """
         stats = ResolveStats()
-        links = [l for l in self._store.list_links(status="pending", guild_id=guild_id)
-                 if l.kind in _DIRECT_KINDS | {LINK_KIND_KOUling}]
+        wanted = {"pending"} | ({"env_error"} if retry_env_error else set())
+        links = [l for l in self._store.list_links(guild_id=guild_id)
+                 if l.kind in _DIRECT_KINDS | _KOUling_KINDS
+                 and l.resolve_status in wanted]
         links = links[:limit]
 
         for link in links:
@@ -108,8 +120,8 @@ class Resolver:
             link.resolved_at = int(time.time())
             return link
 
-        # 2) 口令 → 签名服务
-        if link.kind != LINK_KIND_KOUling:
+        # 2) 口令 → 签名服务（含评论里抽出的口令）
+        if link.kind not in _KOUling_KINDS:
             return None
         if self._signer is None:
             link.resolve_status = RESOLVE_ENV_ERROR
