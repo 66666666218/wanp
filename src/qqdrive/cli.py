@@ -85,7 +85,8 @@ async def _boards(guild_id: str) -> int:
 
 async def _collect(guild_id: str, pages: int, get_type: int,
                    all_channels: bool = False, min_grade: str = "",
-                   with_comments: bool = False, max_comments: int = 30) -> int:
+                   with_comments: bool = False, max_comments: int = 30,
+                   max_channels: int = 0) -> int:
     app = build_app()
     targets: list[str] = []
     try:
@@ -104,8 +105,13 @@ async def _collect(guild_id: str, pages: int, get_type: int,
                 before = len(targets)
                 targets = [t for t in targets if t in keep]
                 _err(f"[筛选] --min-grade={min_grade}：{before} → {len(targets)} 个频道")
+            # 优先级：先采"还没采过的"（否则 --max-channels 会一直采同一批）
+            targets.sort(key=lambda t: 1 if app.store.list_feeds(guild_id=t, limit=1) else 0)
+            if max_channels > 0:
+                targets = targets[:max_channels]
+                _err(f"[分批] 本轮只采 {len(targets)} 个（--max-channels）")
             if not targets:
-                _err("[跳过] 没有符合条件的频道，先跑 `qqdrive search <关键词>` 与 `qqdrive collect --all`")
+                _err("[跳过] 没有符合条件的频道")
                 return 1
             _err(f"[批量] 共 {len(targets)} 个频道，每频道最多 {pages} 页")
         else:
@@ -597,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--get-type", type=int, default=2, choices=(1, 2))
     s.add_argument("--min-grade", default="",
                    help="仅采集不低于该质量档的频道（A/B/C/D），与 --all 配合")
+    s.add_argument("--max-channels", type=int, default=0,
+                   help="本轮最多采几个频道（0=不限）。低内存环境下分批用")
     s.add_argument("--with-comments", action="store_true",
                    help="对正文没有线索的帖子补取评论（部分频道的口令藏在评论里）")
     s.add_argument("--max-comments", type=int, default=30,
@@ -675,7 +683,8 @@ def main(argv: list[str] | None = None) -> int:
         if not a.guild_id and not a.all:
             p.error("collect 需要 guild_id，或用 --all")
         return asyncio.run(_collect(a.guild_id, a.pages, a.get_type, a.all,
-                                    a.min_grade, a.with_comments, a.max_comments))
+                                    a.min_grade, a.with_comments, a.max_comments,
+                                    a.max_channels))
     if a.cmd == "comments":
         return asyncio.run(_comments(a.guild_id, a.limit, a.all, a.min_grade))
     if a.cmd == "resolve":
