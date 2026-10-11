@@ -48,9 +48,18 @@ RET_NEED_JOIN_TO_INTERACT = "20006"  # 需先加入才能互动
 RET_SEARCH_FAILED = "130000"      # 搜索失败（未加入该频道）
 
 
+#: 写操作特有的限流提示 —— **发帖的频控比读接口严得多**。
+#: 实测：连发 2 条帖子（间隔 3s）就触发「操作过于频繁」，
+#: 而读接口在 0.4 QPS 下可持续。所以不能拿读的速率去发帖。
+_FREQUENT_HINTS = ("操作过于频繁", "请稍候再试", "请求过于频繁", "稍后再试")
+
+
 def classify_ret_code(ret_code: object, message: str = "") -> QQDriveError:
     """把 retCode 映射成领域异常。"""
     code = str(ret_code or "0")
+    # 文案型限流（写接口常见）—— 归到 RateLimitError，让退避逻辑接管
+    if any(h in (message or "") for h in _FREQUENT_HINTS):
+        return RateLimitError(f"平台限流（写操作）：{message}")
     if code == RET_AUTH_FAILED:
         return AuthError(message or "鉴权失败，请重新登录（tencent-channel-cli login）")
     if code == RET_RATE_LIMITED:
