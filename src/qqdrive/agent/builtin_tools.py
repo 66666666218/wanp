@@ -54,6 +54,16 @@ def build_registry() -> ToolRegistry:
                                                 get_type=int(get_type))
         return run.summary()
 
+    @reg.tool("backfill_comments",
+              "对正文没有资源线索的帖子补取评论（不少频道的口令藏在评论里）",
+              {"guild_id": {"type": "string", "required": True, "desc": "频道 ID"},
+               "limit": {"type": "integer", "desc": "最多补多少条，默认 100"}},
+              cost=10)
+    async def backfill_comments(ctx: AgentContext, guild_id: str,
+                                limit: int = 100) -> dict[str, Any]:
+        run = await ctx.collector.backfill_comments(guild_id, limit=int(limit))
+        return run.summary()
+
     # --- 解析 ---
 
     @reg.tool("resolve_links", "把待解析的资源线索（口令等）解析成可用的分享链接",

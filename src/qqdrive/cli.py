@@ -148,6 +148,53 @@ async def _collect(guild_id: str, pages: int, get_type: int,
     return 0
 
 
+async def _comments(guild_id: str, limit: int, all_channels: bool,
+                    min_grade: str) -> int:
+    """对正文没有线索的帖子补取评论。"""
+    app = build_app()
+    try:
+        targets = [guild_id] if guild_id else [
+            c.guild_id for c in app.store.list_channels(enabled_only=True)]
+        if not guild_id and min_grade:
+            from qqdrive.services.quality import Grade, rank_channels
+            order = {"A": 0, "B": 1, "?": 2, "C": 3, "D": 4}
+            try:
+                cutoff = order[Grade(min_grade).value]
+            except ValueError:
+                _err(f"[错误] --min-grade 只能是 A/B/C/D，收到 {min_grade!r}")
+                return 2
+            keep = {q.guild_id for q in rank_channels(app.store)
+                    if order[q.grade.value] <= cutoff and q.feeds > 0}
+            targets = [t for t in targets if t in keep]
+        if not all_channels and not guild_id:
+            _err("[提示] 未指定频道；用 `comments <guild_id>` 或 `--all`")
+            return 2
+
+        tot = {"channels": 0, "comment_requests": 0, "rate_limited": 0,
+               "new_links": 0, "errors": 0}
+        for i, gid in enumerate(targets, 1):
+            before = len(app.store.list_links(guild_id=gid))
+            run = await app.collector.backfill_comments(gid, limit=limit)
+            after = len(app.store.list_links(guild_id=gid))
+            tot["channels"] += 1
+            tot["comment_requests"] += run.comment_requests
+            tot["rate_limited"] += run.rate_limited
+            tot["new_links"] += after - before
+            tot["errors"] += len(run.errors)
+            name = app.store.get_channel(gid)
+            _err(f"  [{i}/{len(targets)}] {(name.name if name else gid)[:24]}: "
+                 f"评论{run.comment_requests} 新线索+{after - before} "
+                 f"限流{run.rate_limited}")
+            if run.rate_limited:
+                _err("  [中止] 触发限流，停止后续频道")
+                break
+    finally:
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[完成] {json.dumps(tot, ensure_ascii=False)}")
+    return 0
+
+
 def _rate_probe_after(hours: int = 1) -> dict[str, Any] | None:
     """采集完顺手看一眼配额（用采集运行记录反推）。"""
     try:
@@ -310,6 +357,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--max-comments", type=int, default=30,
                    help="单频道最多补取多少条评论，默认 30")
 
+    s = sub.add_parser("comments", help="对正文没线索的帖子补取评论（口令常藏在评论里）")
+    s.add_argument("guild_id", nargs="?", default="")
+    s.add_argument("--all", action="store_true", help="对所有已登记频道执行")
+    s.add_argument("--min-grade", default="", help="仅对不低于该质量档的频道")
+    s.add_argument("--limit", type=int, default=200, help="每频道最多补多少条")
+
     s = sub.add_parser("resolve", help="解析资源线索（口令 → 分享链接）")
     s.add_argument("--guild-id", default="")
     s.add_argument("--limit", type=int, default=100)
@@ -352,6 +405,8 @@ def main(argv: list[str] | None = None) -> int:
             p.error("collect 需要 guild_id，或用 --all")
         return asyncio.run(_collect(a.guild_id, a.pages, a.get_type, a.all,
                                     a.min_grade, a.with_comments, a.max_comments))
+    if a.cmd == "comments":
+        return asyncio.run(_comments(a.guild_id, a.limit, a.all, a.min_grade))
     if a.cmd == "resolve":
         return asyncio.run(_resolve(a.guild_id, a.limit))
     if a.cmd == "links":

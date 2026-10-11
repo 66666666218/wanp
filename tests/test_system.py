@@ -214,13 +214,22 @@ def test_analyze_empty_guild(store):
 # --- Agent ---
 
 def test_agent_tool_registry_is_read_only():
+    """Phase 1 的工具面必须**全只读**。
+
+    判定看 `read_only` 标志，不看名字 —— 名字里带 comment 的
+    `backfill_comments` 是读评论，不是发评论。
+    """
     from qqdrive.agent.builtin_tools import build_registry
     reg = build_registry()
     assert reg.names()
-    assert all(s.read_only for s in
-               [reg.get(n) for n in reg.names()])
-    # 写操作不该出现在工具面上
-    assert not any("publish" in n or "comment" in n or "del" in n for n in reg.names())
+    for name in reg.names():
+        spec = reg.get(name)
+        assert spec is not None and spec.read_only is True, f"{name} 不是只读"
+
+    # 明确的写操作不该出现在工具面上
+    banned = ("publish-feed", "publish_feed", "do-comment", "do-reply",
+              "del-feed", "alter-feed", "move-feed")
+    assert not (set(banned) & set(reg.names()))
 
 
 def test_tool_registry_rejects_unknown():

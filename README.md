@@ -33,6 +33,8 @@ python -m qqdrive tools                    # Agent 能用哪些工具
 python -m qqdrive search "网盘资源"          # 搜索并登记频道
 python -m qqdrive boards  <guild_id>        # 版块
 python -m qqdrive collect <guild_id>        # 采集帖子（含正文与资源链接）
+python -m qqdrive quality                   # 频道质量评级（决定采谁）
+python -m qqdrive comments --all --min-grade B   # 补评论（口令常藏在评论里）
 python -m qqdrive resolve                   # 口令 → 真实分享链接
 python -m qqdrive links --status ok         # 查看已解析的分享链
 python -m qqdrive analyze <guild_id>        # 频道画像（JSON）

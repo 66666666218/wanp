@@ -127,6 +127,41 @@ class Collector:
         self._store.finish_run(run)
         return run
 
+    async def backfill_comments(self, guild_id: str, *, limit: int = 200,
+                                run: CollectRun | None = None) -> CollectRun:
+        """对**已入库、正文没有线索**的帖子补取评论。
+
+        与 `collect_guild(with_comments=True)` 的区别：这个不重新采集帖子，
+        只对着已有的库补评论 —— 省配额，也便于按频道分批推进。
+
+        为什么单独成一个阶段：平台限流是**约 25 次/分钟的窗口配额**，
+        补评论会成倍消耗请求数，必须能独立控制节奏与批量。
+        """
+        run = run or self._store.start_run(guild_id)
+        feeds = self._store.list_feeds(guild_id=guild_id)
+        linked = {l.feed_id for l in self._store.list_links(guild_id=guild_id)}
+        targets = [f for f in feeds if f.feed_id not in linked][:limit]
+
+        for f in targets:
+            try:
+                data = await self._client.call(
+                    "get-feed-comments", {"feed_id": f.feed_id, "guild_id": guild_id})
+            except RateLimitError as exc:
+                run.rate_limited += 1
+                run.errors.append(f"comments {f.feed_id} 限流: {exc}")
+                break
+            except QQDriveError as exc:
+                run.errors.append(f"comments {f.feed_id} 失败: {exc}")
+                continue
+            run.comment_requests += 1
+            links = extract_links_from_comments(normalize_comments(data), f)
+            if links:
+                self._store.upsert_links(links)
+            await self._pause()
+
+        self._store.finish_run(run)
+        return run
+
     async def _fill_comments(self, guild_id: str, feeds: list[Feed],
                              run: CollectRun, *, limit: int) -> None:
         """对**正文没有线索**的帖子补取评论（`自取⬇️` 那类频道的资源在这里）。"""
