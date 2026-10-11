@@ -89,6 +89,19 @@ CREATE TABLE IF NOT EXISTS resource_link (
 CREATE INDEX IF NOT EXISTS idx_link_status ON resource_link(resolve_status);
 CREATE INDEX IF NOT EXISTS idx_link_guild ON resource_link(guild_id, pan_type);
 
+CREATE TABLE IF NOT EXISTS publish_record (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id     TEXT NOT NULL,
+    channel_id   TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    resource_name TEXT NOT NULL DEFAULT '',
+    feed_id      TEXT NOT NULL DEFAULT '',
+    share_url    TEXT NOT NULL DEFAULT '',
+    published_at INTEGER NOT NULL,
+    UNIQUE (guild_id, channel_id, resource_key)
+);
+CREATE INDEX IF NOT EXISTS idx_pub_key ON publish_record(guild_id, channel_id);
+
 CREATE TABLE IF NOT EXISTS collect_run (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id        TEXT NOT NULL,
@@ -294,6 +307,46 @@ class Store:
 
     async def _noop(self) -> None:  # 占位，保持接口形状稳定
         return None
+
+    # --- 发布记录（去重用）---
+
+    def was_published(self, guild_id: str, channel_id: str, resource_key: str) -> bool:
+        """这条资源是否已经发到过这个目标。"""
+        if not resource_key:
+            return False
+        row = self._conn.execute(
+            "SELECT 1 FROM publish_record WHERE guild_id=? AND channel_id=? AND resource_key=?",
+            (guild_id, channel_id, resource_key)).fetchone()
+        return row is not None
+
+    def record_publish(self, guild_id: str, channel_id: str, resource_key: str,
+                       *, resource_name: str = "", feed_id: str = "",
+                       share_url: str = "", at: int | None = None) -> None:
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_record
+                     (guild_id,channel_id,resource_key,resource_name,feed_id,share_url,published_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(guild_id,channel_id,resource_key) DO UPDATE SET
+                     resource_name=excluded.resource_name, feed_id=excluded.feed_id,
+                     share_url=excluded.share_url, published_at=excluded.published_at""",
+                (guild_id, channel_id, resource_key, resource_name, feed_id,
+                 share_url, at or int(time.time())))
+
+    def list_published(self, *, guild_id: str | None = None,
+                       channel_id: str | None = None, limit: int = 100) -> list[dict]:
+        sql = "SELECT * FROM publish_record"
+        args: list[Any] = []
+        conds = []
+        if guild_id:
+            conds.append("guild_id=?"); args.append(guild_id)
+        if channel_id:
+            conds.append("channel_id=?"); args.append(channel_id)
+        if conds:
+            sql += " WHERE " + " AND ".join(conds)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        return [dict(r) for r in self._conn.execute(sql, args)]
 
     # --- collect_run ---
 

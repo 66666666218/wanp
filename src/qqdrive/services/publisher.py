@@ -21,7 +21,7 @@ from typing import Any
 
 from qqdrive.channels.base import BaseChannelClient
 from qqdrive.core.errors import QQDriveError, RateLimitError
-from qqdrive.services.composer import Draft
+from qqdrive.services.composer import Draft, resource_key
 from qqdrive.store.repository import Store
 
 
@@ -59,6 +59,8 @@ class PublishResult:
     channel_id: str = ""
     title: str = ""
     feed_id: str = ""            # 帖子 ID（实测**会**返回，与官方文档"不返回"不符）
+    #: True = 因去重而跳过（不是失败）
+    duplicated: bool = False
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -67,6 +69,7 @@ class PublishResult:
         return {"ok": self.ok, "guild_id": self.guild_id, "channel_id": self.channel_id,
                 "title": self.title, "feed_id": self.feed_id,
                 "post_share_url": self.share_url,
+                "duplicated": self.duplicated,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
 
 
@@ -137,6 +140,15 @@ class Publisher:
             res.error = "草稿没有分享链，拒绝发布"
             return res
 
+        # ★ 去重：同一资源不发第二次到同一目标。
+        #   实测踩过 —— 连跑几轮后频道里出现同一资源重复
+        #   （给你梦想/兰香如故/葬送的芙莉莲 各 2 条）。
+        key = resource_key(draft.title)
+        if self._store.was_published(guild_id, channel_id, key):
+            res.error = f"「{draft.title}」已发过该目标，跳过（去重）"
+            res.duplicated = True
+            return res
+
         if dry_run:
             res.ok = True
             res.error = "(dry-run，未实际发布)"
@@ -167,6 +179,10 @@ class Publisher:
         # 所以用递归查找而不是写死路径。
         res.feed_id = _dig(data, ("feedId", "feed_id", "id")) or ""
         res.share_url = _dig(data, ("shareUrl", "share_url", "url")) or ""
+        # 落去重记录 —— 只有成功才记，失败的不占位
+        self._store.record_publish(
+            guild_id, channel_id, key,
+            resource_name=draft.title, feed_id=res.feed_id, share_url=res.share_url)
         res.elapsed_ms = int((time.time() - t0) * 1000)
         self._log(res, draft)
         return res

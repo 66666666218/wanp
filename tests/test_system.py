@@ -605,3 +605,72 @@ def test_publish_args_shape_matches_measured():
     assert jf["title"]["contents"][0]["text_content"]["text"] == "T"
     assert len(jf["contents"]["contents"]) == 2    # 两行 → 两段
     assert isinstance(jf["patternInfo"], str)
+
+
+# --- 发布去重（实测暴露：连跑几轮后频道里出现重复帖）---
+
+def test_resource_key_collapses_variants():
+    from qqdrive.services.composer import resource_key as K
+    assert K("兰香如故") == K("兰香如故 全47集 4K")
+    assert K("葬送的芙莉莲") == K("葬送的芙莉莲 4K 内封")
+    assert K("给你梦想") == K("给你梦想 1080P 超清 中字")
+    assert K("战栗杀机") == K("动漫 战栗杀机")       # 类别词前缀
+    assert K("罗马假日") == K("《罗马假日》")
+
+
+def test_resource_key_does_not_collide_different():
+    """★ 保守的关键：不同资源绝不能撞键 —— 撞了会让真资源永不发布。"""
+    from qqdrive.services.composer import resource_key as K
+    names = ["兰香如故", "葬送的芙莉莲", "给你梦想", "战栗杀机",
+             "罗马假日", "我的大叔", "功夫女足"]
+    keys = [K(n) for n in names]
+    assert len(set(keys)) == len(names), f"撞键: {keys}"
+    assert all(keys), "不能归一化成空串"
+
+
+def test_resource_key_empty():
+    from qqdrive.services.composer import resource_key
+    assert resource_key("") == ""
+    assert resource_key("   ") == ""
+
+
+def test_store_publish_dedup(tmp_path):
+    from qqdrive.services.composer import resource_key
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        k = resource_key("兰香如故")
+        assert store.was_published("G", "C", k) is False
+        store.record_publish("G", "C", k, resource_name="兰香如故", feed_id="B_1")
+        assert store.was_published("G", "C", k) is True
+        # 不同目标互不影响
+        assert store.was_published("G", "OTHER", k) is False
+        assert store.was_published("OTHER", "C", k) is False
+    finally:
+        store.close()
+
+
+async def test_publisher_skips_duplicate(tmp_path):
+    """同一个资源第二次发布应被跳过，且标记为 duplicated（不是失败）。"""
+    from qqdrive.channels.base import BaseChannelClient
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+
+    class Fake(BaseChannelClient):
+        name = "fake"
+        def __init__(self): self.calls = 0
+        async def call(self, action, arguments):
+            self.calls += 1
+            return {"feed_id": f"B_{self.calls}", "share_url": "https://x"}
+
+    store = Store(str(tmp_path / "p.db"))
+    fake = Fake()
+    try:
+        pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=9))
+        d = compose("兰香如故", "https://pan.quark.cn/s/1", style="guide")
+        r1 = await pub.publish("G", "C", d)
+        r2 = await pub.publish("G", "C", d)
+        assert r1.ok and r1.duplicated is False
+        assert r2.ok is False and r2.duplicated is True
+        assert fake.calls == 1, "第二次不该真的调用发布接口"
+    finally:
+        store.close()

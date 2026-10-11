@@ -50,6 +50,40 @@ class Draft:
                 "notes": self.notes}
 
 
+def resource_key(name: str) -> str:
+    """资源名 → 去重键。
+
+    归一化规则（保守，只去掉**确定无意义**的差异）：
+        小写、去空白、去标点、去常见后缀（全集/完结/更新至N集…）。
+    不做更激进的归一化 —— 详见 `pan_dedupe` 那类事故：把版本号/日期也剥掉，
+    会把**不同的资源**并成一个。
+
+    ⚠️ 保守的代价是"同一资源不同写法可能漏判"，这是**有意为之**：
+    漏判只是多发一条，误判会让真资源被当成重复而永不发布。
+    """
+    import re
+    t = (name or "").strip().lower()
+    if not t:
+        return ""
+
+    # 剥噪声的顺序**必须**是：先词、再标点、最后数字。
+    # ⚠️ 反过来会出错：先把数字剥掉，`4K` 就变成 `k`，规格词再也匹配不上
+    #    （实测得到 `兰香如故k` 这种残渣）。
+    from qqdrive.services.format_analysis import _CATEGORY_WORDS, _SPEC_TOKENS
+    noise = ([w.lower() for w in _SPEC_TOKENS]
+             + [w.lower() for w in _CATEGORY_WORDS]
+             + ["全集", "完结", "已完结", "更新中", "持续更新", "免费", "分享", "推荐"])
+    for _ in range(6):
+        before = t
+        for w in noise:                       # 1) 先剥词
+            t = t.replace(w, "")
+        t = re.sub(r"[\s\-_·、，,。.：:；;！!？?（）()【】\[\]《》「」|/\\]+", "", t)  # 2) 标点
+        t = re.sub(r"\d+", "", t)             # 3) 最后剥数字
+        if t == before:
+            break
+    return t.strip()
+
+
 def weighted_len(text: str) -> float:
     """平台口径的加权字长：中文/中文标点 = 1，英文/数字/半角 = 0.5。"""
     import re
