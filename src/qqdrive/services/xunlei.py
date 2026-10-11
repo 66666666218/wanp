@@ -280,6 +280,11 @@ def is_folder(file_id: str) -> bool:
 def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
     """把简介**复制进**素材目录。返回 (成功, 说明)。
 
+    ⚠️ **必须整段包在 `_with_captcha_retry` 里**：captcha 与 `client_id`/`device_id`
+    三者绑定且**会过期**，裸调 `_drive_headers(cred)` 过一会儿就报 `验证码无效`。
+    redian 自己的 `share_files` / `list_all_files` 都包了，我们这几个补充接口也得包 ——
+    否则表现是"用了几个小时后建链突然全失败"。
+
     ⚠️ **幂等**：目录里已经有同名文件就不再复制。
     迅雷的 `batchCopy` 撞名会生成 `简介(1).doc` —— 我们是**多轮投放**，
     同一目录会被反复分享，不挡的话简介会一轮一个副本堆起来。
@@ -289,16 +294,20 @@ def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
     xt = _load()
     try:
         cred = xt._credentials()                    # noqa: SLF001
-        h = xt._drive_headers(cred)                 # noqa: SLF001
-        have = {str(x.get("name") or "") for x in _list_with(h, folder_id)}
-        names = _name_map(h)
-        # ⚠️ 比的是**文件名**不是 id —— `_list_with` 列回来的是目录里的文件名，
-        #    拿 id 去比永远不命中，幂等就成了摆设。
-        todo = [i for i in intro_ids if names.get(i, "") not in have]
-        if not todo:
-            return True, "已存在，跳过"
-        xt._batch_copy(h, todo, folder_id)          # noqa: SLF001
-        return True, ""
+
+        def _once() -> str:
+            h = xt._drive_headers(xt._fresh_cred(cred))   # noqa: SLF001
+            have = {str(x.get("name") or "") for x in _list_with(h, folder_id)}
+            names = _name_map(h)
+            # ⚠️ 比的是**文件名**不是 id —— `_list_with` 列回来的是目录里的文件名，
+            #    拿 id 去比永远不命中，幂等就成了摆设。
+            todo = [i for i in intro_ids if names.get(i, "") not in have]
+            if not todo:
+                return "已存在，跳过"
+            xt._batch_copy(h, todo, folder_id)      # noqa: SLF001
+            return ""
+
+        return True, xt._with_captcha_retry(_once)   # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
@@ -369,8 +378,14 @@ def share_existing(file_ids: list[str], *, with_intro: bool = True,
     if with_intro:
         intro_ids = _intro_ids()
         if not intro_ids:
-            steps.append("⚠️ 简介目录没找到，本次不带简介")
-        elif copy_intro and len(ids) == 1 and is_folder(ids[0]):
+            # ⚠️ **不建链，直接失败**。需求方口径是「发出去的资源也都需要带着简介」——
+            #    取不到简介还把帖子发出去，等于**静默地发了条不合规的帖子**，
+            #    发出去就收不回来了。宁可少发一条。（本仓母题：别让"没做到"和"做到了"长得一样。）
+            steps.append("⛔ 简介取不到（目录不存在 / 凭据故障）—— 按口径不带简介不发")
+            return {"status": "failed",
+                    "message": "简介取不到，本次不建链（需求方口径：发布的资源必须带简介）",
+                    "share_url": "", "steps": steps}
+        if copy_intro and len(ids) == 1 and is_folder(ids[0]):
             ok, note = _copy_into(intro_ids, ids[0])
             if ok:
                 steps.append(f"简介 {len(intro_ids)} 个文件在素材目录内"
@@ -395,7 +410,14 @@ def share_existing(file_ids: list[str], *, with_intro: bool = True,
 
 
 def _intro_ids() -> list[str]:
-    """取简介目录里的文件 id（拿不到返回空，不抛）。"""
+    """取简介目录里的文件 id（拿不到返回空，不抛）。
+
+    ⚠️ **不能裸调 `_drive_headers`**：captcha 会过期，裸调报 `验证码无效` 后
+    `_intro_file_ids` 会**吞掉异常返回空表** —— 上层看到的是
+    "简介目录没找到，本次不带简介"，于是**每一条帖子都静默地丢了简介**
+    而没人知道。包一层 `_with_captcha_retry` 才能真的区分
+    "简介目录不存在"和"这次是环境故障"。
+    """
     xt = _load()
     try:
         from config.settings import get_settings  # type: ignore
@@ -406,8 +428,12 @@ def _intro_ids() -> list[str]:
         return []
     try:
         cred = xt._credentials()                       # noqa: SLF001
-        h = xt._drive_headers(cred)                    # noqa: SLF001
-        return xt._intro_file_ids(h, intro_dir, "")    # noqa: SLF001
+
+        def _once() -> list[str]:
+            h = xt._drive_headers(xt._fresh_cred(cred))    # noqa: SLF001
+            return xt._intro_file_ids(h, intro_dir, "")    # noqa: SLF001
+
+        return xt._with_captcha_retry(_once)           # noqa: SLF001
     except Exception:  # noqa: BLE001
         return []
 

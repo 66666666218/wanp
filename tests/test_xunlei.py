@@ -32,6 +32,12 @@ class _FakeXT:
     def _drive_headers(self, cred: dict) -> dict:
         return {}
 
+    def _fresh_cred(self, cred: dict) -> dict:
+        return cred
+
+    def _with_captcha_retry(self, fn):
+        return fn()
+
     def _batch_copy(self, h: dict, ids: list[str], to_parent: str) -> None:
         if self.fail_copy:
             raise RuntimeError("batchCopy 挂了")
@@ -92,13 +98,18 @@ def test_share_existing_without_intro(fake: _FakeXT, monkeypatch) -> None:
     assert fake.copied == []
 
 
-def test_share_existing_missing_intro_dir_goes_without(fake: _FakeXT, monkeypatch) -> None:
+def test_share_existing_refuses_when_intro_unavailable(fake: _FakeXT, monkeypatch) -> None:
+    """取不到简介就**不建链** —— 需求方口径是"发布的资源必须带简介"。
+
+    发出去就收不回来了，宁可少发一条，也不能静默地发一条不合规的。
+    """
     monkeypatch.setattr(xl, "_intro_ids", lambda: [])
     monkeypatch.setattr(xl, "is_folder", lambda fid: True)
     out = xl.share_existing(["F1"])
 
-    assert fake.shared == [["F1"]]
-    assert any("简介目录没找到" in s for s in out["steps"])
+    assert out["status"] == "failed"
+    assert fake.shared == [], "不该建链"
+    assert any("不带简介不发" in s for s in out["steps"])
 
 
 # --- 幂等（多轮投放会反复分享同一目录）---

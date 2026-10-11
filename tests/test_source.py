@@ -43,13 +43,61 @@ def test_looks_like_resource_rejects_bare_generic() -> None:
     assert source.looks_like_resource("资源宝库合集") is False
 
 
+# --- 成人/擦边素材（需求方口径：默认跳过）---
+
+@pytest.mark.parametrize("name", [
+    "F-浮力汇总（🥩🚗）", "gl🥩🥩🥩🥩超稀有！（大c度）(1)(1)", "权臣黄果🚗",
+    "W-伪装z男（更至24无雾版新增小日记17.19无☁有声版）", "W-伪装z男（更至21+🈚️遮+国庆碎片）",
+])
+def test_adult_marked_names_are_skipped_by_default(name: str) -> None:
+    assert source.looks_like_resource(name) is False, "默认必须挡掉"
+    assert source.looks_like_resource(name, allow_adult=True) is True, "--allow-adult 要能放行"
+
+
+def test_adult_marker_does_not_catch_normal_names() -> None:
+    """标记词不能误伤正常资源名。"""
+    for name in ("青蛇传", "驭鬼者论坛", "梦想之路", "冒险岛国际服", "我的世界自然之需"):
+        assert source.is_adult(name) is False
+        assert source.looks_like_resource(name) is True
+
+
+def test_xunlei_pool_skips_adult_unless_allowed(monkeypatch) -> None:
+    items = [
+        {"name": "F-浮力汇总（🥩🚗）", "kind": "drive#folder", "id": "A1"},
+        {"name": "青蛇传", "kind": "drive#folder", "id": "D1"},
+    ]
+    shared = _fake_xunlei(monkeypatch, items)
+
+    out = source.XunleiSource().pool(5)
+    assert [r.name for r in out] == ["青蛇传"]
+    assert shared == ["D1"], "擦边素材不该被建链（建链也是写操作）"
+
+    shared.clear()
+    out = source.XunleiSource(allow_adult=True).pool(5)
+    assert [r.name for r in out] == ["浮力汇总", "青蛇传"]
+    assert shared == ["A1", "D1"]
+
+
 # --- 迅雷源 ---
 
-def _fake_xunlei(monkeypatch, items: list[dict]) -> list[str]:
-    """装一个假的迅雷模块，返回被建链的 id 列表。"""
+def _fake_xunlei(monkeypatch, items: list[dict], *,
+                 kids: dict[str, list[str]] | None = None,
+                 list_fails: bool = False) -> list[str]:
+    """装一个假的迅雷模块，返回被建链的 id 列表。
+
+    `kids`：目录 id → 子项名（内容级过滤要下探一层）。
+    """
     monkeypatch.setattr(xl, "available", lambda: (True, "ok"))
     monkeypatch.setattr(xl, "list_candidates",
                         lambda limit=30, deep=True: list(items))
+
+    def _list_dir(fid: str) -> list[dict]:
+        if list_fails:
+            raise xl.XunleiError("列目录失败")
+        return [{"name": n} for n in (kids or {}).get(str(fid), ["正片.mp4"])]
+
+    monkeypatch.setattr(xl, "list_dir", _list_dir)
+
     shared: list[str] = []
 
     def _share(item: dict, with_intro: bool = True) -> xl.XunleiShareResult:
@@ -113,6 +161,60 @@ def test_xunlei_pool_raises_when_unavailable(monkeypatch) -> None:
 def test_xunlei_pool_empty_when_all_scaffolding(monkeypatch) -> None:
     _fake_xunlei(monkeypatch, [{"name": "A开头游戏", "kind": "drive#folder", "id": "J1"}])
     assert source.XunleiSource().pool(5) == []
+
+
+# --- 内容级过滤（目录名干净 ≠ 内容干净）---
+
+def test_xunlei_pool_skips_folder_with_adult_child(monkeypatch) -> None:
+    """实测踩过：`最新漫剧分享（ai漫剧）` 名字人畜无害，里面却有 `4.浮力汇总（🥩🚗）`。"""
+    items = [
+        {"name": "最新漫剧分享（ai漫剧）(2)", "kind": "drive#folder", "id": "D1"},
+        {"name": "青蛇传", "kind": "drive#folder", "id": "D2"},
+    ]
+    shared = _fake_xunlei(monkeypatch, items, kids={
+        "D1": ["1.第一集.mp4", "2.第二集.mp4", "4.浮力汇总（🥩🚗）"],
+        "D2": ["第一集.mp4", "第二集.mp4"],
+    })
+
+    out = source.XunleiSource().pool(5)
+
+    assert [r.name for r in out] == ["青蛇传"]
+    assert shared == ["D2"], "内容含擦边的目录不该被建链"
+
+
+def test_adult_child_rule_is_any_not_ratio(monkeypatch) -> None:
+    """只要**一个**子项命中就跳过 —— 分享是整包给出去的，比例没有意义。"""
+    items = [{"name": "旭旭男频最🔥「保存后看」", "kind": "drive#folder", "id": "D1"}]
+    _fake_xunlei(monkeypatch, items, kids={
+        "D1": [f"第{i}集.mp4" for i in range(63)] + ["⭐望川BL完结"],
+    })
+
+    assert source.XunleiSource().pool(1) == []
+
+
+def test_allow_adult_bypasses_content_check(monkeypatch) -> None:
+    items = [{"name": "最新漫剧分享（ai漫剧）(2)", "kind": "drive#folder", "id": "D1"}]
+    shared = _fake_xunlei(monkeypatch, items, kids={"D1": ["4.浮力汇总（🥩🚗）"]})
+
+    out = source.XunleiSource(allow_adult=True).pool(1)
+
+    assert len(out) == 1 and shared == ["D1"]
+
+
+def test_unreadable_folder_is_treated_as_dirty(monkeypatch) -> None:
+    """列目录硬失败 → 按"不干净"处理。看不清楚就别发。"""
+    items = [{"name": "青蛇传", "kind": "drive#folder", "id": "D1"}]
+    shared = _fake_xunlei(monkeypatch, items, list_fails=True)
+
+    assert source.XunleiSource().pool(1) == []
+    assert shared == []
+
+
+def test_empty_folder_is_skipped(monkeypatch) -> None:
+    items = [{"name": "青蛇传", "kind": "drive#folder", "id": "D1"}]
+    _fake_xunlei(monkeypatch, items, kids={"D1": []})
+
+    assert source.XunleiSource().pool(1) == []
 
 
 # --- 工厂 ---

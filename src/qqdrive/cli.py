@@ -202,7 +202,8 @@ async def _comments(guild_id: str, limit: int, all_channels: bool,
 
 
 async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
-                   dry_run: bool, pan: str = "quark") -> int:
+                   dry_run: bool, pan: str = "quark",
+                   allow_adult: bool = False) -> int:
     """全链路：选材 → 换我方链 → 拟稿 → 发布。
 
     选材走 `services.source`，`--pan` 决定素材从哪来：
@@ -215,7 +216,8 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
     app = build_app(need_sign_service=False)
     _err(f"[选材] 源={pan}；目标 {guild_id}/{channel_id}；拟发 {limit} 条")
     try:
-        src = make_source(pan, app.config, app.store.path, exclude_guild=guild_id)
+        src = make_source(pan, app.config, app.store.path, exclude_guild=guild_id,
+                          allow_adult=allow_adult)
         try:
             pool = src.pool(limit, log=_err)
         except SourceError as exc:
@@ -249,7 +251,7 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
 
 
 async def _rollout(targets: str, per: int, style: str, dry_run: bool,
-                   pan: str = "quark") -> int:
+                   pan: str = "quark", allow_adult: bool = False) -> int:
     """对多个外部频道成批投放。
 
     targets 格式：`guild_id:channel_id:名称,guild_id:channel_id:名称`
@@ -278,7 +280,7 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool,
     want = per * len(parsed) + 5
     _err(f"[准备] {len(parsed)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
     try:
-        src = make_source(pan, app.config, app.store.path)
+        src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult)
         try:
             pool = src.pool(want, log=_err)
         except SourceError as exc:
@@ -645,6 +647,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
     s.add_argument("--style", default="guide",
                    choices=("minimal", "guide", "spec", "full", "category"))
+    s.add_argument("--allow-adult", action="store_true",
+                   help="放行带成人/擦边标记的素材（默认跳过，公开频道发这些有封禁风险）")
     s.add_argument("--dry-run", action="store_true", help="只演练不实际发布")
 
     s = sub.add_parser("rollout", help="对多个外部频道成批投放")
@@ -654,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
     s.add_argument("--style", default="minimal",
                    choices=("minimal", "guide", "spec", "full", "category", "status"))
+    s.add_argument("--allow-adult", action="store_true",
+                   help="放行带成人/擦边标记的素材（默认跳过）")
     s.add_argument("--dry-run", action="store_true")
 
     s = sub.add_parser("check-alive", help="巡检已发帖子的存活率（唯一真实反馈）")
@@ -711,9 +717,11 @@ def main(argv: list[str] | None = None) -> int:
         return _formats(a.guild_id, a.across, a.min_grade)
     if a.cmd == "publish":
         return asyncio.run(_publish(a.guild_id, a.channel_id, a.limit,
-                                    a.style, a.dry_run, a.pan))
+                                    a.style, a.dry_run, a.pan,
+                                    a.allow_adult))
     if a.cmd == "rollout":
-        return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run, a.pan))
+        return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run, a.pan,
+                                    a.allow_adult))
     if a.cmd == "check-alive":
         return asyncio.run(_check_alive(a.limit))
     if a.cmd == "xunlei":

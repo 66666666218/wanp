@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -147,8 +148,47 @@ _SKIP_EXACT = frozenset({
 })
 
 
-def looks_like_resource(raw_name: str) -> bool:
+#: **成人/擦边**标记 —— 发布时默认跳过（需求方口径 2026-10-12）。
+#:
+#: 这些是圈内黑话，机器不会自动识别：`🥩`=肉、`🚗`=车、`浮力/福利`=福利、
+#: `无雾/无遮`=未删减。发到**公开** QQ 频道有封号 / 封频道的风险，
+#: 所以默认挡掉，要发得显式加 `--allow-adult`。
+_ADULT_MARKERS = (
+    "🥩", "🚗", "🔞",
+    "浮力", "福利",
+    "无雾", "无遮", "🈚",
+    "大c度", "大尺度",
+    "成人", "色情", "涩",
+    "双男主", "腐剧", "耽美",
+)
+
+#: `BL` 要按**词边界**匹配 —— 直接当子串比会误伤英文单词
+#: （`BLAZBLUE`、`table` 里都含 `bl`）。
+_ADULT_RE = re.compile(r"(?:^|[^A-Za-z])bl(?:[^A-Za-z]|$)", re.I)
+
+
+def is_adult(name: str) -> bool:
+    """这名字是否带成人/擦边标记。
+
+    ⚠️ **要去标点后再比一次**：盘里有人把词拆开来规避（实测
+    `朝朝入梦海wai浮.力.合.集🔥` —— `浮力` 被点号拆成 `浮.力`），
+    只按原串匹配会漏。
+    """
+    raw = name or ""
+    if any(m in raw for m in _ADULT_MARKERS) or _ADULT_RE.search(raw):
+        return True
+    flat = re.sub(r"[\s.·・\-_~～|/\\]+", "", raw)
+    if any(m in flat for m in _ADULT_MARKERS) or _ADULT_RE.search(flat):
+        return True
+    # `【BL】` 去标点后是 `BL...`，两侧都是汉字，边界正则抓不到 —— 单独判一次
+    return "【bl】" in raw.lower() or "[bl]" in raw.lower()
+
+
+def looks_like_resource(raw_name: str, *, allow_adult: bool = False) -> bool:
     """这个盘内目录**像不像**一个可发布的资源（看原始目录名）。
+
+    Args:
+        allow_adult: True 才放行带成人/擦边标记的目录（默认 False = 跳过）。
 
     泛化词的判断在调用方对**解析后的名字**再做一次（见 `pool()`）——
     `资源宝库合集(每日更新)` 的原始名不等于 `资源宝库合集`，所以这里挡不住。
@@ -161,6 +201,8 @@ def looks_like_resource(raw_name: str) -> bool:
         return False
     if any(m in name for m in _SKIP_MARKERS):
         return False
+    if not allow_adult and is_adult(name):
+        return False
     return name not in _SKIP_EXACT
 
 
@@ -168,6 +210,9 @@ class XunleiSource(Source):
     """从**我方**迅雷盘里已有的资源直接开链（不转存）。"""
 
     pan = "xunlei"
+
+    def __init__(self, *, allow_adult: bool = False) -> None:
+        self._allow_adult = allow_adult
 
     def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
         from qqdrive.services import xunlei as xl
@@ -181,15 +226,18 @@ class XunleiSource(Source):
 
         out: list[Resource] = []
         seen: set[str] = set()
-        skipped = 0
+        skipped = adult = dirty = 0
         for cand in xl.list_candidates(limit=max(need * 8, 120)):
             if len(out) >= need:
                 break
             raw = str(cand.get("name") or "")
             if str(cand.get("kind")) != "drive#folder":
                 continue
-            if not looks_like_resource(raw):
-                skipped += 1
+            if not looks_like_resource(raw, allow_adult=self._allow_adult):
+                if not self._allow_adult and is_adult(raw):
+                    adult += 1
+                else:
+                    skipped += 1
                 continue
             slots = parse_title_slots(raw)
             # 迅雷盘里的目录名很脏（`W-伪装z男（更至24无雾版新增小日记17.19…`），
@@ -199,6 +247,13 @@ class XunleiSource(Source):
                 continue
             key = resource_key(slots.name)
             if not key or key in seen:
+                continue
+            # ⚠️ **目录名干净不代表内容干净**（实测踩过）：`最新漫剧分享（ai漫剧）`
+            #    这名字人畜无害，里面却是 8 个分集、其中一个叫 `4.浮力汇总（🥩🚗）`；
+            #    `旭旭男频最🔥` 64 个子项里 17 个是 BL 分集。只按目录名挡，
+            #    等于把成人内容原样发给读者。所以**必须下探一层看子项名**。
+            if not self._allow_adult and not _content_clean(cand):
+                dirty += 1
                 continue
             seen.add(key)
             r = xl.share_item(cand)
@@ -210,7 +265,35 @@ class XunleiSource(Source):
                                 origin=raw))
         if skipped:
             log(f"   （跳过 {skipped} 个非资源目录：索引/教程/广告/客服）")
+        if adult:
+            log(f"   （跳过 {adult} 个擦边目录；要发得加 --allow-adult）")
+        if dirty:
+            log(f"   （跳过 {dirty} 个**内容**含擦边的目录；要发得加 --allow-adult）")
         return out
+
+
+def _content_clean(folder: dict[str, Any]) -> bool:
+    """这个目录的**子项**里有没有擦边内容。
+
+    ⚠️ 判据取"**任一**子项命中就跳过"，不是比例阈值 ——
+    分享是整包给出去的，一个 `浮力汇总（🥩🚗）` 躺在里面，
+    读者就会拿到它，"大部分是干净的"没有意义。
+
+    ⚠️ 列目录**硬失败**时按"不干净"处理（返回 False）：
+    读不到内容就别发 —— 这条链路宁可少发一条，也不能把没看过的东西发出去。
+    """
+    from qqdrive.services import xunlei as xl
+
+    fid = str(folder.get("id") or "")
+    if not fid:
+        return False
+    try:
+        kids = xl.list_dir(fid)
+    except Exception:  # noqa: BLE001
+        return False
+    if not kids:                       # 空目录发出去也没意义
+        return False
+    return not any(is_adult(str(k.get("name") or "")) for k in kids)
 
 
 #: 可用的素材源
@@ -218,11 +301,11 @@ SOURCES: dict[str, type[Source]] = {"quark": QuarkSource, "xunlei": XunleiSource
 
 
 def make_source(pan: str, cfg: Any, store_path: str, *,
-                exclude_guild: str = "") -> Source:
+                exclude_guild: str = "", allow_adult: bool = False) -> Source:
     """按网盘类型建素材源。"""
     cls = SOURCES.get((pan or "").strip().lower())
     if cls is None:
         raise SourceError(f"未知素材源 {pan!r}（可选：{'/'.join(SOURCES)}）")
     if cls is QuarkSource:
         return QuarkSource(cfg, store_path, exclude_guild=exclude_guild)
-    return cls()
+    return cls(allow_adult=allow_adult)
