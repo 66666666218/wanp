@@ -293,6 +293,30 @@ def _quality(min_grade: str, limit: int) -> int:
     return 0
 
 
+def _formats(guild_id: str, across: bool, min_grade: str) -> int:
+    """发帖形式分析。"""
+    from qqdrive.services.format_analysis import analyze_formats, summarize_across
+    from qqdrive.services.quality import Grade, rank_channels
+    app = build_app(need_sign_service=False)
+    try:
+        if across:
+            qs = rank_channels(app.store)
+            order = {"A": 0, "B": 1, "?": 2, "C": 3, "D": 4}
+            cutoff = order[Grade(min_grade).value] if min_grade else 1
+            gids = [q.guild_id for q in qs
+                    if order[q.grade.value] <= cutoff and q.feeds > 0]
+            _err(f"[跨频道] 汇总 {len(gids)} 个频道（不低于 {min_grade or 'B'} 档）")
+            _out(summarize_across(app.store, gids))
+        else:
+            if not guild_id:
+                _err("[提示] 需要 guild_id，或用 --across")
+                return 2
+            _out(analyze_formats(app.store, guild_id).as_dict())
+    finally:
+        app.store.close()
+    return 0
+
+
 def _analyze(guild_id: str) -> int:
     from qqdrive.services.analyzer import analyze_guild
     app = build_app(need_sign_service=False)
@@ -376,6 +400,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--min-grade", default="", help="只看不低于该档的：A/B/C/D")
     s.add_argument("--limit", type=int, default=50)
 
+    s = sub.add_parser("formats", help="发帖形式分析（大家都在用什么模板）")
+    s.add_argument("guild_id", nargs="?", default="")
+    s.add_argument("--across", action="store_true", help="跨频道汇总最通用的模板")
+    s.add_argument("--min-grade", default="", help="跨频道时限定质量档，默认 B")
+
     s = sub.add_parser("analyze", help="频道画像")
     s.add_argument("guild_id")
 
@@ -413,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
         return _links(a.status, a.guild_id, a.limit)
     if a.cmd == "quality":
         return _quality(a.min_grade, a.limit)
+    if a.cmd == "formats":
+        return _formats(a.guild_id, a.across, a.min_grade)
     if a.cmd == "analyze":
         return _analyze(a.guild_id)
     if a.cmd == "report":

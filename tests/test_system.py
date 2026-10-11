@@ -363,3 +363,79 @@ def test_store_migration_adds_later_column(tmp_path):
         assert s.rate_probe(hours=1)["requests"] == 3
     finally:
         s.close()
+
+
+# --- 发帖形式分析 ---
+
+def test_mask_kouling_hides_tokens():
+    """模板里不该出现具体口令 —— 否则同一模板会因口令不同而被拆成无数条。"""
+    from qqdrive.services.format_analysis import mask_kouling
+    assert mask_kouling("斗破苍穹 夸↓ 亝并并三三并闭侬七哦斯忛") == "斗破苍穹 夸↓{口令}"
+    assert mask_kouling("雷霆令 跨壳：亝词一另三并闭木无") == "雷霆令 跨壳{口令}"
+    assert mask_kouling("链接 /~07f63apjcb~:/") == "链接 {口令}"
+
+
+def test_platform_default_titles_filtered():
+    """平台自动填的标题不是"人写的模板"，必须排除。"""
+    from qqdrive.services.format_analysis import is_platform_default
+    assert is_platform_default("分享图片") is True
+    assert is_platform_default("向你分享了一个小游戏") is True
+    assert is_platform_default("") is True
+    assert is_platform_default("《仙剑奇侠传》") is False
+
+
+def test_parse_title_slots():
+    from qqdrive.services.format_analysis import parse_title_slots
+    s = parse_title_slots("【韩剧】我的大叔 【2K单集2~3G内封简中字幕】")
+    assert s.category == "韩剧"
+    assert "2K" in s.specs
+    assert s.name == "我的大叔"
+
+
+def test_parse_title_slots_status_and_guide():
+    from qqdrive.services.format_analysis import parse_title_slots
+    s = parse_title_slots("死有对证 4K 全25集 已完结 国粤双语TVB最新法医剧")
+    assert "4K" in s.specs
+    assert s.status
+    s2 = parse_title_slots("兰香如故  夸↓ 祄二已词枫并闭木提及无汢")
+    assert s2.guide == "夸↓"
+    assert s2.name == "兰香如故"
+
+
+def test_slot_stats_reports_ratios():
+    from qqdrive.services.format_analysis import slot_stats
+    feeds = [
+        Feed(feed_id="1", guild_id="G", author="A", title="[韩剧]我的大叔 4K 完结"),
+        Feed(feed_id="2", guild_id="G", author="B", title="斗破苍穹 夸↓ 某口令"),
+    ]
+    st = slot_stats(feeds)
+    assert st["posts"] == 2
+    assert st["with_spec_ratio"] == 0.5      # 只有第一条带 4K
+    assert st["with_guide_ratio"] == 0.5
+    assert st["with_category_ratio"] == 0.5
+    assert "4K" in st["top_specs"]
+
+
+def test_analyze_formats_ranks_by_authors_not_posts(tmp_path):
+    """★ 排序必须按作者数 —— 否则一个人刷帖就能霸榜。"""
+    from qqdrive.services.format_analysis import analyze_formats
+    store = Store(str(tmp_path / "f.db"))
+    try:
+        # 作者 A 刷 10 条同形式；作者 B/C/D 各发 1 条另一种形式
+        feeds = [Feed(feed_id=f"a{i}", guild_id="G", author="刷帖的人",
+                      title=f"片子{i} 4K 完结") for i in range(10)]
+        feeds += [Feed(feed_id=f"b{i}", guild_id="G", author=f"作者{i}",
+                       title=f"【剧集】片子{i}") for i in range(3)]
+        store.upsert_feeds(feeds)
+        rep = analyze_formats(store, "G")
+    finally:
+        store.close()
+    # 3 个不同作者的形式应排在 1 个作者刷 10 条的形式前面
+    assert rep.forms[0].authors >= 3, rep.forms[0]
+    assert rep.forms[0].posts == 3
+
+
+def test_analyze_formats_empty(store):
+    from qqdrive.services.format_analysis import analyze_formats
+    rep = analyze_formats(store, "NOPE")
+    assert rep.feeds == 0 and rep.notes

@@ -106,6 +106,13 @@ def build_registry() -> ToolRegistry:
     async def analyze_channel(ctx: AgentContext, guild_id: str) -> dict[str, Any]:
         return analyze_guild(ctx.store, guild_id).as_dict()
 
+    @reg.tool("analyze_formats",
+              "分析频道的发帖形式：大家都在用什么模板（按多少不同作者在用排序）",
+              {"guild_id": {"type": "string", "required": True, "desc": "频道 ID"}})
+    async def analyze_formats_tool(ctx: AgentContext, guild_id: str) -> dict[str, Any]:
+        from qqdrive.services.format_analysis import analyze_formats
+        return analyze_formats(ctx.store, guild_id).as_dict()
+
     @reg.tool("build_report", "生成该频道的 Markdown 画像报告",
               {"guild_id": {"type": "string", "required": True, "desc": "频道 ID"}})
     async def build_report(ctx: AgentContext, guild_id: str) -> str:
