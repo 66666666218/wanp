@@ -254,6 +254,108 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
     return 0 if fail == 0 else 1
 
 
+async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
+    """对多个外部频道成批投放。
+
+    targets 格式：`guild_id:channel_id:名称,guild_id:channel_id:名称`
+
+    逐目标推进，每个目标最多成功 `per` 条；由 Publisher 负责
+    去重 / 黑名单 / 熔断 / 配额，本函数只负责"换下一个资源"的编排。
+    """
+    import sqlite3
+    from qqdrive.services.composer import compose, resource_key
+    from qqdrive.services.format_analysis import parse_title_slots
+    from qqdrive.services.quark import QuarkDrive
+
+    parsed = []
+    for item in targets.split(","):
+        parts = item.strip().split(":")
+        if len(parts) < 2:
+            _err(f"[跳过] 目标格式不对: {item!r}（应为 guild_id:channel_id[:名称]）")
+            continue
+        parsed.append((parts[2] if len(parts) > 2 else parts[0], parts[0], parts[1]))
+    if not parsed:
+        _err("[失败] 没有有效目标")
+        return 2
+
+    app = build_app(need_sign_service=False)
+    quark = None
+    try:
+        cfg = app.config
+        if not cfg.quark.enabled:
+            _err("[失败] 未配置 QUARK_COOKIE")
+            return 1
+        quark = QuarkDrive(cfg.quark.cookie)
+
+        con = sqlite3.connect(app.store.path)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            """SELECT DISTINCT r.share_url, f.title FROM resource_link r
+               JOIN feed f ON f.feed_id = r.feed_id
+               WHERE r.resolve_status='ok' AND r.share_url LIKE '%pan.quark.cn%'
+               ORDER BY RANDOM() LIMIT ?""", (per * len(parsed) * 6,)).fetchall()
+
+        _err(f"[准备] {len(parsed)} 个目标 × {per} 条，转存备选池…")
+        pool, seen = [], set()
+        for r in rows:
+            if len(pool) >= per * len(parsed) * 3:
+                break
+            sl = parse_title_slots(r["title"])
+            if len(sl.name) < 2:
+                continue
+            k = resource_key(sl.name)
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            tr = quark.bring_and_share(r["share_url"], resource_name=r["title"],
+                                       save_dir=cfg.quark.save_dir, title=sl.name)
+            if tr.ok:
+                pool.append({"sl": sl, "url": tr.share_url, "pwd": tr.passcode})
+        _err(f"[准备] 备选池 {len(pool)} 条")
+
+        total = {"ok": 0, "dup": 0, "blocked": 0, "fail": 0}
+        pi = 0
+        for name, gid, ch in parsed:
+            _err(f"--- {name} ({gid}/{ch}) ---")
+            got = 0
+            while got < per and pi < len(pool):
+                p = pool[pi]
+                sl = p["sl"]
+                d = compose(sl.name, p["url"], p["pwd"], style=style,
+                            specs=tuple(sl.specs), status=sl.status)
+                r = await app.publisher.publish(gid, ch, d, dry_run=dry_run)
+                if r.ok:
+                    got += 1
+                    total["ok"] += 1
+                    _err(f"   ✅ {d.title[:26]}  → {r.feed_id or '-'}")
+                    pi += 1
+                elif r.duplicated:
+                    total["dup"] += 1
+                    pi += 1                     # 换下一个资源
+                    continue
+                elif r.blocked:
+                    total["blocked"] += 1
+                    _err(f"   ⛔ {r.error[:60]}")
+                    break                       # 整个目标不可发，换下一个目标
+                else:
+                    total["fail"] += 1
+                    _err(f"   ❌ {d.title[:22]}  {r.error[:52]}")
+                    if app.publisher.tripped(gid, ch):
+                        _err("   [熔断] 该目标连续失败达上限，跳过")
+                        break
+                    # 失败不算"已发"，换下一个资源继续试
+                    pi += 1
+                await asyncio.sleep(cfg.publish.gap_seconds)
+            _err("")
+    finally:
+        if quark:
+            quark.close()
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[完成] {json.dumps(total, ensure_ascii=False)}{'  (dry-run)' if dry_run else ''}")
+    return 0
+
+
 def _rate_probe_after(hours: int = 1) -> dict[str, Any] | None:
     """采集完顺手看一眼配额（用采集运行记录反推）。"""
     try:
@@ -491,6 +593,13 @@ def main(argv: list[str] | None = None) -> int:
                    choices=("minimal", "guide", "spec", "full", "category"))
     s.add_argument("--dry-run", action="store_true", help="只演练不实际发布")
 
+    s = sub.add_parser("rollout", help="对多个外部频道成批投放")
+    s.add_argument("targets", help="guild_id:channel_id[:名称]，逗号分隔多个")
+    s.add_argument("--per", type=int, default=3, help="每个目标发几条，默认 3")
+    s.add_argument("--style", default="minimal",
+                   choices=("minimal", "guide", "spec", "full", "category", "status"))
+    s.add_argument("--dry-run", action="store_true")
+
     s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
     s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
 
@@ -536,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "publish":
         return asyncio.run(_publish(a.guild_id, a.channel_id, a.limit,
                                     a.style, a.dry_run))
+    if a.cmd == "rollout":
+        return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run))
     if a.cmd == "match":
         return _match(a.resource)
     if a.cmd == "analyze":
