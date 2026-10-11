@@ -25,6 +25,31 @@ from qqdrive.services.composer import Draft
 from qqdrive.store.repository import Store
 
 
+def _dig(obj: Any, keys: tuple[str, ...], depth: int = 0) -> str:
+    """在嵌套结构里递归找第一个命中的键（值转成字符串）。
+
+    不写死路径的原因：同一个接口在两个通道下的键名不一致、嵌套位置也不定，
+    而这两个字段都不是关键路径 —— 取不到不该让发布本身失败。
+    """
+    if depth > 5 or obj is None:
+        return ""
+    if isinstance(obj, dict):
+        for k in keys:
+            v = obj.get(k)
+            if isinstance(v, (str, int)) and str(v):
+                return str(v)
+        for v in obj.values():
+            found = _dig(v, keys, depth + 1)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _dig(v, keys, depth + 1)
+            if found:
+                return found
+    return ""
+
+
 @dataclass(slots=True)
 class PublishResult:
     """一次发布的结果。"""
@@ -136,11 +161,12 @@ class Publisher:
 
         self._guard.record(guild_id, channel_id)
         res.ok = True
-        # ⚠️ 实测**会**返回 feed_id 与分享短链（官方文档说"不返回 feed_id"，与实测不符）
-        # MCP 走 camelCase，CLI 走 snake_case，两个都取
-        res.feed_id = str(data.get("feed_id") or data.get("feedId") or "")
-        res.share_url = str(data.get("share_url") or data.get("shareUrl")
-                            or data.get("url") or "")
+        # ⚠️ 实测 publish_feed **会**返回 feed_id 与分享短链
+        #（官方文档说"不返回 feed_id"，与实测不符）。
+        # 键名在两个通道下不一致（camelCase / snake_case），且嵌套位置不定，
+        # 所以用递归查找而不是写死路径。
+        res.feed_id = _dig(data, ("feedId", "feed_id", "id")) or ""
+        res.share_url = _dig(data, ("shareUrl", "share_url", "url")) or ""
         res.elapsed_ms = int((time.time() - t0) * 1000)
         self._log(res, draft)
         return res
