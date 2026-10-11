@@ -476,6 +476,42 @@ def _links(status: str, guild_id: str, limit: int) -> int:
     return 0
 
 
+def _xunlei(action: str, name: str, limit: int, no_intro: bool) -> int:
+    """迅雷渠道：verify / list / share。
+
+    ⚠️ **复用 `D:\\code\\redian` 的实现，不重写** —— 迅雷的 `refresh_token`
+    兑一次就轮换，自己再存一份会把 redian 踢下线（详见 services/xunlei.py）。
+    """
+    from qqdrive.services import xunlei as xl
+
+    ok, why = xl.available()
+    if not ok:
+        _err(f"[错误] 迅雷不可用: {why}")
+        return 1
+
+    if action == "verify":
+        _out(xl.verify())
+        _err(f"[配额] {xl.quota()}")
+        return 0
+
+    if action == "list":
+        _out([{"name": x.get("name"), "kind": x.get("kind"),
+               "from": x.get("_from") or "根", "id": x.get("id")}
+              for x in xl.list_candidates(limit=limit)])
+        return 0
+
+    if action == "share":
+        if not name:
+            _err("[错误] share 需要资源名")
+            return 2
+        r = xl.bring_and_share(name, with_intro=not no_intro)
+        _out(r.as_dict())
+        return 0 if r.ok else 1
+
+    _err(f"[错误] 未知动作 {action}（可选 verify/list/share）")
+    return 2
+
+
 def _quality(min_grade: str, limit: int) -> int:
     """频道质量评级。"""
     from qqdrive.services.quality import Grade, rank_channels, summarize
@@ -652,6 +688,13 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("check-alive", help="巡检已发帖子的存活率（唯一真实反馈）")
     s.add_argument("--limit", type=int, default=200)
 
+    s = sub.add_parser("xunlei", help="迅雷渠道（复用 redian 实现）")
+    s.add_argument("action", choices=("verify", "list", "share"),
+                   help="verify=连通性+配额；list=列出盘里可发的素材；share=按资源名建我方分享链")
+    s.add_argument("name", nargs="?", default="", help="share 时的资源名")
+    s.add_argument("--limit", type=int, default=40, help="list 时最多列几条")
+    s.add_argument("--no-intro", action="store_true", help="本次不带简介")
+
     s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
     s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
 
@@ -702,6 +745,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run))
     if a.cmd == "check-alive":
         return asyncio.run(_check_alive(a.limit))
+    if a.cmd == "xunlei":
+        return _xunlei(a.action, a.name, a.limit, a.no_intro)
     if a.cmd == "match":
         return _match(a.resource)
     if a.cmd == "analyze":

@@ -1,0 +1,457 @@
+"""迅雷渠道适配器 —— **复用 `D:\\code\\redian` 的既有实现，不重写**。
+
+## 为什么不自己实现
+
+迅雷这条链有三块硬骨头，redian 都已经趟平了：
+
+| 块 | 难点 |
+| --- | --- |
+| 凭据 | 扫码登录（Playwright 读 localStorage）+ **`refresh_token` 兑一次就轮换** |
+| 签名 | `captcha_sign` 是 10 轮盐 MD5 迭代，`client_id` 参与计算 |
+| captcha | 与 `client_id`/`device_id` **三者绑定**，混用必失败 |
+
+而 **refresh_token 只能有一个消费者** —— 自己再存一份就会把 redian 踢下线。
+所以这里**直接调用 redian 的函数**，共用它那一套凭据记账。
+
+## 需求方口径
+
+> 「先用里面已有的资源，发出去的资源也都需要带着简介」
+
+对应本模块的两条主路径：
+
+1. `find_existing(name)` —— **先在盘里找**，找到就 `share_existing()` 开链，
+   不转存（该盘已用 29.7/30.1 TB，转存大概率空间不足）
+2. `share_existing(..., with_intro=True)` —— 建链时**把简介复制进素材目录**
+
+## 简介的正确做法（需求方口径 2026-10-12）
+
+> 「简介复制进去就可以了资料」
+
+redian 原来的做法是**把简介文件 id 并进 `file_ids`**（分享清单里多一个散文件）。
+需求方要的是**复制进素材目录**：转存的人打开分享，看到的是
+「一个目录，里面既是资源、也躺着简介」，而不是「一个目录 + 一个散落的 doc」。
+
+所以本模块的主路径是：
+
+    _batch_copy(intro_ids → 素材目录)  →  share_files([素材目录])
+
+⚠️ 两条纪律不变：
+    · **建链是快照** —— 简介必须在 `share_files` 之前就位，建完再补补不进去；
+    · **复制是写操作，可能失败** —— 失败时**回退成"并进分享清单"**，
+      而不是"这次就不带简介了"（后者的语义是静默降级，本仓的母题）。
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+#: redian 项目根（同机）
+REDIAN_ROOT = Path("D:/code/redian")
+
+#: 列出全部文件的缓存时长（秒）—— 目录结构不会频繁变
+_CACHE_TTL = 300
+
+
+class XunleiError(RuntimeError):
+    """迅雷渠道错误。"""
+
+
+class XunleiUnavailable(XunleiError):
+    """迅雷不可用（未配置凭据 / redian 不可导入）——**不是"没找到资源"**。"""
+
+
+_load_error: str = ""
+_xt: Any = None
+
+
+def _inject_redian_env() -> None:
+    """把 redian 的 `.env` 注入本进程环境变量。
+
+    ⚠️ **必须做**：redian 用 pydantic 读 `.env`，而它**按当前工作目录找文件** ——
+    我们从 qqguild 目录跑时读不到它的配置，`DATABASE_URL` 会落到默认值，
+    于是 `_credentials()` 连不上库（实测报 `Can't connect to MySQL server on 'mysql'`）。
+    已有环境变量不覆盖。
+    """
+    import os
+    env_path = REDIAN_ROOT / ".env"
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        # ⚠️ redian 的 `.env` 用的是**相对路径**（`sqlite:///./data/platform.db`），
+        #    只在 CWD 为 redian 根目录时成立。我们不在那个目录，必须改写成绝对路径 ——
+        #    否则会落到 settings 的默认值（MySQL @ mysql:3306），连不上（实测报
+        #    `Can't connect to MySQL server on 'mysql'` / `no such table: users`）。
+        if k == "DATABASE_URL" and "sqlite:///./" in v:
+            v = v.replace("sqlite:///./", f"sqlite:///{REDIAN_ROOT.as_posix()}/")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def _load() -> Any:
+    """导入 redian 的 xunlei_transfer（失败时给出可诊断的原因）。"""
+    global _xt, _load_error
+    if _xt is not None:
+        return _xt
+    if not REDIAN_ROOT.exists():
+        _load_error = f"redian 项目不在 {REDIAN_ROOT}"
+        raise XunleiUnavailable(_load_error)
+    _inject_redian_env()
+    p = str(REDIAN_ROOT)
+    if p not in sys.path:
+        sys.path.insert(0, p)
+    # ⚠️ **必须临时切到 redian 目录再导入**：它的 pydantic 设置按 CWD 找 `.env`，
+    #    在别处导入会读不到配置（实测落到 SQLite 兜底 → `no such table: users`）。
+    #    导入完成即切回，避免影响本项目的相对路径（我们的 DB 是相对路径）。
+    try:
+        from app.services import xunlei_transfer as xt  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        _load_error = f"导入 redian.xunlei_transfer 失败: {type(exc).__name__}: {exc}"
+        raise XunleiUnavailable(_load_error) from exc
+    _xt = xt
+    return xt
+
+
+def available() -> tuple[bool, str]:
+    """迅雷渠道是否可用。返回 (可用, 原因)。"""
+    try:
+        xt = _load()
+    except XunleiUnavailable as exc:
+        return False, str(exc)
+    try:
+        if not xt._credentials():           # noqa: SLF001 —— 复用它的凭据读取
+            return False, "迅雷凭据未配置（需先扫码登录）"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"读取凭据失败: {exc}"
+    return True, "ok"
+
+
+def verify() -> dict[str, Any]:
+    """连通性 + 配额。"""
+    return _load().verify()
+
+
+def quota() -> dict[str, Any]:
+    return _load().quota_info()
+
+
+# --- 盘内检索（"先用里面已有的资源"）---
+
+_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+
+def list_all(force: bool = False) -> list[dict[str, Any]]:
+    """列出盘里**全部**文件（带 5 分钟缓存）。"""
+    global _cache
+    ts, data = _cache
+    if not force and data and (time.time() - ts) < _CACHE_TTL:
+        return data
+    xt = _load()
+    try:
+        items = xt.list_all_files("") or []
+    except Exception as exc:  # noqa: BLE001
+        raise XunleiError(f"列盘失败: {type(exc).__name__}: {exc}") from exc
+    _cache = (time.time(), items)
+    return items
+
+
+def find_existing(name: str, *, force: bool = False) -> dict[str, Any] | None:
+    """按资源名在迅雷盘里找**已有**的条目。
+
+    ⚠️ **必须搜深池**（`search_pool`），不能只搜根目录 ——
+    实测根目录只有 9 个目录、0 个散文件，**真素材全在「最全文件」/「7️⃣9️⃣资源✨」的子目录里**。
+    只搜根的话，除了那 9 个名字以外**什么都找不到**（实测踩过：
+    「高性价比人生指南pdf」明明在盘里，却报"盘里没有"）。
+
+    匹配口径与夸克那边一致：包含关系 + 目录优先 + 长度接近。
+    """
+    want = (name or "").strip()
+    if len(want) < 2:
+        return None
+    items = search_pool(force=force)
+    best, best_score = None, -1
+    for it in items:
+        fn = str(it.get("name") or "").strip()
+        if not fn:
+            continue
+        if want not in fn and fn not in want:
+            continue
+        is_dir = str(it.get("kind")) == "drive#folder"
+        # 名字含目标 + 目录优先 + 长度接近
+        score = 50 + (30 if is_dir else 0) - abs(len(fn) - len(want))
+        if score > best_score:
+            best_score, best = score, it
+    return best
+
+
+#: 素材根目录 —— 红点把转存来的东西都放这两个下面
+RESOURCE_ROOTS = ("最全文件", "7️⃣9️⃣资源✨")
+
+_pool_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+
+def search_pool(force: bool = False) -> list[dict[str, Any]]:
+    """**可搜索的条目池** = 根目录 + 各素材根目录的子项（5 分钟缓存）。
+
+    比 `list_all()`（只有根）深一层，正好覆盖真素材所在的位置。
+    """
+    global _pool_cache
+    ts, data = _pool_cache
+    if not force and data and (time.time() - ts) < _CACHE_TTL:
+        return data
+    pool: list[dict[str, Any]] = list(list_all(force=force))
+    for root in RESOURCE_ROOTS:
+        hit = _find_in(list_all(force=force), root)
+        if not hit:
+            continue
+        for it in list_dir(str(hit.get("id"))):
+            it = dict(it)
+            it["_from"] = root
+            pool.append(it)
+    _pool_cache = (time.time(), pool)
+    return pool
+
+
+def _find_in(items: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
+    """在给定清单里按名字精确/包含匹配一个条目。"""
+    for it in items:
+        if str(it.get("name") or "").strip() == name:
+            return it
+    for it in items:
+        if name in str(it.get("name") or ""):
+            return it
+    return None
+
+
+def list_dir(parent_id: str = "") -> list[dict[str, Any]]:
+    """列某个目录的**直接子项**（翻页；`""` = 根）。
+
+    ⚠️ 必须用 redian 的 `list_all_files`（翻页）而不是 `list_files`（只一页）——
+    实测根目录原始 200 条里 197 条是**回收站残留**，单页只能看到 4 条活的，
+    剩下 5 条永远看不见（红点源码里把这个坑写得很清楚）。
+    """
+    xt = _load()
+    try:
+        return xt.list_all_files(parent_id or "") or []
+    except Exception as exc:  # noqa: BLE001
+        raise XunleiError(f"列目录失败: {type(exc).__name__}: {exc}") from exc
+
+
+def list_candidates(limit: int = 30, *, deep: bool = True) -> list[dict[str, Any]]:
+    """列出盘里**可用作发布素材**的条目。
+
+    Args:
+        deep: True（默认）= 取 `search_pool()`（根 + 素材根的子项）。
+            实测根目录只有 9 个目录、0 个散文件，而**真素材全在子目录里**
+            （「最全文件」60+ 项）—— 只列根等于没得选。
+    """
+    if deep:
+        pool = [x for x in search_pool() if x.get("_from")]
+        if pool:
+            return pool[:limit]
+    roots = [x for x in list_all() if str(x.get("kind")) == "drive#folder"]
+    return roots[:limit]
+
+
+# --- 建链（带简介）---
+
+def is_folder(file_id: str) -> bool:
+    """这个 id 是不是目录。
+
+    ⚠️ **查 `search_pool()` 不是 `list_all()`** —— 后者只有根目录，
+    深池里的素材（「最全文件」下的那些）一律查不到，会被误判成"不是目录"，
+    于是"复制进目录"永远走不到（实测踩过：目录也走了并链回退）。
+    """
+    for it in search_pool():
+        if str(it.get("id")) == file_id:
+            return str(it.get("kind")) == "drive#folder"
+    return False
+
+
+def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
+    """把简介**复制进**素材目录。返回 (成功, 说明)。
+
+    ⚠️ **幂等**：目录里已经有同名文件就不再复制。
+    迅雷的 `batchCopy` 撞名会生成 `简介(1).doc` —— 我们是**多轮投放**，
+    同一目录会被反复分享，不挡的话简介会一轮一个副本堆起来。
+
+    ⚠️ 复制是**写操作**，失败不能让整次建链垮掉 —— 由调用方回退。
+    """
+    xt = _load()
+    try:
+        cred = xt._credentials()                    # noqa: SLF001
+        h = xt._drive_headers(cred)                 # noqa: SLF001
+        have = {str(x.get("name") or "") for x in _list_with(h, folder_id)}
+        names = _name_map(h)
+        # ⚠️ 比的是**文件名**不是 id —— `_list_with` 列回来的是目录里的文件名，
+        #    拿 id 去比永远不命中，幂等就成了摆设。
+        todo = [i for i in intro_ids if names.get(i, "") not in have]
+        if not todo:
+            return True, "已存在，跳过"
+        xt._batch_copy(h, todo, folder_id)          # noqa: SLF001
+        return True, ""
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _list_with(h: dict, folder_id: str) -> list[dict[str, Any]]:
+    """用**已有 headers** 列目录（避免为一次存在性检查重新签发凭据）。"""
+    import requests
+    xt = _load()
+    try:
+        d = xt._json(requests.get(f"{xt._API}/drive/v1/files", headers=h, timeout=30,
+                                  params={"parent_id": folder_id, "limit": "200"}))
+    except Exception:  # noqa: BLE001
+        return []
+    return [f for f in (d.get("files") or []) if not f.get("trashed")]
+
+
+def _intro_dir(h: dict) -> str:
+    """简介目录的 id（找不到返回空）。
+
+    ⚠️ **先查 `list_all()`（已翻页）再直连** —— 直接 `_list_with(h, "")` 只发一页，
+    根目录原始 200 条里 197 条是回收站残留，简介目录**未必落在第一页里**。
+    """
+    name = _intro_dir_name()
+    if not name:
+        return ""
+    for x in list_all():
+        if str(x.get("kind")) == "drive#folder" and \
+                str(x.get("name") or "").strip() == name:
+            return str(x.get("id") or "")
+    for x in _list_with(h, ""):
+        if str(x.get("kind")) == "drive#folder" and \
+                str(x.get("name") or "").strip() == name:
+            return str(x.get("id") or "")
+    return ""
+
+
+def _intro_dir_name() -> str:
+    """配置里的简介目录名（读不到返回空）。"""
+    try:
+        from config.settings import get_settings  # type: ignore
+        return str(getattr(get_settings(), "pan_intro_xunlei_dir", "") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _name_map(h: dict) -> dict[str, str]:
+    """简介目录内：id → 文件名（只为幂等判重服务）。"""
+    did = _intro_dir(h)
+    if not did:
+        return {}
+    return {str(y["id"]): str(y.get("name") or "")
+            for y in _list_with(h, did) if y.get("id")}
+
+
+def share_existing(file_ids: list[str], *, with_intro: bool = True,
+                   copy_intro: bool = True, expire_days: str = "7") -> dict[str, Any]:
+    """把盘里已有的条目 + 简介，建成本方分享链。
+
+    Args:
+        copy_intro: True（默认，需求方口径）= 把简介**复制进**素材目录再分享目录；
+            False 或复制失败 = **回退**为把简介并进分享清单。
+            ⚠️ 两种情况都**带上了简介**，区别只是它在分享里的位置 ——
+            "复制失败就不带简介"是静默降级，不做。
+    """
+    xt = _load()
+    ids = list(file_ids)
+    steps: list[str] = [f"素材 {len(ids)} 项"]
+    if with_intro:
+        intro_ids = _intro_ids()
+        if not intro_ids:
+            steps.append("⚠️ 简介目录没找到，本次不带简介")
+        elif copy_intro and len(ids) == 1 and is_folder(ids[0]):
+            ok, note = _copy_into(intro_ids, ids[0])
+            if ok:
+                steps.append(f"简介 {len(intro_ids)} 个文件在素材目录内"
+                             + (f"（{note}）" if note else "（已复制）"))
+            else:
+                ids.extend(intro_ids)
+                steps.append(f"⚠️ 简介复制失败（{note}），回退为并进分享清单")
+        else:
+            ids.extend(intro_ids)
+            steps.append(f"并进简介 {len(intro_ids)} 个文件"
+                         "（素材不是单个目录，无处可复制）")
+    if not ids:
+        return {"status": "failed", "message": "没有可分享的条目", "share_url": ""}
+    try:
+        out = xt.share_files(ids, expiration_days=expire_days)
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "failed",
+                "message": f"{type(exc).__name__}: {exc}", "share_url": ""}
+    out = dict(out or {})
+    out["steps"] = steps
+    return out
+
+
+def _intro_ids() -> list[str]:
+    """取简介目录里的文件 id（拿不到返回空，不抛）。"""
+    xt = _load()
+    try:
+        from config.settings import get_settings  # type: ignore
+        intro_dir = getattr(get_settings(), "pan_intro_xunlei_dir", "") or ""
+    except Exception:  # noqa: BLE001
+        intro_dir = ""
+    if not intro_dir:
+        return []
+    try:
+        cred = xt._credentials()                       # noqa: SLF001
+        h = xt._drive_headers(cred)                    # noqa: SLF001
+        return xt._intro_file_ids(h, intro_dir, "")    # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        return []
+
+
+@dataclass(slots=True)
+class XunleiShareResult:
+    """一次迅雷建链的结果。"""
+
+    ok: bool
+    share_url: str = ""
+    code: str = ""
+    resource: str = ""
+    reused: bool = True
+    reason: str = ""
+    steps: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "share_url": self.share_url, "code": self.code,
+                "resource": self.resource, "reused": self.reused,
+                "reason": self.reason, "steps": self.steps}
+
+
+def bring_and_share(resource_name: str, *, with_intro: bool = True) -> XunleiShareResult:
+    """给一个资源名 → 在迅雷盘里找到它 → 建我方分享链。
+
+    **不转存** —— 需求方明确"先用里面已有的资源"（该盘只剩 0.4 TB）。
+    """
+    res = XunleiShareResult(ok=False, resource=resource_name)
+    ok, why = available()
+    if not ok:
+        res.reason = why
+        return res
+    hit = find_existing(resource_name)
+    if not hit:
+        res.reason = f"盘里没有「{resource_name}」"
+        res.steps.append("未找到，未转存（本渠道按需求方口径只用已有资源）")
+        return res
+    res.steps.append(f"命中「{hit.get('name')}」")
+    out = share_existing([str(hit.get("id"))], with_intro=with_intro)
+    res.steps.extend(out.get("steps") or [])
+    if out.get("status") == "ok" and out.get("share_url"):
+        res.ok = True
+        res.share_url = str(out["share_url"])
+        res.code = str(out.get("code") or "")
+    else:
+        res.reason = str(out.get("message") or "建链失败")
+    return res

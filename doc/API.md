@@ -27,9 +27,13 @@
   - [3.4 读接口清单](#34-读接口清单)
   - [3.5 写接口清单（Phase 2）](#35-写接口清单phase-2)
   - [3.6 关键接口参数](#36-关键接口参数)
-- [四、（Phase 2）PanSou 对接](#四phase-2pansou-对接)
-- [五、错误码](#五错误码)
-- [六、变更记录](#六变更记录)
+- [四、网盘通道 —— 迅雷（复用 redian 实现）](#四网盘通道--迅雷复用-redian-实现)
+  - [4.1 CLI 命令](#41-cli-命令)
+  - [4.2 内部函数接口](#42-内部函数接口)
+  - [4.3 简介处理口径](#43-简介处理口径)
+- [五、（Phase 2）PanSou 对接](#五phase-2pansou-对接)
+- [六、错误码](#六错误码)
+- [七、变更记录](#七变更记录)
 
 ---
 
@@ -508,7 +512,94 @@ echo '{"guild_id":"123456","get_type":2}' | tencent-channel-cli feed get-guild-f
 
 ---
 
-## 四、（Phase 2）PanSou 对接
+## 四、网盘通道 —— 迅雷（复用 redian 实现）
+
+> 变更点 v0.3（2026-10-12）：新增迅雷渠道。
+> **不自己实现** —— 迅雷的 `refresh_token` **兑一次就轮换**，自己再存一份会把
+> `D:\code\redian` 踢下线。因此直接调用它的 `app.services.xunlei_transfer`，共用同一套凭据记账。
+
+### 4.1 CLI 命令
+
+```
+python -m qqdrive.cli xunlei verify
+python -m qqdrive.cli xunlei list [--limit 40]
+python -m qqdrive.cli xunlei share <资源名> [--no-intro]
+```
+
+| 动作 | 说明 | 是否写操作 | 返回 |
+| --- | --- | --- | --- |
+| `verify` | 连通性自检 + 配额 | 否 | `{"ok", "message", "quota"}` |
+| `list` | 列出盘里可作发布素材的条目 | 否 | `[{name, kind, from, id}]` |
+| `share` | 按资源名建**我方**分享链（不转存） | **是** | `{ok, share_url, code, resource, reused, reason, steps}` |
+
+**响应示例**（`share`）：
+
+```json
+{
+  "ok": true,
+  "share_url": "https://pan.xunlei.com/s/VP3fw-u3jV470POXWe91FY-QA1?pwd=9ce6",
+  "code": "9ce6",
+  "resource": "高性价比人生指南pdf",
+  "reused": true,
+  "reason": "",
+  "steps": ["命中「高性价比人生指南pdf」", "素材 1 项",
+            "简介 1 个文件在素材目录内（已复制）"]
+}
+```
+
+失败时 `ok=false`，原因在 `reason`。**区分"盘里没有"与"渠道不可用"** ——
+后者 `reason` 取自 `available()`，前者是 `盘里没有「X」`。
+
+### 4.2 内部函数接口
+
+模块：`qqdrive.services.xunlei`
+
+| 函数 | 说明 |
+| --- | --- |
+| `available() -> (bool, str)` | 凭据是否可用。**"不可用"≠"没资源"** |
+| `verify()` / `quota()` | 转发 redian 的同名函数 |
+| `list_dir(parent_id)` | 列某目录直接子项（**翻页**） |
+| `list_all()` | 列根目录（5 分钟缓存） |
+| `search_pool()` | **可搜池** = 根 + 素材根目录的子项（5 分钟缓存） |
+| `find_existing(name)` | 按名找条目（目录优先、长度接近） |
+| `list_candidates(limit)` | 列出可发素材 |
+| `is_folder(id)` | 该 id 是否目录 |
+| `share_existing(ids, with_intro=True, copy_intro=True, expire_days="7")` | 建我方分享链 |
+| `bring_and_share(name, with_intro=True)` | 找素材 → 建链，一步到位 |
+
+⚠️ **检索必须用 `search_pool()` / `list_dir()`，不能用 `list_all()`**：
+根目录只有 9 个目录、0 个散文件，**真素材全在「最全文件」「7️⃣9️⃣资源✨」的子目录里**；
+`list_all()` 只覆盖根，除那 9 个名字外**什么都找不到**（实测踩过）。
+
+⚠️ **列目录必须用 redian 的 `list_all_files`（翻页）而不是 `list_files`（只发一页）**：
+根目录原始 200 条里 197 条是**回收站残留**，单页只能看到 4 条活的。
+
+### 4.3 简介处理口径
+
+需求方口径（2026-10-12）：**「简介复制进去就可以了」**。
+
+```
+_batch_copy(简介目录的文件 → 素材目录)  →  share_files([素材目录])
+```
+
+即分享出去的是**一个目录**，转存的人打开后「资源 + 简介」都在里面，
+而不是「一个目录 + 一个散落的 doc」。
+
+| 情况 | 行为 |
+| --- | --- |
+| 素材是单个目录 | 把简介**复制进**该目录，再分享目录 |
+| 复制失败 | **回退**为把简介并进分享清单（**仍然带简介**） |
+| 素材不是目录 | 无处可复制 → 并进分享清单 |
+| 简介目录没找到 | 本次不带简介，并在 `steps` 里**明说** |
+| 目录里已有同名简介 | **跳过**（幂等），不生成 `简介(1).doc` |
+
+⚠️ 两条纪律：
+> · **建链是快照** —— 简介必须在 `share_files` 之前就位，建完再补补不进去；
+> · **复制失败 ≠ 不带简介** —— 静默降级是本仓的母题，不做。
+
+---
+
+## 五、（Phase 2）PanSou 对接
 
 用于扩充资源来源。接口同 v0.1：
 
@@ -522,7 +613,7 @@ echo '{"guild_id":"123456","get_type":2}' | tencent-channel-cli feed get-guild-f
 
 ---
 
-## 五、错误码
+## 六、错误码
 
 ### 5.1 本系统错误码
 
@@ -553,9 +644,10 @@ echo '{"guild_id":"123456","get_type":2}' | tencent-channel-cli feed get-guild-f
 
 ---
 
-## 六、变更记录
+## 七、变更记录
 
 | 版本 | 日期 | 变更点 |
 | --- | --- | --- |
+| v0.3.0 | 2026-10-12 | **新增迅雷网盘通道**（第四节）：`xunlei verify/list/share` 三条命令；<br>复用 `D:\code\redian` 的 `xunlei_transfer`（`refresh_token` 兑一次就轮换，不能自己存一份）；<br>**简介口径**：复制进素材目录再分享目录，失败回退为并进清单，已存在则跳过（幂等） |
 | v0.2.0 | 2026-10-11 | **通道切换**：废弃 QQ 开放平台机器人接口，改为腾讯频道 CLI / MCP 网关；<br>新增「读接口清单 / 写接口清单 / MCP 协议 / CLI 降级通道」；<br>新增采集、分析、Agent、资源链接等本系统接口；<br>新增 `42900`、`50201` 错误码与频道 retCode 表 |
 | v0.1.0 | 2026-10-10 | 初稿：本系统 REST 接口、QQ 开放平台发帖/发消息对接、PanSou 对接 |
