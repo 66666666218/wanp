@@ -99,6 +99,18 @@ def decide_feed_type(title: str, content: str) -> int:
     return LONG if weighted_len(content) > SHORT_MAX_WEIGHTED else SHORT
 
 
+#: 已知网盘域名 —— 分享链不在这个集合里就提醒"确认网盘类型"。
+#: 加新网盘（如迅雷）时**同时更新这里**，否则每次都会被无谓地告警。
+KNOWN_PAN_HOSTS = (
+    "pan.quark.cn",          # 夸克
+    "pan.xunlei.com",        # 迅雷
+    "pan.baidu.com",         # 百度
+    "www.aliyundrive.com",   # 阿里
+    "www.alipan.com",
+    "cloud.189.cn",          # 天翼
+)
+
+
 def compose(resource_name: str, share_url: str, passcode: str = "", *,
             style: str = "guide", specs: tuple[str, ...] = (),
             category: str = "", status: str = "", extra_line: str = "") -> Draft:
@@ -159,8 +171,8 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
         notes.append("⚠️ 没有分享链，无法发布")
     if weighted_len(content) > SHORT_MAX_WEIGHTED:
         notes.append("⚠️ 正文超短贴上限，将按长贴发送")
-    if share_url and "pan.quark.cn" not in share_url:
-        notes.append("⚠️ 非夸克分享链，请确认网盘类型")
+    if share_url and not any(h in share_url for h in KNOWN_PAN_HOSTS):
+        notes.append("⚠️ 未知网盘分享链，请确认网盘类型")
 
     ft = decide_feed_type(title, content)
     # 长贴必须有标题；这里标题一定非空，所以必然是长贴

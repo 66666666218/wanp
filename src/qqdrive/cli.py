@@ -202,65 +202,54 @@ async def _comments(guild_id: str, limit: int, all_channels: bool,
 
 
 async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
-                   dry_run: bool) -> int:
-    """全链路：选材 → 转存 → 换我方链 → 拟稿 → 发布。"""
-    import sqlite3
+                   dry_run: bool, pan: str = "quark") -> int:
+    """全链路：选材 → 换我方链 → 拟稿 → 发布。
+
+    选材走 `services.source`，`--pan` 决定素材从哪来：
+        quark  —— 转存采集到的**他人**分享链
+        xunlei —— 直接用**我方**迅雷盘里已有的资源（不转存）
+    """
     from qqdrive.services.composer import compose
-    from qqdrive.services.format_analysis import parse_title_slots
-    from qqdrive.services.quark import QuarkDrive
+    from qqdrive.services.source import SourceError, make_source
 
     app = build_app(need_sign_service=False)
-    quark = None
+    _err(f"[选材] 源={pan}；目标 {guild_id}/{channel_id}；拟发 {limit} 条")
     try:
-        cfg = app.config
-        if not cfg.quark.enabled:
-            _err("[失败] 未配置 QUARK_COOKIE，无法转存")
+        src = make_source(pan, app.config, app.store.path, exclude_guild=guild_id)
+        try:
+            pool = src.pool(limit, log=_err)
+        except SourceError as exc:
+            _err(f"[失败] {exc}")
             return 1
-        quark = QuarkDrive(cfg.quark.cookie)
-
-        con = sqlite3.connect(app.store.path)
-        con.row_factory = sqlite3.Row
-        rows = con.execute(
-            """SELECT r.share_url, f.title FROM resource_link r
-               JOIN feed f ON f.feed_id = r.feed_id
-               WHERE r.resolve_status='ok' AND r.share_url LIKE '%pan.quark.cn%'
-                 AND r.guild_id <> ?
-               ORDER BY RANDOM() LIMIT ?""", (guild_id, limit)).fetchall()
+        if not pool:
+            _err("[失败] 没有可用素材")
+            return 1
 
         ok = fail = 0
-        for i, row in enumerate(rows, 1):
-            slots = parse_title_slots(row["title"])
-            if not slots.name:
-                continue
-            tr = quark.bring_and_share(row["share_url"], resource_name=row["title"],
-                                       save_dir=cfg.quark.save_dir, title=slots.name)
-            if not tr.ok:
-                fail += 1
-                _err(f"  [{i}/{len(rows)}] 转存失败 {slots.name}: {tr.reason[:60]}")
-                continue
-            draft = compose(slots.name, tr.share_url, tr.passcode,
-                            style=style, specs=tuple(slots.specs))
+        for i, r in enumerate(pool, 1):
+            draft = compose(r.name, r.share_url, r.passcode, style=style,
+                            specs=r.specs, status=r.status)
             res = await app.publisher.publish(guild_id, channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:
                 ok += 1
-                _err(f"  [{i}/{len(rows)}] ✅ {draft.title[:24]} → {res.share_url or res.feed_id}")
+                _err(f"  [{i}/{len(pool)}] ✅ {draft.title[:24]}"
+                     f" → {res.share_url or res.feed_id}")
             else:
                 fail += 1
-                _err(f"  [{i}/{len(rows)}] ❌ {draft.title[:24]}: {res.error[:60]}")
+                _err(f"  [{i}/{len(pool)}] ❌ {draft.title[:24]}: {res.error[:60]}")
             # 发布间隔（令牌桶之外再加一层，双保险）
-            if i < len(rows):
-                await asyncio.sleep(cfg.publish.gap_seconds)
+            if i < len(pool):
+                await asyncio.sleep(app.config.publish.gap_seconds)
     finally:
-        if quark:
-            quark.close()
         await app.client.aclose()
         app.store.close()
     _err(f"[完成] 成功 {ok} / 失败 {fail}{'  (dry-run)' if dry_run else ''}")
     return 0 if fail == 0 else 1
 
 
-async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
+async def _rollout(targets: str, per: int, style: str, dry_run: bool,
+                   pan: str = "quark") -> int:
     """对多个外部频道成批投放。
 
     targets 格式：`guild_id:channel_id:名称,guild_id:channel_id:名称`
@@ -268,10 +257,8 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
     逐目标推进，每个目标最多成功 `per` 条；由 Publisher 负责
     去重 / 黑名单 / 熔断 / 配额，本函数只负责"换下一个资源"的编排。
     """
-    import sqlite3
-    from qqdrive.services.composer import compose, resource_key
-    from qqdrive.services.format_analysis import parse_title_slots
-    from qqdrive.services.quark import QuarkDrive
+    from qqdrive.services.composer import compose
+    from qqdrive.services.source import SourceError, make_source
 
     parsed = []
     for item in targets.split(","):
@@ -285,39 +272,21 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
         return 2
 
     app = build_app(need_sign_service=False)
-    quark = None
+    # ⚠️ 备选池的余量是 **+5 条**而不是早期的 **×3**：
+    #    现在每个名额都要付一次**真实的写操作**（夸克=转存、迅雷=建分享），
+    #    ×3 等于为用不上的素材白白转存/建链一堆。
+    want = per * len(parsed) + 5
+    _err(f"[准备] {len(parsed)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
     try:
-        cfg = app.config
-        if not cfg.quark.enabled:
-            _err("[失败] 未配置 QUARK_COOKIE")
+        src = make_source(pan, app.config, app.store.path)
+        try:
+            pool = src.pool(want, log=_err)
+        except SourceError as exc:
+            _err(f"[失败] {exc}")
             return 1
-        quark = QuarkDrive(cfg.quark.cookie)
-
-        con = sqlite3.connect(app.store.path)
-        con.row_factory = sqlite3.Row
-        rows = con.execute(
-            """SELECT DISTINCT r.share_url, f.title FROM resource_link r
-               JOIN feed f ON f.feed_id = r.feed_id
-               WHERE r.resolve_status='ok' AND r.share_url LIKE '%pan.quark.cn%'
-               ORDER BY RANDOM() LIMIT ?""", (per * len(parsed) * 6,)).fetchall()
-
-        _err(f"[准备] {len(parsed)} 个目标 × {per} 条，转存备选池…")
-        pool, seen = [], set()
-        for r in rows:
-            if len(pool) >= per * len(parsed) * 3:
-                break
-            sl = parse_title_slots(r["title"])
-            if len(sl.name) < 2:
-                continue
-            k = resource_key(sl.name)
-            if not k or k in seen:
-                continue
-            seen.add(k)
-            tr = quark.bring_and_share(r["share_url"], resource_name=r["title"],
-                                       save_dir=cfg.quark.save_dir, title=sl.name)
-            if tr.ok:
-                pool.append({"sl": sl, "url": tr.share_url, "pwd": tr.passcode})
         _err(f"[准备] 备选池 {len(pool)} 条")
+        if not pool:
+            return 1
 
         total = {"ok": 0, "dup": 0, "blocked": 0, "fail": 0}
         pi = 0
@@ -325,40 +294,38 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
             _err(f"--- {name} ({gid}/{ch}) ---")
             got = 0
             while got < per and pi < len(pool):
-                p = pool[pi]
-                sl = p["sl"]
-                d = compose(sl.name, p["url"], p["pwd"], style=style,
-                            specs=tuple(sl.specs), status=sl.status)
-                r = await app.publisher.publish(gid, ch, d, dry_run=dry_run)
-                if r.ok:
+                r = pool[pi]
+                d = compose(r.name, r.share_url, r.passcode, style=style,
+                            specs=r.specs, status=r.status)
+                res = await app.publisher.publish(gid, ch, d, dry_run=dry_run)
+                if res.ok:
                     got += 1
                     total["ok"] += 1
-                    _err(f"   ✅ {d.title[:26]}  → {r.feed_id or '-'}")
+                    _err(f"   ✅ {d.title[:26]}  → {res.feed_id or '-'}")
                     pi += 1
-                elif r.duplicated:
+                elif res.duplicated:
                     total["dup"] += 1
                     pi += 1                     # 换下一个资源
                     continue
-                elif r.blocked:
+                elif res.blocked:
                     total["blocked"] += 1
-                    _err(f"   ⛔ {r.error[:60]}")
+                    _err(f"   ⛔ {res.error[:60]}")
                     break                       # 整个目标不可发，换下一个目标
                 else:
                     total["fail"] += 1
-                    _err(f"   ❌ {d.title[:22]}  {r.error[:52]}")
+                    _err(f"   ❌ {d.title[:22]}  {res.error[:52]}")
                     if app.publisher.tripped(gid, ch):
                         _err("   [熔断] 该目标连续失败达上限，跳过")
                         break
                     # 失败不算"已发"，换下一个资源继续试
                     pi += 1
-                await asyncio.sleep(cfg.publish.gap_seconds)
+                await asyncio.sleep(app.config.publish.gap_seconds)
             _err("")
     finally:
-        if quark:
-            quark.close()
         await app.client.aclose()
         app.store.close()
-    _err(f"[完成] {json.dumps(total, ensure_ascii=False)}{'  (dry-run)' if dry_run else ''}")
+    _err(f"[完成] {json.dumps(total, ensure_ascii=False)}"
+         f"{'  (dry-run)' if dry_run else ''}")
     return 0
 
 
@@ -564,7 +531,7 @@ def _formats(guild_id: str, across: bool, min_grade: str) -> int:
 def _match(resource: str) -> int:
     """频道匹配：哪些频道适合发（给定资源时）或整体定位清单。"""
     from qqdrive.services.matching import build_match_table, suggest_targets
-    from qqdrive.services.quality import Grade, rank_channels
+    from qqdrive.services.quality import rank_channels
     app = build_app(need_sign_service=False)
     try:
         qs = rank_channels(app.store)
@@ -670,10 +637,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--across", action="store_true", help="跨频道汇总最通用的模板")
     s.add_argument("--min-grade", default="", help="跨频道时限定质量档，默认 B")
 
-    s = sub.add_parser("publish", help="全链路：选材→转存→换我方链→拟稿→发布")
+    s = sub.add_parser("publish", help="全链路：选材→换我方链→拟稿→发布")
     s.add_argument("guild_id", help="目标频道（必须在发布白名单内）")
     s.add_argument("channel_id", help="目标版块")
     s.add_argument("--limit", type=int, default=1, help="本次发几条，默认 1")
+    s.add_argument("--pan", default="quark", choices=("quark", "xunlei"),
+                   help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
     s.add_argument("--style", default="guide",
                    choices=("minimal", "guide", "spec", "full", "category"))
     s.add_argument("--dry-run", action="store_true", help="只演练不实际发布")
@@ -681,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("rollout", help="对多个外部频道成批投放")
     s.add_argument("targets", help="guild_id:channel_id[:名称]，逗号分隔多个")
     s.add_argument("--per", type=int, default=3, help="每个目标发几条，默认 3")
+    s.add_argument("--pan", default="quark", choices=("quark", "xunlei"),
+                   help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
     s.add_argument("--style", default="minimal",
                    choices=("minimal", "guide", "spec", "full", "category", "status"))
     s.add_argument("--dry-run", action="store_true")
@@ -740,9 +711,9 @@ def main(argv: list[str] | None = None) -> int:
         return _formats(a.guild_id, a.across, a.min_grade)
     if a.cmd == "publish":
         return asyncio.run(_publish(a.guild_id, a.channel_id, a.limit,
-                                    a.style, a.dry_run))
+                                    a.style, a.dry_run, a.pan))
     if a.cmd == "rollout":
-        return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run))
+        return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run, a.pan))
     if a.cmd == "check-alive":
         return asyncio.run(_check_alive(a.limit))
     if a.cmd == "xunlei":

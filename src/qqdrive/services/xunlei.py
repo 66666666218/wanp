@@ -430,6 +430,30 @@ class XunleiShareResult:
                 "reason": self.reason, "steps": self.steps}
 
 
+def share_item(item: dict[str, Any], *, with_intro: bool = True) -> XunleiShareResult:
+    """给一个**已经定位到**的条目建链。
+
+    与 `bring_and_share` 的区别：**不再按名重新匹配**。
+    批量投放时素材是从 `list_candidates()` 里逐条拿的，若再按名回搜一遍，
+    `find_existing` 的"包含 + 长度接近"可能命中**另一个**条目 ——
+    于是就出现"列出来的是 A，分享出去的却是 B"。
+    """
+    res = XunleiShareResult(ok=False, resource=str(item.get("name") or ""))
+    if not item.get("id"):
+        res.reason = "条目没有 id"
+        return res
+    res.steps.append(f"命中「{item.get('name')}」")
+    out = share_existing([str(item.get("id"))], with_intro=with_intro)
+    res.steps.extend(out.get("steps") or [])
+    if out.get("status") == "ok" and out.get("share_url"):
+        res.ok = True
+        res.share_url = str(out["share_url"])
+        res.code = str(out.get("code") or "")
+    else:
+        res.reason = str(out.get("message") or "建链失败")
+    return res
+
+
 def bring_and_share(resource_name: str, *, with_intro: bool = True) -> XunleiShareResult:
     """给一个资源名 → 在迅雷盘里找到它 → 建我方分享链。
 
@@ -445,13 +469,4 @@ def bring_and_share(resource_name: str, *, with_intro: bool = True) -> XunleiSha
         res.reason = f"盘里没有「{resource_name}」"
         res.steps.append("未找到，未转存（本渠道按需求方口径只用已有资源）")
         return res
-    res.steps.append(f"命中「{hit.get('name')}」")
-    out = share_existing([str(hit.get("id"))], with_intro=with_intro)
-    res.steps.extend(out.get("steps") or [])
-    if out.get("status") == "ok" and out.get("share_url"):
-        res.ok = True
-        res.share_url = str(out["share_url"])
-        res.code = str(out.get("code") or "")
-    else:
-        res.reason = str(out.get("message") or "建链失败")
-    return res
+    return share_item(hit, with_intro=with_intro)

@@ -31,6 +31,7 @@
   - [4.1 CLI 命令](#41-cli-命令)
   - [4.2 内部函数接口](#42-内部函数接口)
   - [4.3 简介处理口径](#43-简介处理口径)
+  - [4.4 素材源（发布选材）](#44-素材源发布选材)
 - [五、（Phase 2）PanSou 对接](#五phase-2pansou-对接)
 - [六、错误码](#六错误码)
 - [七、变更记录](#七变更记录)
@@ -565,6 +566,7 @@ python -m qqdrive.cli xunlei share <资源名> [--no-intro]
 | `list_candidates(limit)` | 列出可发素材 |
 | `is_folder(id)` | 该 id 是否目录 |
 | `share_existing(ids, with_intro=True, copy_intro=True, expire_days="7")` | 建我方分享链 |
+| `share_item(item, with_intro=True)` | 给**已定位**的条目建链（不再按名回搜） |
 | `bring_and_share(name, with_intro=True)` | 找素材 → 建链，一步到位 |
 
 ⚠️ **检索必须用 `search_pool()` / `list_dir()`，不能用 `list_all()`**：
@@ -596,6 +598,42 @@ _batch_copy(简介目录的文件 → 素材目录)  →  share_files([素材目
 ⚠️ 两条纪律：
 > · **建链是快照** —— 简介必须在 `share_files` 之前就位，建完再补补不进去；
 > · **复制失败 ≠ 不带简介** —— 静默降级是本仓的母题，不做。
+
+### 4.4 素材源（发布选材）
+
+`publish` / `rollout` 新增 `--pan`，素材来源由 `services/source.py` 决定：
+
+| `--pan` | 类 | 素材从哪来 | 是否转存 |
+| --- | --- | --- | --- |
+| `quark`（默认） | `QuarkSource` | 采集到的**他人**分享链（`resource_link` 表） | 是 |
+| `xunlei` | `XunleiSource` | **我方**迅雷盘里已有的条目 | **否** |
+
+统一出参：
+
+```json
+{"name": "青蛇传", "share_url": "https://pan.xunlei.com/s/xxx?pwd=abcd",
+ "passcode": "abcd", "specs": [], "status": "", "category": "", "origin": "青蛇传"}
+```
+
+`origin` = 盘里的**原始**目录名，供排查"发出去的和列出来的不是同一个"这类问题。
+
+**`XunleiSource` 的过滤**：迅雷盘的目录名 ≠ 资源名。实测 97 个顶层目录中约一半是
+维护盘的脚手架（`A开头游戏`×26、`压缩包使用教程`、`dy代发轻松奶茶💰`…），
+`looks_like_resource()` 挡掉后 **97 → 52 条可用**。判据是**标记词 + 泛化词**，
+不做"看起来不像资源"的猜测 —— 误挡会让真资源永远发不出去。
+
+| 函数 | 说明 |
+| --- | --- |
+| `looks_like_resource(raw_name)` | 该盘内目录名是否像可发布资源 |
+| `Resource` | 一条素材（name / share_url / passcode / specs / status / category / origin） |
+| `Source.pool(need, log=)` | 准备至少 `need` 条素材 |
+| `make_source(pan, cfg, store_path, exclude_guild=)` | 按 `--pan` 建源；未知取值抛 `SourceError` |
+
+⚠️ `SourceError` 表示**源不可用**（凭据缺失等），与"池子是空的"是两回事 ——
+前者必须报错退出，不能当作"没有素材"静默跳过。
+
+**`--dry-run` 的边界**：只跳过**发布**那一步，选材阶段的转存/建链是**真做**的
+（素材得先真的准备好才能演练）。`--pan quark` 演练也会真的转存。
 
 ---
 
