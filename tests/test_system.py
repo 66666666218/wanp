@@ -696,3 +696,81 @@ def test_dedup_is_per_channel_not_global():
         assert store.was_published("G2", "C2", k) is False
     finally:
         store.close()
+
+
+# --- 发布防护：版块黑名单 + 熔断（2026-10-11 外部投放实测暴露）---
+
+async def test_publisher_blocks_permission_denied_target(tmp_path):
+    """★ 回归：版块「暂无权限」应记入黑名单，之后不再重复撞。
+
+    实测：夸克网盘资源共享社区 / 「夸克资源」版块 → `当前暂无权限`。
+    版块列表接口**不返回权限信息**，只能撞一次记一次。
+    """
+    from qqdrive.channels.base import BaseChannelClient
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+
+    class Denied(BaseChannelClient):
+        name = "denied"
+        def __init__(self): self.calls = 0
+        async def call(self, action, arguments):
+            self.calls += 1
+            raise ChannelError("当前暂无权限")
+
+    store = Store(str(tmp_path / "p.db"))
+    fake = Denied()
+    try:
+        pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        d = compose("某资源", "https://pan.quark.cn/s/1", style="minimal")
+        r1 = await pub.publish("G", "C", d)
+        assert r1.ok is False and r1.blocked is True
+        assert fake.calls == 1
+        assert store.is_blocked("G", "C")
+
+        # 第二次直接走黑名单，不该再发请求
+        d2 = compose("另一个资源", "https://pan.quark.cn/s/2", style="minimal")
+        r2 = await pub.publish("G", "C", d2)
+        assert r2.blocked is True
+        assert fake.calls == 1, "记了黑名单后不该再发请求"
+    finally:
+        store.close()
+
+
+async def test_publisher_circuit_breaker_on_repeated_rate_limit(tmp_path):
+    """★ 回归：同一目标连续限流到上限即熔断。
+
+    实测那个 bug：一次限流把整个备选池耗尽（失败时"已发计数"不增，
+    脚本一直拿下一个资源重试）。
+    """
+    from qqdrive.channels.base import BaseChannelClient
+    from qqdrive.core.errors import RateLimitError
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+
+    class Busy(BaseChannelClient):
+        name = "busy"
+        def __init__(self): self.calls = 0
+        async def call(self, action, arguments):
+            self.calls += 1
+            raise RateLimitError("操作过于频繁，请稍候再试")
+
+    store = Store(str(tmp_path / "p.db"))
+    fake = Busy()
+    try:
+        pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99),
+                        max_attempts_per_target=2)
+        for i in range(5):
+            d = compose(f"资源{i}", f"https://pan.quark.cn/s/{i}", style="minimal")
+            await pub.publish("G", "C", d)
+        assert fake.calls == 2, f"熔断后不该继续发请求，实际 {fake.calls}"
+        assert pub.tripped("G", "C")
+    finally:
+        store.close()
+
+
+def test_publish_gap_default_is_conservative():
+    """发帖间隔默认必须是保守值 —— 实测连发 2 条（3s 间隔）就限流。"""
+    from qqdrive.core.config import PublishConfig
+    cfg = PublishConfig()
+    assert cfg.gap_seconds >= 60, f"发帖间隔 {cfg.gap_seconds}s 过于激进"

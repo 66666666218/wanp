@@ -102,6 +102,14 @@ CREATE TABLE IF NOT EXISTS publish_record (
 );
 CREATE INDEX IF NOT EXISTS idx_pub_key ON publish_record(guild_id, channel_id);
 
+CREATE TABLE IF NOT EXISTS publish_blocklist (
+    guild_id   TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    blocked_at INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id)
+);
+
 CREATE TABLE IF NOT EXISTS collect_run (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id        TEXT NOT NULL,
@@ -347,6 +355,31 @@ class Store:
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(limit)
         return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def is_blocked(self, guild_id: str, channel_id: str) -> str:
+        """该版块是否已知不可发（返回原因，可发则返回空串）。"""
+        row = self._conn.execute(
+            "SELECT reason FROM publish_blocklist WHERE guild_id=? AND channel_id=?",
+            (guild_id, channel_id)).fetchone()
+        return str(row[0]) if row else ""
+
+    def block_target(self, guild_id: str, channel_id: str, reason: str) -> None:
+        """记下"这个版块发不了"，以后不再试。
+
+        版块列表接口**不返回权限信息**，所以只能"撞一次记一次"。
+        记下来是为了不再重复撞 —— 每次撞都是一次无谓的写请求。
+        """
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_blocklist (guild_id,channel_id,reason,blocked_at)
+                   VALUES (?,?,?,?)
+                   ON CONFLICT(guild_id,channel_id) DO UPDATE SET
+                     reason=excluded.reason, blocked_at=excluded.blocked_at""",
+                (guild_id, channel_id, reason[:200], int(time.time())))
+
+    def list_blocked(self) -> list[dict]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT * FROM publish_blocklist ORDER BY blocked_at DESC")]
 
     # --- collect_run ---
 

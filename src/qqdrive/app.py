@@ -66,7 +66,8 @@ def build_app(config: AppConfig | None = None, *,
         client=client,
         collector=Collector(store, client),
         resolver=Resolver(store, signer),
-        publisher=Publisher(store, client, guard),
+        publisher=Publisher(store, client, guard,
+                            max_attempts_per_target=cfg.publish.max_attempts_per_target),
     )
 
 

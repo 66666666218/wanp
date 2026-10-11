@@ -61,6 +61,8 @@ class PublishResult:
     feed_id: str = ""            # 帖子 ID（实测**会**返回，与官方文档"不返回"不符）
     #: True = 因去重而跳过（不是失败）
     duplicated: bool = False
+    #: True = 该版块不可发，已记入黑名单
+    blocked: bool = False
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -69,8 +71,16 @@ class PublishResult:
         return {"ok": self.ok, "guild_id": self.guild_id, "channel_id": self.channel_id,
                 "title": self.title, "feed_id": self.feed_id,
                 "post_share_url": self.share_url,
-                "duplicated": self.duplicated,
+                "duplicated": self.duplicated, "blocked": self.blocked,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
+
+
+#: 版块不可发的错误特征 —— 撞到就记黑名单，以后不再试
+_NO_PERMISSION_HINTS = ("暂无权限", "无权限", "权限不足", "没有权限")
+
+
+def is_permission_error(msg: str) -> bool:
+    return any(h in (msg or "") for h in _NO_PERMISSION_HINTS)
 
 
 class PublishGuard:
@@ -120,10 +130,18 @@ class Publisher:
     """把草稿发到频道。"""
 
     def __init__(self, store: Store, client: BaseChannelClient,
-                 guard: PublishGuard | None = None) -> None:
+                 guard: PublishGuard | None = None, *,
+                 max_attempts_per_target: int = 3) -> None:
         self._store = store
         self._client = client
         self._guard = guard or PublishGuard()
+        self._max_attempts = max(1, max_attempts_per_target)
+        #: 每个目标的连续失败次数 —— 到上限就熔断本轮
+        self._fails: dict[str, int] = {}
+
+    def tripped(self, guild_id: str, channel_id: str) -> bool:
+        """该目标本轮是否已熔断。"""
+        return self._fails.get(f"{guild_id}:{channel_id}", 0) >= self._max_attempts
 
     async def publish(self, guild_id: str, channel_id: str, draft: Draft,
                       *, dry_run: bool = False) -> PublishResult:
@@ -138,6 +156,20 @@ class Publisher:
             return res
         if draft.notes and any("没有分享链" in n for n in draft.notes):
             res.error = "草稿没有分享链，拒绝发布"
+            return res
+
+        # ★ 熔断：同一目标连续失败到上限就别再试了。
+        #   实测踩过：一次限流会把整个备选池耗尽（错误时"已发计数"不增，
+        #   脚本就一直重试下一个资源）。
+        if self.tripped(guild_id, channel_id):
+            res.error = (f"该目标连续失败 {self._max_attempts} 次，本轮熔断")
+            return res
+
+        # ★ 黑名单：已知发不了的版块（版块列表不返回权限，只能撞一次记一次）
+        blocked_reason = self._store.is_blocked(guild_id, channel_id)
+        if blocked_reason:
+            res.error = f"该版块已知不可发：{blocked_reason}"
+            res.blocked = True
             return res
 
         # ★ 去重：同一资源不发第二次到同一目标。
@@ -166,12 +198,20 @@ class Publisher:
             data = await self._client.call("publish-feed", args)
         except RateLimitError as exc:
             res.error = f"触发限流: {exc}"
+            self._bump(guild_id, channel_id)
             return res
         except QQDriveError as exc:
-            res.error = f"{type(exc).__name__}: {exc}"
+            msg = str(exc)
+            res.error = f"{type(exc).__name__}: {msg}"
+            if is_permission_error(msg):
+                # 记黑名单，避免反复撞同一个墙
+                self._store.block_target(guild_id, channel_id, msg)
+                res.blocked = True
+            self._bump(guild_id, channel_id)
             return res
 
         self._guard.record(guild_id, channel_id)
+        self._fails[f"{guild_id}:{channel_id}"] = 0        # 成功即清零
         res.ok = True
         # ⚠️ 实测 publish_feed **会**返回 feed_id 与分享短链
         #（官方文档说"不返回 feed_id"，与实测不符）。
@@ -186,6 +226,10 @@ class Publisher:
         res.elapsed_ms = int((time.time() - t0) * 1000)
         self._log(res, draft)
         return res
+
+    def _bump(self, guild_id: str, channel_id: str) -> None:
+        k = f"{guild_id}:{channel_id}"
+        self._fails[k] = self._fails.get(k, 0) + 1
 
     def _log(self, res: PublishResult, draft: Draft) -> None:
         """发布留痕（供日后核对"到底发没发"）。"""

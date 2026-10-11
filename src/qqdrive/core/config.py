@@ -143,9 +143,16 @@ class PublishConfig:
         default_factory=lambda: _env_str("PUBLISH_ALLOWED_GUILDS", ""))
     #: 每个目标每日上限
     daily_limit: int = field(default_factory=lambda: _env_int("PUBLISH_DAILY_LIMIT", 5))
-    #: 同一批发布之间的间隔（秒）—— 配合令牌桶双保险
+    #: 同一批发布之间的间隔（秒）。
+    #: ⚠️ **实测校准（2026-10-11）**：发帖的频控**远严于读接口** ——
+    #: 连发 2 条（间隔 3 秒）就触发「操作过于频繁」，而读接口 0.4 QPS 可持续 139 次。
+    #: 所以默认值从 3 秒提到 90 秒。别按读的速率去发帖。
     gap_seconds: float = field(
-        default_factory=lambda: _env_float("PUBLISH_GAP_SECONDS", 3.0))
+        default_factory=lambda: _env_float("PUBLISH_GAP_SECONDS", 90.0))
+    #: 同一目标连续失败多少次就熔断（本轮不再试）。
+    #: 修的是实测暴露的 bug：一次限流会把备选池全部耗尽。
+    max_attempts_per_target: int = field(
+        default_factory=lambda: _env_int("PUBLISH_MAX_ATTEMPTS_PER_TARGET", 3))
 
     @property
     def allowed_set(self) -> set[str]:
