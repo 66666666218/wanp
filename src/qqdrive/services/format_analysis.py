@@ -44,7 +44,7 @@ _BRACKETS = (("《", "》"), ("【", "】"), ("「", "」"), ("[", "]"), ("（",
 #: 只有这些括号在**开头**时才表示"分类标签"。
 #: ⚠️ `《》` **不在其列** —— 它是书名/片名，即**资源名本身**。
 #: 实测踩过：把《给你梦想》当分类吃掉后，资源名被误判成「韩语」。
-_CATEGORY_BRACKETS = (("【", "】"), ("［", "］"), ("[", "]"))
+_CATEGORY_BRACKETS = (("【", "】"), ("［", "］"), ("[", "]"), ("<", ">"))
 _CJK_RUN_RE = re.compile(r"[一-鿿]{2,}")
 _NUM_RE = re.compile(r"\d+")
 
@@ -346,6 +346,15 @@ class TitleSlots:
 
 
 #: 标题里的固定话术 —— 剥掉它们再找资源名，否则「夸克网盘分享」会盖过片名
+#: 独立的类别词 —— 出现在标题里是"标签"，不是资源名。
+#: 实测踩过：`<国漫> 沧元图` 被取成「国漫」、`动漫 战栗杀机` 被取成「动漫」。
+_CATEGORY_WORDS: frozenset[str] = frozenset({
+    "动漫", "国漫", "日漫", "美漫", "美剧", "韩剧", "日剧", "港剧", "台剧",
+    "国产剧", "电影", "电视剧", "剧集", "综艺", "短剧", "小说", "有声书",
+    "有声小说", "壁纸", "写真", "音乐", "歌曲", "游戏", "学习资料",
+    "合集", "全集", "资源", "分享", "推荐", "更新", "连载", "完结",
+})
+
 _BOILERPLATE = (
     "夸克网盘分享", "百度网盘分享", "夸克网盘", "百度网盘", "迅雷网盘", "阿里云盘",
     "我用了", "给你分享了", "点击链接", "复制整段内容", "打开夸克APP", "即可获取",
@@ -412,7 +421,11 @@ def parse_title_slots(title: str) -> TitleSlots:
             rest = rest.replace(w, " ")
     rest = re.sub(r"[\[\]【】《》「」（）()［］\d~\-\.\|｜:：/]+", " ", rest)
     runs = [r.strip() for r in _CJK_RUN_RE.findall(rest)]
-    runs = [r for r in runs if len(r) >= 2 and r not in _BOILERPLATE]
+    # ⚠️ 要排掉三类噪声：
+    #   固定话术（夸克网盘分享…）、纯类别词（动漫/国漫/电影…）、过短的串。
+    #   实测踩过：`<国漫> 沧元图` 被取成「国漫」、`动漫 战栗杀机` 被取成「动漫」。
+    noise = set(_BOILERPLATE) | _CATEGORY_WORDS
+    runs = [r for r in runs if len(r) >= 2 and r not in noise]
     slots.name = runs[0] if runs else ""
     return slots
 
