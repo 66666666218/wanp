@@ -17,6 +17,7 @@ from qqdrive.channels.base import BaseChannelClient
 from qqdrive.analyzer.kouling import QuarkSignClient
 from qqdrive.core.config import AppConfig, load_config
 from qqdrive.services.collector import Collector
+from qqdrive.services.publisher import PublishGuard, Publisher
 from qqdrive.services.resolver import Resolver
 from qqdrive.store.repository import Store
 
@@ -30,6 +31,7 @@ class Application:
     client: BaseChannelClient
     collector: Collector
     resolver: Resolver
+    publisher: Publisher
 
     def build_agent(self, *, budget: int = 200) -> ChannelAgent:
         ctx = AgentContext(config=self.config, store=self.store, client=self.client,
@@ -56,12 +58,15 @@ def build_app(config: AppConfig | None = None, *,
         signer = QuarkSignClient(host=cfg.sign.host, port=cfg.sign.port,
                                  token=cfg.sign.token, timeout=cfg.sign.timeout_s)
 
+    guard = PublishGuard(allowed_guilds=cfg.publish.allowed_set,
+                         daily_limit_per_target=cfg.publish.daily_limit)
     return Application(
         config=cfg,
         store=store,
         client=client,
         collector=Collector(store, client),
         resolver=Resolver(store, signer),
+        publisher=Publisher(store, client, guard),
     )
 
 

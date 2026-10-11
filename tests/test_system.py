@@ -530,3 +530,78 @@ def test_suggest_targets_falls_back_to_generic(tmp_path):
     assert r["classified_as"] == "其他"
     assert r["matched_by"].startswith("兜底")
     assert r["candidates"] and r["candidates"][0]["guild_id"] == "G1"
+
+
+# --- 拟稿器 ---
+
+def test_compose_guide_style():
+    from qqdrive.services.composer import compose
+    d = compose("我的大叔", "https://pan.quark.cn/s/abc", "", style="guide")
+    assert d.title == "我的大叔"
+    assert "https://pan.quark.cn/s/abc" in d.content
+    assert d.feed_type == 2          # 有标题 → 长贴
+
+
+def test_compose_with_passcode_and_specs():
+    from qqdrive.services.composer import compose
+    d = compose("兰香如故", "https://pan.quark.cn/s/x", "k9m2",
+                style="full", specs=("4K", "HDR"))
+    assert "4K" in d.title and "HDR" in d.title
+    assert "提取码：k9m2" in d.content
+
+
+def test_compose_rejects_missing_link():
+    from qqdrive.services.composer import compose
+    d = compose("某资源", "", style="minimal")
+    assert any("没有分享链" in n for n in d.notes)
+
+
+def test_weighted_len_matches_platform_rule():
+    """平台口径：中文=1，英文/数字=0.5。"""
+    from qqdrive.services.composer import weighted_len
+    assert weighted_len("中文四字") == 4.0
+    assert weighted_len("abcd") == 2.0
+    assert weighted_len("中a") == 1.5
+
+
+# --- 发布护栏（本项目第一个写操作，护栏必须钉死）---
+
+def test_publish_guard_blocks_non_whitelisted():
+    from qqdrive.services.publisher import PublishGuard
+    g = PublishGuard(allowed_guilds={"OURS"}, daily_limit_per_target=5)
+    assert g.check("OURS", "C1") == ""
+    reason = g.check("SOMEONE_ELSE", "C1")
+    assert reason and "白名单" in reason
+
+
+def test_publish_guard_empty_whitelist_blocks_everything():
+    """白名单为空 = 拒绝一切 —— 配置忘了改不该变成"发到别人频道"。"""
+    from qqdrive.services.publisher import PublishGuard
+    g = PublishGuard(allowed_guilds=set())
+    assert g.check("ANY", "ANY") != ""
+
+
+def test_publish_guard_daily_limit():
+    from qqdrive.services.publisher import PublishGuard
+    g = PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=2)
+    g.record("G", "C"); g.record("G", "C")
+    assert g.check("G", "C") != ""
+    assert g.check("G", "OTHER") == ""      # 不同目标不互相影响
+
+
+def test_publish_args_shape_matches_measured():
+    """★ 回归：publish_feed 的实参是三层结构，jsonFeed 必须是**字符串**。"""
+    import json
+    from qqdrive.channels.mcp_args import build_mcp_args, mcp_tool_name
+    assert mcp_tool_name("publish-feed") == "publish_feed"
+    a = build_mcp_args("publish-feed", {
+        "guild_id": "G1", "channel_id": "C1", "title": "T", "content": "行1\n行2",
+        "feed_type": 2})
+    assert set(a) == {"client_content", "feed", "jsonFeed"}
+    assert isinstance(a["jsonFeed"], str)          # ← 字符串，不是对象
+    assert a["feed"]["channelInfo"]["sign"] == {"channel_id": "C1", "guild_id": "G1"}
+    jf = json.loads(a["jsonFeed"])
+    assert jf["feed_type"] == 2
+    assert jf["title"]["contents"][0]["text_content"]["text"] == "T"
+    assert len(jf["contents"]["contents"]) == 2    # 两行 → 两段
+    assert isinstance(jf["patternInfo"], str)

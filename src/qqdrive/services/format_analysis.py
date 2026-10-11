@@ -40,6 +40,11 @@ _EMOJI_RE = re.compile(
 )
 _TOPIC_RE = re.compile(r"#[^\s#]{1,20}")
 _BRACKETS = (("《", "》"), ("【", "】"), ("「", "」"), ("[", "]"), ("（", "("))
+
+#: 只有这些括号在**开头**时才表示"分类标签"。
+#: ⚠️ `《》` **不在其列** —— 它是书名/片名，即**资源名本身**。
+#: 实测踩过：把《给你梦想》当分类吃掉后，资源名被误判成「韩语」。
+_CATEGORY_BRACKETS = (("【", "】"), ("［", "］"), ("[", "]"))
 _CJK_RUN_RE = re.compile(r"[一-鿿]{2,}")
 _NUM_RE = re.compile(r"\d+")
 
@@ -364,13 +369,19 @@ def parse_title_slots(title: str) -> TitleSlots:
     t = strip_boilerplate(t)
     slots = TitleSlots()
 
-    # 分类标签：开头的括号
-    for left, right in _BRACKETS:
+    # 分类标签：只看开头的【】/［］/[]，**不认《》**（那是资源名）
+    for left, right in _CATEGORY_BRACKETS:
         m = re.match(rf"\s*{re.escape(left)}([^{re.escape(right)}]{{1,10}}){re.escape(right)}", t)
         if m:
             slots.category = m.group(1).strip()
             t = t[m.end():]
             break
+
+    # 《…》优先当资源名 —— 片名写成书名号的形态最可靠
+    mb = re.search(r"《([^》]{1,40})》", t)
+    if mb:
+        slots.name = mb.group(1).strip()
+        return _finish_slots(slots, t)
 
     # 状态
     st = re.search(r"(完结|已完结|持续更新中|更新中|更新至\d+集?|更新\d+集|全\d+集|全集)", t)
@@ -403,6 +414,23 @@ def parse_title_slots(title: str) -> TitleSlots:
     runs = [r.strip() for r in _CJK_RUN_RE.findall(rest)]
     runs = [r for r in runs if len(r) >= 2 and r not in _BOILERPLATE]
     slots.name = runs[0] if runs else ""
+    return slots
+
+
+def _finish_slots(slots: "TitleSlots", t: str) -> "TitleSlots":
+    """已提前定好资源名时，只补规格/状态/指路。"""
+    for g in _GUIDE_TOKENS:
+        if g in t:
+            slots.guide = g
+            break
+    specs = [w for w in _SPEC_TOKENS if w in t]
+    specs += re.findall(r"单集[\d~\-\.]+G", t)
+    seen: set[str] = set()
+    slots.specs = tuple(x for x in specs if not (x in seen or seen.add(x)))
+    if not slots.status:
+        st = re.search(r"(完结|已完结|持续更新中|更新中|更新至\d+集?|全\d+集|全集)", t)
+        if st:
+            slots.status = st.group(1)
     return slots
 
 

@@ -1,0 +1,159 @@
+"""发布器：把草稿发到频道。
+
+**这是本项目第一个写操作。** 因此它做了三重自我保护：
+
+    1. **只允许发到白名单频道**（`PUBLISH_ALLOWED_GUILDS`）—— 防止手滑发错地方
+    2. **配额护栏**（每目标每日上限 + 令牌桶）—— 平台限流约 25 次/分钟
+    3. **失败不静默**：返回结构化结果，绝不把"没发出去"说成"发过了"
+
+发帖规则（实测校准，见 `doc/发帖形式分析.md` 与官方文档）：
+
+    * `publish-feed` 成功后**不返回 feed_id**，只回分享短链
+    * 短贴 ≤1000 加权字；有标题即长贴
+    * @用户必须用 tiny_id（本模块不做 @，避免踩）
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from qqdrive.channels.base import BaseChannelClient
+from qqdrive.core.errors import QQDriveError, RateLimitError
+from qqdrive.services.composer import Draft
+from qqdrive.store.repository import Store
+
+
+@dataclass(slots=True)
+class PublishResult:
+    """一次发布的结果。"""
+
+    ok: bool
+    guild_id: str = ""
+    channel_id: str = ""
+    title: str = ""
+    feed_id: str = ""            # 帖子 ID（实测**会**返回，与官方文档"不返回"不符）
+    share_url: str = ""          # 帖子分享短链
+    error: str = ""
+    elapsed_ms: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ok": self.ok, "guild_id": self.guild_id, "channel_id": self.channel_id,
+                "title": self.title, "feed_id": self.feed_id,
+                "post_share_url": self.share_url,
+                "error": self.error, "elapsed_ms": self.elapsed_ms}
+
+
+class PublishGuard:
+    """发布护栏：白名单 + 每日配额。"""
+
+    def __init__(self, allowed_guilds: set[str] | None = None,
+                 daily_limit_per_target: int = 5) -> None:
+        self._allowed = allowed_guilds or set()
+        self._daily_limit = daily_limit_per_target
+        self._counts: dict[str, int] = {}
+        self._day = time.strftime("%Y-%m-%d")
+
+    def _roll(self) -> None:
+        today = time.strftime("%Y-%m-%d")
+        if today != self._day:
+            self._day = today
+            self._counts.clear()
+
+    def check(self, guild_id: str, channel_id: str) -> str:
+        """通过返回空串，否则返回拒绝原因。"""
+        self._roll()
+        # ⚠️ **失败方向**：白名单为空 = 拒绝一切，而不是放行一切。
+        #    配置忘了填，结果应该是"发不出去"，不是"发到别人频道里去了"。
+        #    （原实现写反了，被 test_publish_guard_empty_whitelist_blocks_everything 抓到。）
+        if not self._allowed:
+            return ("发布白名单为空 —— 拒绝一切发布。"
+                    "请先配置 PUBLISH_ALLOWED_GUILDS")
+        if guild_id not in self._allowed:
+            return (f"频道 {guild_id} 不在发布白名单内"
+                    f"（PUBLISH_ALLOWED_GUILDS）—— 防手滑发错地方")
+        key = f"{guild_id}:{channel_id}"
+        if self._counts.get(key, 0) >= self._daily_limit:
+            return f"该目标今日已达上限 {self._daily_limit} 条"
+        return ""
+
+    def record(self, guild_id: str, channel_id: str) -> None:
+        self._roll()
+        key = f"{guild_id}:{channel_id}"
+        self._counts[key] = self._counts.get(key, 0) + 1
+
+    def usage(self) -> dict[str, int]:
+        self._roll()
+        return dict(self._counts)
+
+
+class Publisher:
+    """把草稿发到频道。"""
+
+    def __init__(self, store: Store, client: BaseChannelClient,
+                 guard: PublishGuard | None = None) -> None:
+        self._store = store
+        self._client = client
+        self._guard = guard or PublishGuard()
+
+    async def publish(self, guild_id: str, channel_id: str, draft: Draft,
+                      *, dry_run: bool = False) -> PublishResult:
+        """发一条草稿。"""
+        t0 = time.time()
+        res = PublishResult(ok=False, guild_id=guild_id, channel_id=channel_id,
+                            title=draft.title)
+
+        reason = self._guard.check(guild_id, channel_id)
+        if reason:
+            res.error = reason
+            return res
+        if draft.notes and any("没有分享链" in n for n in draft.notes):
+            res.error = "草稿没有分享链，拒绝发布"
+            return res
+
+        if dry_run:
+            res.ok = True
+            res.error = "(dry-run，未实际发布)"
+            res.elapsed_ms = int((time.time() - t0) * 1000)
+            return res
+
+        args: dict[str, Any] = {
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "title": draft.title,
+            "content": draft.content,
+            "feed_type": draft.feed_type,
+        }
+        try:
+            data = await self._client.call("publish-feed", args)
+        except RateLimitError as exc:
+            res.error = f"触发限流: {exc}"
+            return res
+        except QQDriveError as exc:
+            res.error = f"{type(exc).__name__}: {exc}"
+            return res
+
+        self._guard.record(guild_id, channel_id)
+        res.ok = True
+        # ⚠️ 实测**会**返回 feed_id 与分享短链（官方文档说"不返回 feed_id"，与实测不符）
+        # MCP 走 camelCase，CLI 走 snake_case，两个都取
+        res.feed_id = str(data.get("feed_id") or data.get("feedId") or "")
+        res.share_url = str(data.get("share_url") or data.get("shareUrl")
+                            or data.get("url") or "")
+        res.elapsed_ms = int((time.time() - t0) * 1000)
+        self._log(res, draft)
+        return res
+
+    def _log(self, res: PublishResult, draft: Draft) -> None:
+        """发布留痕（供日后核对"到底发没发"）。"""
+        try:
+            path = self._store.path + ".publish.log"
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t"
+                    f"{res.guild_id}\t{res.channel_id}\t"
+                    f"{'OK' if res.ok else 'FAIL'}\t{res.title}\t"
+                    f"{res.share_url}\t{res.error}\n")
+        except OSError:
+            pass          # 留痕失败不该影响发布本身

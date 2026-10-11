@@ -131,6 +131,28 @@ class CollectConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class PublishConfig:
+    """发布配置。
+
+    ⚠️ `allowed_guilds` 是**防手滑**的硬护栏：白名单为空时拒绝一切发布。
+    目的很直接 —— 别让"配置忘了改"变成"发到别人频道里去了"。
+    """
+
+    #: 允许发布的频道白名单（逗号分隔）。**空 = 拒绝一切发布**
+    allowed_guilds: str = field(
+        default_factory=lambda: _env_str("PUBLISH_ALLOWED_GUILDS", ""))
+    #: 每个目标每日上限
+    daily_limit: int = field(default_factory=lambda: _env_int("PUBLISH_DAILY_LIMIT", 5))
+    #: 同一批发布之间的间隔（秒）—— 配合令牌桶双保险
+    gap_seconds: float = field(
+        default_factory=lambda: _env_float("PUBLISH_GAP_SECONDS", 3.0))
+
+    @property
+    def allowed_set(self) -> set[str]:
+        return {g.strip() for g in self.allowed_guilds.split(",") if g.strip()}
+
+
+@dataclass(frozen=True, slots=True)
 class StoreConfig:
     """存储配置。"""
 
@@ -187,6 +209,7 @@ class AppConfig:
     store: StoreConfig = field(default_factory=StoreConfig)
     sign: SignConfig = field(default_factory=SignConfig)
     quark: QuarkConfig = field(default_factory=QuarkConfig)
+    publish: PublishConfig = field(default_factory=PublishConfig)
 
 
 def load_config(*, dotenv_path: str | Path = ".env") -> AppConfig:

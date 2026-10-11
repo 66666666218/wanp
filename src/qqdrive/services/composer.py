@@ -1,0 +1,134 @@
+"""拟稿器：按**数据验证过的形式**生成帖子标题与正文。
+
+形式依据见 [发帖形式分析.md](../../doc/发帖形式分析.md)。实测结论：
+
+| 结构骨架 | 多少作者在用 | 说明 |
+| --- | ---: | --- |
+| `[资源名]` | **118** | 最主流 —— 信息密度比装饰重要 |
+| `[资源名] + [指路]` | 29 | 让读者知道去哪拿 |
+| `[分类] + [资源名]` | 14 | 内容杂的频道用 |
+| `[资源名] + 4K` | 8 | 加规格时 4K 是首选（165 次，第二名的 3 倍）|
+
+本模块只做**这几种已验证的形态**，不自由发挥 —— 没验证过的花哨写法不如主流写法稳。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+#: 帖子类型
+SHORT = 1
+LONG = 2
+
+#: 短贴的加权字上限（中文=1 字，英文/数字=0.5 字）
+SHORT_MAX_WEIGHTED = 1000
+
+#: 标题长度上限
+TITLE_MAX = 40
+
+
+@dataclass(slots=True)
+class Draft:
+    """一条待发帖子。"""
+
+    title: str
+    content: str
+    feed_type: int = SHORT
+    style: str = "minimal"
+    share_url: str = ""
+    passcode: str = ""
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def full_text(self) -> str:
+        return f"{self.title}\n{self.content}".strip()
+
+    def as_dict(self) -> dict:
+        return {"title": self.title, "content": self.content,
+                "feed_type": self.feed_type, "style": self.style,
+                "share_url": self.share_url, "passcode": self.passcode,
+                "notes": self.notes}
+
+
+def weighted_len(text: str) -> float:
+    """平台口径的加权字长：中文/中文标点 = 1，英文/数字/半角 = 0.5。"""
+    import re
+    cn = len(re.findall(r"[一-鿿　-〿＀-￯]", text or ""))
+    en = len(re.findall(r"[A-Za-z0-9]", text or ""))
+    return cn + en * 0.5
+
+
+def decide_feed_type(title: str, content: str) -> int:
+    """短贴还是长贴 —— 由**加权字长**决定（有标题即长贴）。"""
+    if title:
+        return LONG
+    return LONG if weighted_len(content) > SHORT_MAX_WEIGHTED else SHORT
+
+
+def compose(resource_name: str, share_url: str, passcode: str = "", *,
+            style: str = "guide", specs: tuple[str, ...] = (),
+            category: str = "", extra_line: str = "") -> Draft:
+    """生成一条帖子草稿。
+
+    Args:
+        resource_name: 资源名（应已清洗，如「兰香如故」）。
+        share_url: **我们自己的**分享链。
+        passcode: 提取码（有则带上）。
+        style: 形式，取自实测排行榜：
+            minimal —— `[资源名]`（最主流，118 作者在用）
+            guide   —— `[资源名] + [指路]`（29 作者）
+            spec    —— `[资源名] + 4K` 之类（32% 的帖子带规格）
+            full    —— `[资源名] + 规格 + [指路]`（最完整的形态）
+            category—— `[分类] + [资源名]`
+        specs: 规格词（4K/HDR/国语中字…）。
+        category: 分类标签（韩剧/动漫…）。
+        extra_line: 附加说明行。
+    """
+    name = (resource_name or "").strip() or "资源"
+    notes: list[str] = []
+
+    # --- 标题 ---
+    if style == "category" and category:
+        title = f"【{category}】{name}"
+    else:
+        title = name
+    if style in ("spec", "full") and specs:
+        title = f"{title} {' '.join(specs[:3])}"
+    title = title.strip()[:TITLE_MAX]
+
+    # --- 正文 ---
+    body_parts: list[str] = []
+    if style == "minimal":
+        body_parts.append("")
+    elif style == "guide":
+        body_parts.append("点击下方链接即可转存 👇")
+    elif style in ("spec", "full", "category"):
+        body_parts.append("点击下方链接即可转存 👇")
+
+    link_line = share_url
+    if passcode:
+        link_line = f"{share_url}  提取码：{passcode}"
+    body_parts.append(link_line)
+    if extra_line:
+        body_parts.append(extra_line)
+
+    content = "\n".join(p for p in body_parts if p is not None).strip()
+
+    # --- 合规自查（发帖规则实测校准）---
+    if not share_url:
+        notes.append("⚠️ 没有分享链，无法发布")
+    if weighted_len(content) > SHORT_MAX_WEIGHTED:
+        notes.append("⚠️ 正文超短贴上限，将按长贴发送")
+    if share_url and "pan.quark.cn" not in share_url:
+        notes.append("⚠️ 非夸克分享链，请确认网盘类型")
+
+    ft = decide_feed_type(title, content)
+    # 长贴必须有标题；这里标题一定非空，所以必然是长贴
+    return Draft(title=title, content=content, feed_type=ft, style=style,
+                 share_url=share_url, passcode=passcode, notes=notes)
+
+
+def compose_from_link(link, *, style: str = "guide") -> Draft:
+    """从库里的 `ResourceLink` 直接拟稿。"""
+    name = (link.display_text or "").strip()
+    return compose(name, link.share_url, style=style)

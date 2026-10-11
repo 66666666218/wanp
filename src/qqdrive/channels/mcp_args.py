@@ -115,6 +115,86 @@ def _notices(a: dict) -> dict:
             "pageNum": int(a.get("page_num") or 20)}
 
 
+def _publish_feed(a: dict) -> dict:
+    """发表帖子。
+
+    实测（2026-10-11，从 CLI 的 debug 日志抄出）：`publish_feed` 的实参是
+    **三层结构**，正文要塞进一个 JSON 字符串里：
+
+        { "client_content": {},
+          "feed": {"channelInfo": {"sign": {channel_id, guild_id}},
+                   "poster": {"id": ""}},
+          "jsonFeed": "<JSON 字符串>" }
+
+    最容易错的是 `jsonFeed` 是**字符串**不是对象 —— 传对象会被拒。
+    """
+    import json as _json
+    import time as _time
+    import uuid as _uuid
+
+    guild_id = str(a.get("guild_id") or "")
+    channel_id = str(a.get("channel_id") or "")
+    title = str(a.get("title") or "")
+    content = str(a.get("content") or "")
+    feed_type = int(a.get("feed_type") or (2 if title else 1))
+    lines = [x for x in content.split("\n")] or [""]
+
+    sign = {"channel_id": channel_id, "channel_type": 0, "guild_id": guild_id}
+
+    # 正文片段：每行一个 type=1 的文本段
+    segments = [{"pattern_id": "", "text_content": {"text": ln}, "type": 1}
+                for ln in lines]
+
+    # 富文本块（排版用）：一个空块 + 每个正文行一块
+    now_ms = int(_time.time() * 1000)
+    blocks: list[dict[str, Any]] = [
+        {"data": [{"children": [], "text": "", "type": 1}],
+         "id": str(_uuid.uuid4()).upper(), "type": "blockParagraph"}
+    ]
+    for i, ln in enumerate(lines):
+        blocks.append({
+            "data": [{"props": {"fontWeight": 400, "italic": False, "underline": False},
+                      "text": ln, "type": 1}],
+            "id": str(now_ms + i), "props": {"textAlignment": 0},
+            "type": "blockParagraph",
+        })
+
+    json_feed: dict[str, Any] = {
+        "at_users": None,
+        "channelInfo": {"is_square": True, "name": "", "sign": sign},
+        "client_task_id": str(_uuid.uuid4()).upper(),
+        "contents": {"contents": segments},
+        "createTime": 0,
+        "createTimeNs": 0,
+        "feed_risk_info": {"declaration_type": 0, "iconUrl": "", "risk_content": ""},
+        "feed_source_type": 0,
+        "feed_type": feed_type,
+        "files": [],
+        "id": "",
+        "images": None,
+        "media_lock_count": 0,
+        "patternInfo": _json.dumps(blocks, ensure_ascii=False),
+        "poi": {"ad_info": {"adcode": 0, "city": "", "district": "", "province": ""},
+                "address": "", "location": {"lat": 0, "lng": 0}, "name": ""},
+        "poster": {"icon": {"iconUrl": ""}, "id": "", "nick": ""},
+        "recommend_channels": [],
+        "tagInfos": [],
+        "third_bar": {"button_scheme": "", "content_scheme": "", "id": ""},
+        "title": {"contents": [{"pattern_id": "", "text_content": {"text": title},
+                                "type": 1}]} if title else {"contents": []},
+        "topic_contents": [],
+        "videos": None,
+    }
+
+    return {
+        "client_content": {},
+        "feed": {"channelInfo": {"sign": {"channel_id": channel_id,
+                                          "guild_id": guild_id}},
+                 "poster": {"id": ""}},
+        "jsonFeed": _json.dumps(json_feed, ensure_ascii=False),
+    }
+
+
 #: 命令名 → 构造器（未登记的走通用 camelCase 转换）
 _BUILDERS: dict[str, Callable[[dict], dict]] = {
     "get-my-join-guild-info": _my_join_guild_info,
@@ -126,6 +206,7 @@ _BUILDERS: dict[str, Callable[[dict], dict]] = {
     "get-feed-comments": _feed_comments,
     "search-guild-feeds": _search_guild_feeds,
     "get-notices": _notices,
+    "publish-feed": _publish_feed,
 }
 
 

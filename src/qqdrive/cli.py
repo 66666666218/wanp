@@ -195,6 +195,65 @@ async def _comments(guild_id: str, limit: int, all_channels: bool,
     return 0
 
 
+async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
+                   dry_run: bool) -> int:
+    """全链路：选材 → 转存 → 换我方链 → 拟稿 → 发布。"""
+    import sqlite3
+    from qqdrive.services.composer import compose
+    from qqdrive.services.format_analysis import parse_title_slots
+    from qqdrive.services.quark import QuarkDrive
+
+    app = build_app(need_sign_service=False)
+    quark = None
+    try:
+        cfg = app.config
+        if not cfg.quark.enabled:
+            _err("[失败] 未配置 QUARK_COOKIE，无法转存")
+            return 1
+        quark = QuarkDrive(cfg.quark.cookie)
+
+        con = sqlite3.connect(app.store.path)
+        con.row_factory = sqlite3.Row
+        rows = con.execute(
+            """SELECT r.share_url, f.title FROM resource_link r
+               JOIN feed f ON f.feed_id = r.feed_id
+               WHERE r.resolve_status='ok' AND r.share_url LIKE '%pan.quark.cn%'
+                 AND r.guild_id <> ?
+               ORDER BY RANDOM() LIMIT ?""", (guild_id, limit)).fetchall()
+
+        ok = fail = 0
+        for i, row in enumerate(rows, 1):
+            slots = parse_title_slots(row["title"])
+            if not slots.name:
+                continue
+            tr = quark.bring_and_share(row["share_url"], resource_name=row["title"],
+                                       save_dir=cfg.quark.save_dir, title=slots.name)
+            if not tr.ok:
+                fail += 1
+                _err(f"  [{i}/{len(rows)}] 转存失败 {slots.name}: {tr.reason[:60]}")
+                continue
+            draft = compose(slots.name, tr.share_url, tr.passcode,
+                            style=style, specs=tuple(slots.specs))
+            res = await app.publisher.publish(guild_id, channel_id, draft,
+                                              dry_run=dry_run)
+            if res.ok:
+                ok += 1
+                _err(f"  [{i}/{len(rows)}] ✅ {draft.title[:24]} → {res.share_url or res.feed_id}")
+            else:
+                fail += 1
+                _err(f"  [{i}/{len(rows)}] ❌ {draft.title[:24]}: {res.error[:60]}")
+            # 发布间隔（令牌桶之外再加一层，双保险）
+            if i < len(rows):
+                await asyncio.sleep(cfg.publish.gap_seconds)
+    finally:
+        if quark:
+            quark.close()
+        await app.client.aclose()
+        app.store.close()
+    _err(f"[完成] 成功 {ok} / 失败 {fail}{'  (dry-run)' if dry_run else ''}")
+    return 0 if fail == 0 else 1
+
+
 def _rate_probe_after(hours: int = 1) -> dict[str, Any] | None:
     """采集完顺手看一眼配额（用采集运行记录反推）。"""
     try:
@@ -424,6 +483,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--across", action="store_true", help="跨频道汇总最通用的模板")
     s.add_argument("--min-grade", default="", help="跨频道时限定质量档，默认 B")
 
+    s = sub.add_parser("publish", help="全链路：选材→转存→换我方链→拟稿→发布")
+    s.add_argument("guild_id", help="目标频道（必须在发布白名单内）")
+    s.add_argument("channel_id", help="目标版块")
+    s.add_argument("--limit", type=int, default=1, help="本次发几条，默认 1")
+    s.add_argument("--style", default="guide",
+                   choices=("minimal", "guide", "spec", "full", "category"))
+    s.add_argument("--dry-run", action="store_true", help="只演练不实际发布")
+
     s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
     s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
 
@@ -466,6 +533,9 @@ def main(argv: list[str] | None = None) -> int:
         return _quality(a.min_grade, a.limit)
     if a.cmd == "formats":
         return _formats(a.guild_id, a.across, a.min_grade)
+    if a.cmd == "publish":
+        return asyncio.run(_publish(a.guild_id, a.channel_id, a.limit,
+                                    a.style, a.dry_run))
     if a.cmd == "match":
         return _match(a.resource)
     if a.cmd == "analyze":
