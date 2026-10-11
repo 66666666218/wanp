@@ -674,3 +674,25 @@ async def test_publisher_skips_duplicate(tmp_path):
         assert fake.calls == 1, "第二次不该真的调用发布接口"
     finally:
         store.close()
+
+
+def test_dedup_is_per_channel_not_global():
+    """★ 需求方明确：**单个频道内去重，不同频道可以发相同资源**。
+
+    去重键是 (guild_id, channel_id, resource_key)，不是全局 resource_key。
+    """
+    import tempfile, os
+    from qqdrive.services.composer import resource_key
+    d = tempfile.mkdtemp()
+    store = Store(os.path.join(d, "x.db"))
+    try:
+        k = resource_key("兰香如故")
+        store.record_publish("G1", "C1", k)
+        assert store.was_published("G1", "C1", k) is True
+        # 同频道不同版块 → 可以发
+        assert store.was_published("G1", "C2", k) is False
+        # 不同频道 → 可以发
+        assert store.was_published("G2", "C1", k) is False
+        assert store.was_published("G2", "C2", k) is False
+    finally:
+        store.close()

@@ -101,7 +101,7 @@ def decide_feed_type(title: str, content: str) -> int:
 
 def compose(resource_name: str, share_url: str, passcode: str = "", *,
             style: str = "guide", specs: tuple[str, ...] = (),
-            category: str = "", extra_line: str = "") -> Draft:
+            category: str = "", status: str = "", extra_line: str = "") -> Draft:
     """生成一条帖子草稿。
 
     Args:
@@ -116,6 +116,9 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
             category—— `[分类] + [资源名]`
         specs: 规格词（4K/HDR/国语中字…）。
         category: 分类标签（韩剧/动漫…）。
+        status: 状态（`全47集`/`完结`/`更新至16集`）——
+            **从源帖带过来**，不自己编。实测这是第二常见的标题要素
+            （23 个作者、83 条帖子在用 `[资源名] + [状态]`）。
         extra_line: 附加说明行。
     """
     name = (resource_name or "").strip() or "资源"
@@ -128,6 +131,9 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
         title = name
     if style in ("spec", "full") and specs:
         title = f"{title} {' '.join(specs[:3])}"
+    # 状态是**独立一档**（实测第二大形态：`[资源名] + [状态]`）
+    if status and style in ("status", "spec", "full", "category"):
+        title = f"{title} {status}"
     title = title.strip()[:TITLE_MAX]
 
     # --- 正文 ---
@@ -136,7 +142,7 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
         body_parts.append("")
     elif style == "guide":
         body_parts.append("点击下方链接即可转存 👇")
-    elif style in ("spec", "full", "category"):
+    elif style in ("spec", "full", "category", "status"):
         body_parts.append("点击下方链接即可转存 👇")
 
     link_line = share_url
