@@ -340,10 +340,28 @@ class TitleSlots:
         return " + ".join(parts)
 
 
+#: 标题里的固定话术 —— 剥掉它们再找资源名，否则「夸克网盘分享」会盖过片名
+_BOILERPLATE = (
+    "夸克网盘分享", "百度网盘分享", "夸克网盘", "百度网盘", "迅雷网盘", "阿里云盘",
+    "我用了", "给你分享了", "点击链接", "复制整段内容", "打开夸克APP", "即可获取",
+    "链接", "自取", "求出处", "资源分享", "网盘分享", "持续更新", "手慢无",
+    "点击查看", "查看详情", "详情", "更多资源", "关注我",
+)
+
+
+def strip_boilerplate(text: str) -> str:
+    """剥掉固定话术。"""
+    t = text or ""
+    for w in _BOILERPLATE:
+        t = t.replace(w, " ")
+    return t
+
+
 def parse_title_slots(title: str) -> TitleSlots:
     """把标题解析成槽位。"""
     t = _EMOJI_RE.sub("", title or "").strip()
     t = mask_kouling(t)
+    t = strip_boilerplate(t)
     slots = TitleSlots()
 
     # 分类标签：开头的括号
@@ -374,14 +392,17 @@ def parse_title_slots(title: str) -> TitleSlots:
     seen: set[str] = set()
     slots.specs = tuple(s for s in specs if not (s in seen or seen.add(s)))
 
-    # 剩下的中文 = 资源名
+    # 剩下的中文 = 资源名。
+    # ⚠️ 取**第一个**而不是最长的：片名通常在最前，
+    # 而"夸克网盘分享"这类话术比片名长，取最长会把片名挤掉（实测踩过）。
     rest = t
     for w in list(_SPEC_TOKENS) + [slots.status, slots.guide]:
         if w:
             rest = rest.replace(w, " ")
     rest = re.sub(r"[\[\]【】《》「」（）()［］\d~\-\.\|｜:：/]+", " ", rest)
-    runs = [r for r in _CJK_RUN_RE.findall(rest) if len(r) >= 2]
-    slots.name = max(runs, key=len) if runs else ""
+    runs = [r.strip() for r in _CJK_RUN_RE.findall(rest)]
+    runs = [r for r in runs if len(r) >= 2 and r not in _BOILERPLATE]
+    slots.name = runs[0] if runs else ""
     return slots
 
 

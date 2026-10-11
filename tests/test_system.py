@@ -439,3 +439,52 @@ def test_analyze_formats_empty(store):
     from qqdrive.services.format_analysis import analyze_formats
     rep = analyze_formats(store, "NOPE")
     assert rep.feeds == 0 and rep.notes
+
+
+# --- 夸克转存：可用性判据（2026-10-11 实测踩坑的回归）---
+
+def test_is_usable_item_rejects_torrent():
+    """★ 回归：搜索命中的 7 条全是 .torrent 种子，被当成"盘里已有"，
+    结果跳过转存、把 0 字节种子建成分享链发出去。"""
+    from qqdrive.services.quark import is_usable_item
+    assert is_usable_item({"file_name": "兰香如故[...].torrent", "file_type": 1,
+                           "size": 0}) is False
+    assert is_usable_item({"file_name": "说明.txt", "file_type": 1,
+                           "size": 100}) is False
+
+
+def test_is_usable_item_rejects_ad_and_small_files():
+    from qqdrive.services.quark import is_usable_item
+    assert is_usable_item({"file_name": "请先看这个.mp4", "file_type": 1,
+                           "size": 10 ** 8}) is False
+    assert is_usable_item({"file_name": "电影.mkv", "file_type": 1,
+                           "size": 1024}) is False          # 小于 1MiB
+    assert is_usable_item({"file_name": "推广教程.mp4", "file_type": 1,
+                           "size": 10 ** 8}) is False
+
+
+def test_is_usable_item_accepts_real_content():
+    from qqdrive.services.quark import is_usable_item
+    assert is_usable_item({"file_name": "我的大叔", "file_type": 0}) is True
+    assert is_usable_item({"file_name": "电影.mkv", "file_type": 1,
+                           "size": 2 * 1024 ** 3}) is True
+
+
+def test_parse_share_url():
+    from qqdrive.services.quark import parse_share_url
+    assert parse_share_url("https://pan.quark.cn/s/5eb013b7bfce") == ("5eb013b7bfce", "")
+    assert parse_share_url("https://pan.quark.cn/s/abc123?pwd=k9m2") == ("abc123", "k9m2")
+
+
+def test_parse_share_url_rejects_garbage():
+    import pytest
+    from qqdrive.services.quark import QuarkError, parse_share_url
+    with pytest.raises(QuarkError):
+        parse_share_url("https://example.com/x")
+
+
+def test_quark_drive_requires_cookie():
+    import pytest
+    from qqdrive.services.quark import QuarkAuthError, QuarkDrive
+    with pytest.raises(QuarkAuthError):
+        QuarkDrive("")

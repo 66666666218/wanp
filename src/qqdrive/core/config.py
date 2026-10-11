@@ -23,6 +23,29 @@ def _env_str(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def load_dotenv(path: str | Path = ".env") -> int:
+    """把 `.env` 读进 `os.environ`（**已存在的环境变量不覆盖**）。
+
+    自己实现而不引依赖：只需要支持 `KEY=VALUE` 与 `#` 注释这几条规则。
+    返回载入的键数。
+    """
+    p = Path(path)
+    if not p.exists():
+        return 0
+    loaded = 0
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key or key in os.environ:      # 显式环境变量优先
+            continue
+        os.environ[key] = value.strip().strip('"').strip("'")
+        loaded += 1
+    return loaded
+
+
 def _env_int(name: str, default: int) -> int:
     raw = os.environ.get(name)
     if not raw:
@@ -135,13 +158,42 @@ class SignConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class QuarkConfig:
+    """夸克网盘配置（Phase 2 转存用）。
+
+    ⚠️ Cookie 等同账号权限：**绝不写进仓库、日志或前端**。
+    """
+
+    cookie: str = field(default_factory=lambda: _env_str("QUARK_COOKIE", ""))
+    #: 转存落到我们盘的哪个目录（会自动创建）
+    save_dir: str = field(default_factory=lambda: _env_str("QUARK_SAVE_DIR", "qqdrive"))
+    #: 我方分享链有效期（天）
+    share_expire_days: int = field(default_factory=lambda: _env_int("QUARK_SHARE_EXPIRE_DAYS", 7))
+    timeout_s: float = field(default_factory=lambda: _env_float("QUARK_TIMEOUT_S", 30.0))
+    #: 转存任务轮询：最多几次、每次间隔
+    task_max_polls: int = field(default_factory=lambda: _env_int("QUARK_TASK_MAX_POLLS", 30))
+    task_poll_interval_s: float = field(
+        default_factory=lambda: _env_float("QUARK_TASK_POLL_INTERVAL_S", 1.5))
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cookie)
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     channel: ChannelConfig = field(default_factory=ChannelConfig)
     collect: CollectConfig = field(default_factory=CollectConfig)
     store: StoreConfig = field(default_factory=StoreConfig)
     sign: SignConfig = field(default_factory=SignConfig)
+    quark: QuarkConfig = field(default_factory=QuarkConfig)
 
 
-def load_config() -> AppConfig:
-    """从环境变量装载配置。"""
+def load_config(*, dotenv_path: str | Path = ".env") -> AppConfig:
+    """装载配置。
+
+    先读 `.env`（已存在的环境变量优先），再从环境变量构造 ——
+    这样 CLI 开箱即用，不需要手动 export。
+    """
+    load_dotenv(dotenv_path)
     return AppConfig()
