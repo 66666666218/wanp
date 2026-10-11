@@ -356,6 +356,47 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool) -> int:
     return 0
 
 
+async def _check_alive(limit: int) -> int:
+    """巡检已发帖子的存活率。
+
+    这是本项目**唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
+    但"帖子还在不在"可以查。它能回答：哪个频道愿意留我们的帖。
+    """
+    import collections
+    app = build_app(need_sign_service=False)
+    try:
+        recs = app.store.list_published(limit=limit)
+        _err(f"[巡检] {len(recs)} 条已发帖记录")
+        stat = collections.Counter()
+        for i, r in enumerate(recs, 1):
+            gid, ch = r["guild_id"], r["channel_id"]
+            fid = r.get("feed_id") or ""
+            name = r.get("resource_name") or ""
+            if not fid:
+                stat["(无 feed_id，跳过)"] += 1
+                continue
+            alive = True
+            try:
+                await app.client.call("get-feed-detail", {"feed_id": fid, "guild_id": gid})
+                stat["存活"] += 1
+            except QQDriveError:
+                alive = False
+                stat[f"已删·{gid}"] += 1
+            app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
+                                      resource_name=name, alive=alive)
+            if i % 10 == 0:
+                _err(f"   …{i}/{len(recs)}")
+            await asyncio.sleep(2.0)
+        _err(f"[巡检完成] {dict(stat)}")
+        _err("=== 按频道存活率 ===")
+        for x in app.store.survival_report():
+            _err("   %s / %s : %d/%d 存活 (%.0f%%)" % (
+                x["guild_id"], x["channel_id"], x["alive"], x["total"], x["rate"]*100))
+    finally:
+        await app.client.aclose(); app.store.close()
+    return 0
+
+
 def _rate_probe_after(hours: int = 1) -> dict[str, Any] | None:
     """采集完顺手看一眼配额（用采集运行记录反推）。"""
     try:
@@ -600,6 +641,9 @@ def main(argv: list[str] | None = None) -> int:
                    choices=("minimal", "guide", "spec", "full", "category", "status"))
     s.add_argument("--dry-run", action="store_true")
 
+    s = sub.add_parser("check-alive", help="巡检已发帖子的存活率（唯一真实反馈）")
+    s.add_argument("--limit", type=int, default=200)
+
     s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
     s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
 
@@ -647,6 +691,8 @@ def main(argv: list[str] | None = None) -> int:
                                     a.style, a.dry_run))
     if a.cmd == "rollout":
         return asyncio.run(_rollout(a.targets, a.per, a.style, a.dry_run))
+    if a.cmd == "check-alive":
+        return asyncio.run(_check_alive(a.limit))
     if a.cmd == "match":
         return _match(a.resource)
     if a.cmd == "analyze":

@@ -75,11 +75,20 @@ class PublishResult:
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
 
 
-#: 版块不可发的错误特征 —— 撞到就记黑名单，以后不再试
-_NO_PERMISSION_HINTS = ("暂无权限", "无权限", "权限不足", "没有权限")
+#: 版块**永久**不可发的错误特征 —— 撞到就记黑名单，以后不再试。
+#:
+#: 两类：
+#:   · 权限类：`当前暂无权限`（实测 夸克网盘资源共享社区/资源馆 全频道如此）
+#:   · 聚合版块：`发表失败，请选择发表的版块`（实测「全部」版块是聚合视图，不可发）
+#: 二者都是**永久状态**，不该被当作临时失败反复重试。
+_NO_PERMISSION_HINTS = (
+    "暂无权限", "无权限", "权限不足", "没有权限",
+    "请选择发表的版块",
+)
 
 
 def is_permission_error(msg: str) -> bool:
+    """这条错误是否意味着"该版块永久发不了"。"""
     return any(h in (msg or "") for h in _NO_PERMISSION_HINTS)
 
 

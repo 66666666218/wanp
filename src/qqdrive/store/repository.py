@@ -102,6 +102,17 @@ CREATE TABLE IF NOT EXISTS publish_record (
 );
 CREATE INDEX IF NOT EXISTS idx_pub_key ON publish_record(guild_id, channel_id);
 
+CREATE TABLE IF NOT EXISTS publish_survival (
+    guild_id     TEXT NOT NULL,
+    channel_id   TEXT NOT NULL,
+    resource_key TEXT NOT NULL,
+    feed_id      TEXT NOT NULL DEFAULT '',
+    resource_name TEXT NOT NULL DEFAULT '',
+    alive        INTEGER NOT NULL DEFAULT 1,
+    checked_at   INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id, resource_key)
+);
+
 CREATE TABLE IF NOT EXISTS publish_blocklist (
     guild_id   TEXT NOT NULL,
     channel_id TEXT NOT NULL,
@@ -355,6 +366,47 @@ class Store:
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(limit)
         return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def record_survival(self, guild_id: str, channel_id: str, resource_key: str,
+                        *, feed_id: str = "", resource_name: str = "",
+                        alive: bool = True, at: int | None = None) -> None:
+        """记录一条已发布帖子的存活状态。
+
+        **这是本项目唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
+        但"帖子还在不在"可以查。它能回答"哪个频道愿意留我们的帖"。
+        """
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_survival
+                     (guild_id,channel_id,resource_key,feed_id,resource_name,alive,checked_at)
+                   VALUES (?,?,?,?,?,?,?)
+                   ON CONFLICT(guild_id,channel_id,resource_key) DO UPDATE SET
+                     feed_id=excluded.feed_id, resource_name=excluded.resource_name,
+                     alive=excluded.alive, checked_at=excluded.checked_at""",
+                (guild_id, channel_id, resource_key, feed_id, resource_name,
+                 int(alive), at or int(time.time())))
+
+    def survival_report(self) -> list[dict]:
+        """按频道汇总存活率。"""
+        rows = self._conn.execute(
+            """SELECT guild_id, channel_id, COUNT(*) total,
+                      SUM(alive) alive
+               FROM publish_survival GROUP BY guild_id, channel_id
+               ORDER BY total DESC""").fetchall()
+        out = []
+        for r in rows:
+            total, alive = r["total"] or 0, r["alive"] or 0
+            out.append({"guild_id": r["guild_id"], "channel_id": r["channel_id"],
+                        "total": total, "alive": alive,
+                        "rate": round(alive / total, 3) if total else 0.0})
+        return out
+
+    def list_survival(self, *, alive_only: bool = False, limit: int = 500) -> list[dict]:
+        sql = "SELECT * FROM publish_survival"
+        if alive_only:
+            sql += " WHERE alive=1"
+        sql += " ORDER BY checked_at DESC LIMIT ?"
+        return [dict(r) for r in self._conn.execute(sql, (limit,))]
 
     def is_blocked(self, guild_id: str, channel_id: str) -> str:
         """该版块是否已知不可发（返回原因，可发则返回空串）。"""

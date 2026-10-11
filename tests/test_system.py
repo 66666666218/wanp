@@ -780,3 +780,36 @@ def test_publish_gap_default_is_conservative():
     from qqdrive.core.config import PublishConfig
     cfg = PublishConfig()
     assert cfg.gap_seconds >= 30, f"发帖间隔 {cfg.gap_seconds}s 过于激进（实测 3s 会限流）"
+
+
+def test_aggregate_board_counts_as_permanently_unpostable():
+    """★ 回归：「全部」是聚合版块，报 `请选择发表的版块` —— 属于**永久**不可发，
+    应进黑名单而不是被当作临时失败反复重试。"""
+    from qqdrive.services.publisher import is_permission_error
+    assert is_permission_error("发表失败，请选择发表的版块") is True
+    assert is_permission_error("当前暂无权限") is True
+    # 限流是临时的，不能记黑名单
+    assert is_permission_error("操作过于频繁，请稍候再试") is False
+
+
+def test_survival_tracking(tmp_path):
+    """存活率是**本项目唯一拿得到的真实反馈**（平台不给点赞/评论数）。
+
+    实测它抓到了「二次元动漫资源库」管理员把我们 6 条帖子全删了，
+    而「全网影视」5 条全留 —— 这个区别决定了该往哪投。
+    """
+    store = Store(str(tmp_path / "s.db"))
+    try:
+        store.record_survival("G1", "C1", "k1", feed_id="B_1", resource_name="甲", alive=True)
+        store.record_survival("G1", "C1", "k2", feed_id="B_2", resource_name="乙", alive=False)
+        store.record_survival("G2", "C1", "k3", feed_id="B_3", resource_name="丙", alive=True)
+        rep = {r["guild_id"]: r for r in store.survival_report()}
+        assert rep["G1"]["total"] == 2 and rep["G1"]["alive"] == 1
+        assert rep["G1"]["rate"] == 0.5
+        assert rep["G2"]["rate"] == 1.0
+        # 重复记录同一 key 是更新而不是新增
+        store.record_survival("G1", "C1", "k2", feed_id="B_2", alive=True)
+        rep = {r["guild_id"]: r for r in store.survival_report()}
+        assert rep["G1"]["total"] == 2 and rep["G1"]["alive"] == 2
+    finally:
+        store.close()
