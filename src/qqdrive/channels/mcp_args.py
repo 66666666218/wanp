@@ -110,6 +110,16 @@ def _search_guild_feeds(a: dict) -> dict:
     }
 
 
+def _join_guild(a: dict) -> dict:
+    """加入频道。实测参数极简，只需 guild_id（可选附言/回答）。"""
+    out: dict[str, Any] = {"guildId": str(a.get("guild_id") or "")}
+    if a.get("join_guild_comment"):
+        out["joinGuildComment"] = str(a["join_guild_comment"])
+    if a.get("join_guild_answers"):
+        out["joinGuildAnswers"] = a["join_guild_answers"]
+    return out
+
+
 def _notices(a: dict) -> dict:
     return {"guildId": str(a.get("guild_id") or "0"),
             "pageNum": int(a.get("page_num") or 20)}
@@ -207,6 +217,7 @@ _BUILDERS: dict[str, Callable[[dict], dict]] = {
     "search-guild-feeds": _search_guild_feeds,
     "get-notices": _notices,
     "publish-feed": _publish_feed,
+    "join-guild": _join_guild,
 }
 
 
