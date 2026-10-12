@@ -148,40 +148,42 @@ _SKIP_EXACT = frozenset({
 })
 
 
-#: **成人/擦边**标记 —— 发布时默认跳过（需求方口径 2026-10-12）。
+#: **硬性**成人标记 —— 发布时默认跳过（需求方口径 2026-10-12）。
 #:
 #: 这些是圈内黑话，机器不会自动识别：`🥩`=肉、`🚗`=车、`浮力/福利`=福利、
 #: `无雾/无遮`=未删减。发到**公开** QQ 频道有封号 / 封频道的风险，
 #: 所以默认挡掉，要发得显式加 `--allow-adult`。
+#:
+#: ⚠️ **只挡"硬"的，不挡"软"的**。需求方原话：
+#:   > 「擦边的没事可以留着这些漫剧」
+#: 所以 `BL` / `双男主` / `腐剧` / `耽美` **不在**这个表里 ——
+#: 那是题材取向不是成人内容，实测盘里 64 个子项中 17 个是 BL 分集，
+#: 一并挡掉会把「旭旭男频最🔥」这类**正经漫剧合集**整包砍掉。
+#: 别把它们加回来：加回来的直接后果是一大批漫剧资源永远发不出去。
 _ADULT_MARKERS = (
     "🥩", "🚗", "🔞",
     "浮力", "福利",
     "无雾", "无遮", "🈚",
     "大c度", "大尺度",
     "成人", "色情", "涩",
-    "双男主", "腐剧", "耽美",
 )
 
-#: `BL` 要按**词边界**匹配 —— 直接当子串比会误伤英文单词
-#: （`BLAZBLUE`、`table` 里都含 `bl`）。
-_ADULT_RE = re.compile(r"(?:^|[^A-Za-z])bl(?:[^A-Za-z]|$)", re.I)
+#: 曾经当成人标记用、**现已摘除**的软标记（留着这份名单是为了说明"为什么不在上面"）。
+_SOFT_MARKERS_REMOVED = ("双男主", "腐剧", "耽美", "bl")
 
 
 def is_adult(name: str) -> bool:
-    """这名字是否带成人/擦边标记。
+    """这名字是否带**硬性**成人标记（`BL`/`双男主` 这类软标记不算，见 `_ADULT_MARKERS`）。
 
     ⚠️ **要去标点后再比一次**：盘里有人把词拆开来规避（实测
     `朝朝入梦海wai浮.力.合.集🔥` —— `浮力` 被点号拆成 `浮.力`），
     只按原串匹配会漏。
     """
     raw = name or ""
-    if any(m in raw for m in _ADULT_MARKERS) or _ADULT_RE.search(raw):
+    if any(m in raw for m in _ADULT_MARKERS):
         return True
     flat = re.sub(r"[\s.·・\-_~～|/\\]+", "", raw)
-    if any(m in flat for m in _ADULT_MARKERS) or _ADULT_RE.search(flat):
-        return True
-    # `【BL】` 去标点后是 `BL...`，两侧都是汉字，边界正则抓不到 —— 单独判一次
-    return "【bl】" in raw.lower() or "[bl]" in raw.lower()
+    return any(m in flat for m in _ADULT_MARKERS)
 
 
 def looks_like_resource(raw_name: str, *, allow_adult: bool = False) -> bool:
@@ -266,9 +268,9 @@ class XunleiSource(Source):
         if skipped:
             log(f"   （跳过 {skipped} 个非资源目录：索引/教程/广告/客服）")
         if adult:
-            log(f"   （跳过 {adult} 个擦边目录；要发得加 --allow-adult）")
+            log(f"   （跳过 {adult} 个含成人标记的目录；要发得加 --allow-adult）")
         if dirty:
-            log(f"   （跳过 {dirty} 个**内容**含擦边的目录；要发得加 --allow-adult）")
+            log(f"   （跳过 {dirty} 个**内容**含成人标记的目录；要发得加 --allow-adult）")
         return out
 
 

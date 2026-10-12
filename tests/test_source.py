@@ -43,18 +43,37 @@ def test_looks_like_resource_rejects_bare_generic() -> None:
     assert source.looks_like_resource("资源宝库合集") is False
 
 
-# --- 成人/擦边素材（需求方口径：默认跳过）---
+# --- 硬性成人素材（需求方口径：默认跳过）---
 
 @pytest.mark.parametrize("name", [
     "F-浮力汇总（🥩🚗）", "gl🥩🥩🥩🥩超稀有！（大c度）(1)(1)", "权臣黄果🚗",
     "W-伪装z男（更至24无雾版新增小日记17.19无☁有声版）", "W-伪装z男（更至21+🈚️遮+国庆碎片）",
+    "朝朝入梦海wai浮.力.合.集🔥",
 ])
-def test_adult_marked_names_are_skipped_by_default(name: str) -> None:
+def test_hard_adult_names_are_skipped_by_default(name: str) -> None:
     assert source.looks_like_resource(name) is False, "默认必须挡掉"
     assert source.looks_like_resource(name, allow_adult=True) is True, "--allow-adult 要能放行"
 
 
-def test_adult_marker_does_not_catch_normal_names() -> None:
+@pytest.mark.parametrize("name", [
+    "双男主AI剧【200部】", "Y-一行向野【BL】1-23", "⭐望川BL完结", "耽美短剧合集",
+])
+def test_soft_markers_are_NOT_filtered(name: str) -> None:
+    """需求方口径：「擦边的没事可以留着这些漫剧」。
+
+    `BL` / `双男主` 是**题材取向**不是成人内容 —— 一并挡掉会把
+    「旭旭男频最🔥」（64 个子项里 17 个 BL 分集）这种正经漫剧合集整包砍掉。
+    """
+    assert source.is_adult(name) is False
+    assert source.looks_like_resource(name) is True
+
+
+def test_bl_does_not_match_inside_english_words() -> None:
+    for name in ("BLAZBLUE 格斗", "table 模板", "部落冲突"):
+        assert source.is_adult(name) is False
+
+
+def test_hard_marker_does_not_catch_normal_names() -> None:
     """标记词不能误伤正常资源名。"""
     for name in ("青蛇传", "驭鬼者论坛", "梦想之路", "冒险岛国际服", "我的世界自然之需"):
         assert source.is_adult(name) is False
@@ -186,10 +205,22 @@ def test_adult_child_rule_is_any_not_ratio(monkeypatch) -> None:
     """只要**一个**子项命中就跳过 —— 分享是整包给出去的，比例没有意义。"""
     items = [{"name": "旭旭男频最🔥「保存后看」", "kind": "drive#folder", "id": "D1"}]
     _fake_xunlei(monkeypatch, items, kids={
-        "D1": [f"第{i}集.mp4" for i in range(63)] + ["⭐望川BL完结"],
+        "D1": [f"第{i}集.mp4" for i in range(63)] + ["4.浮力汇总（🥩🚗）"],
     })
 
     assert source.XunleiSource().pool(1) == []
+
+
+def test_bl_children_do_not_block_the_folder(monkeypatch) -> None:
+    """软标记不挡 —— 「旭旭男频最🔥」64 个子项里 17 个是 BL 分集，仍应可用。"""
+    items = [{"name": "旭旭男频最🔥「保存后看」", "kind": "drive#folder", "id": "D1"}]
+    shared = _fake_xunlei(monkeypatch, items, kids={
+        "D1": [f"第{i}集.mp4" for i in range(47)] + ["⭐望川BL完结", "⭐替身巨星（欧美）BL完结"],
+    })
+
+    out = source.XunleiSource().pool(1)
+
+    assert len(out) == 1 and shared == ["D1"]
 
 
 def test_allow_adult_bypasses_content_check(monkeypatch) -> None:
