@@ -66,6 +66,13 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
     """逗号分隔的列表。**留空 = 用默认值**（不是"空列表"）——
     配置里写了 `DAILY_KEYWORDS=` 时，想要的是"没改"，不是"什么都不搜"。"""
@@ -150,6 +157,18 @@ class PublishConfig:
     #: 允许发布的频道白名单（逗号分隔）。**空 = 拒绝一切发布**
     allowed_guilds: str = field(
         default_factory=lambda: _env_str("PUBLISH_ALLOWED_GUILDS", ""))
+    #: **加入即授权**：把我们当前已加入的频道也并入放行集合。
+    #:
+    #: 语义（需求方口径 2026-10-12）：我们主动加入过（每天限 `DAILY_JOIN_LIMIT` 个）
+    #: 的频道，就是打算投放的频道。
+    #:
+    #: ⚠️ 关掉它的代价很直接：护栏只认 `.env` 白名单 ∪ 台账，于是
+    #: **已加入但没发成功过的频道永远发不出去** —— "每天发新的频道"对真正的新频道失效
+    #: （实测有 18 个频道 / 130 个版块卡在这个状态）。
+    #:
+    #: ⚠️ 它**不会**让护栏变成 fail-open：三个来源都空时仍然拒绝一切。
+    trust_joined: bool = field(
+        default_factory=lambda: _env_bool("PUBLISH_TRUST_JOINED", True))
     #: 每个目标每日上限
     daily_limit: int = field(default_factory=lambda: _env_int("PUBLISH_DAILY_LIMIT", 5))
     #: 同一批发布之间的间隔（秒）。

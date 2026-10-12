@@ -63,6 +63,10 @@ class PublishResult:
     duplicated: bool = False
     #: True = 该版块不可发，已记入黑名单
     blocked: bool = False
+    #: True = **被我们自己的护栏挡下**（白名单 / 每日上限）。
+    #: 与 blocked 的区别：这不是平台拒绝，是本地策略拒绝 ——
+    #: 但**调用方同样必须停止对这个目标的尝试**（见 rollout 里的说明）。
+    rejected: bool = False
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -162,6 +166,7 @@ class Publisher:
         reason = self._guard.check(guild_id, channel_id)
         if reason:
             res.error = reason
+            res.rejected = True
             return res
         if draft.notes and any("没有分享链" in n for n in draft.notes):
             res.error = "草稿没有分享链，拒绝发布"

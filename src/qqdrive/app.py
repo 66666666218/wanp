@@ -58,11 +58,23 @@ def build_app(config: AppConfig | None = None, *,
         signer = QuarkSignClient(host=cfg.sign.host, port=cfg.sign.port,
                                  token=cfg.sign.token, timeout=cfg.sign.timeout_s)
 
-    # 放行集合 = 环境白名单 ∪ 台账里发成功过的频道。
-    # ⚠️ 护栏本身**仍然 fail-closed**（空集合拒绝一切），这里只是把第二个来源并进来 ——
-    #    「每天发新的频道」靠的就是这一句：新频道发成功一次就自动进了下一轮的白名单，
-    #    不需要人去改 .env。（台账见 store.publish_target）
-    guard = PublishGuard(allowed_guilds=cfg.publish.allowed_set | store.allowed_guild_ids(),
+    # 放行集合 = 环境白名单 ∪ 台账里发成功过的频道 ∪ **当前已加入的频道**。
+    #
+    # 三个来源各自的含义：
+    #   · `.env` 白名单  —— 手工钉死的底（防手滑发错地方）
+    #   · 台账 state=ok  —— 发成功过、且没被存活率判死的版块
+    #   · 已加入的频道    —— "加入即授权"：我们主动加入过（每天限 10 个）的频道，
+    #                       就是打算投放的频道（需求方口径 2026-10-12）
+    #
+    # ⚠️ 第三条是**必须**的：没有它，`pick_targets` 从"已加入"里挑目标，
+    #    而护栏只认前两条 —— 于是新加入的频道第一帖必被自家护栏挡回，
+    #    "每天发新的频道"对真正的新频道从未生效（实测 18 个频道 / 130 个版块卡住）。
+    #
+    # ⚠️ 护栏本身**仍然 fail-closed**：三个来源都空时拒绝一切。
+    allowed = cfg.publish.allowed_set | store.allowed_guild_ids()
+    if cfg.publish.trust_joined:
+        allowed |= store.joined_guild_ids()
+    guard = PublishGuard(allowed_guilds=allowed,
                          daily_limit_per_target=cfg.publish.daily_limit)
     return Application(
         config=cfg,

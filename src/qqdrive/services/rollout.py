@@ -44,13 +44,16 @@ class RolloutStats:
     ok: int = 0
     dup: int = 0
     blocked: int = 0
+    #: 被自家护栏挡下的目标数（白名单 / 每日上限）
+    rejected: int = 0
     fail: int = 0
     pool: int = 0
     targets: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
-                "fail": self.fail, "pool": self.pool, "targets": self.targets}
+                "rejected": self.rejected, "fail": self.fail,
+                "pool": self.pool, "targets": self.targets}
 
 
 async def rollout(app: Any, targets: list[Target], *, per: int = 3,
@@ -104,6 +107,14 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 stats.blocked += 1
                 log(f"   ⛔ {res.error[:60]}")
                 break                        # 整个目标不可发，换下一个目标
+            elif res.rejected:
+                # ★ **被自家护栏挡下也要停**。实测踩过：2026-10-12 21:00 那轮，
+                #   「115网盘影视交流」被白名单拒了 14 次，每次都 `pi += 1`，
+                #   **把整个素材池吃干净了** —— 后面所有目标一条都发不出去。
+                #   护栏拒绝是"这个目标不该投"，不是"换个资源再试"。
+                stats.rejected += 1
+                log(f"   🚫 {res.error[:60]}")
+                break
             else:
                 stats.fail += 1
                 log(f"   ❌ {draft.title[:22]}  {res.error[:52]}")

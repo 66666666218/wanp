@@ -18,7 +18,7 @@ from qqdrive.core.config import AppConfig
 from qqdrive.models.entities import Board, Channel
 from qqdrive.services.daily import DailyReport, DailyRunner, write_report
 from qqdrive.services.prospector import Prospector
-from qqdrive.services.rollout import parse_targets
+from qqdrive.services.rollout import Target, parse_targets
 from qqdrive.store.repository import Store
 
 
@@ -430,3 +430,116 @@ def test_join_guild_arg_is_uint64_guild_id() -> None:
 
     assert args["uint64GuildId"] == "592843764045681811"
     assert "guildId" not in args
+
+
+# --- 加入即授权 ---
+
+def test_joined_guild_ids(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="IN", joined=True))
+    store.upsert_channel(Channel(guild_id="OUT", joined=False))
+    assert store.joined_guild_ids() == {"IN"}
+
+
+def test_joined_channels_are_trusted_by_default(monkeypatch) -> None:
+    """实测踩过：`pick_targets` 从「已加入」里挑目标，而护栏只认
+    `.env` 白名单 ∪ 台账 —— 新加入的频道第一帖必被自家护栏挡回，
+    "每天发新的频道"对真正的新频道从未生效（实测 18 个频道 / 130 个版块卡住）。
+    """
+    from qqdrive.core.config import PublishConfig
+    from qqdrive.services.publisher import PublishGuard
+
+    monkeypatch.delenv("PUBLISH_TRUST_JOINED", raising=False)
+    assert PublishConfig().trust_joined is True
+
+    guard = PublishGuard({"G_JOINED"})
+    assert guard.check("G_JOINED", "C1") == ""
+
+
+def test_trust_joined_can_be_turned_off(monkeypatch) -> None:
+    from qqdrive.core.config import PublishConfig
+
+    monkeypatch.setenv("PUBLISH_TRUST_JOINED", "false")
+    assert PublishConfig().trust_joined is False
+
+    monkeypatch.setenv("PUBLISH_TRUST_JOINED", "true")
+    assert PublishConfig().trust_joined is True
+
+
+def test_guard_still_fail_closed_with_trust_joined(monkeypatch) -> None:
+    """三个来源都空时**仍然拒绝一切** —— "加入即授权"不能让护栏变成 fail-open。"""
+    from qqdrive.services.publisher import PublishGuard
+
+    guard = PublishGuard(set())
+    assert guard.check("ANY", "ANY") != "", "空集合必须拒绝一切"
+
+
+def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> None:
+    """护栏拒绝是"这个目标不该投"，不是"换个资源再试"。
+
+    实测踩过（2026-10-12 21:00 那轮）：「115网盘影视交流」被白名单拒了 14 次，
+    每次都 `pi += 1`，**把整个素材池吃干净** —— 后面所有目标一条都发不出去。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+
+    tried: list[str] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            tried.append(draft.title)
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title,
+                                 error="频道 X 不在发布白名单内", rejected=True)
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=2))
+
+    assert len(tried) == 1, "被自家护栏拒了就该停，不能烧掉池子"
+    assert stats.rejected == 1 and stats.fail == 0
+
+
+def test_rollout_treats_plain_failure_as_retry_with_next_resource(
+        store: Store, monkeypatch) -> None:
+    """对照组：普通失败（非护栏、非黑名单）**应该**换下一个资源继续试。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(5)]
+
+    class _Src:
+        def pool(self, need, log=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    tried: list[str] = []
+    # 普通失败那条路会 sleep(PUBLISH_GAP_SECONDS)，默认 30 秒 —— 设 0 免得测试白等
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            tried.append(draft.title)
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, error="网络抖动")
+
+        def tripped(self, gid, ch):
+            return len(tried) >= 3
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    _run(R.rollout(app, [Target("甲", "G1", "C1")], per=2))
+
+    assert len(tried) == 3, "普通失败要换资源；到熔断上限才停"

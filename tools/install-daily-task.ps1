@@ -36,9 +36,16 @@ if (-not (Test-Path $bat)) {
 
 $action = New-ScheduledTaskAction -Execute $bat -WorkingDirectory $root
 $triggers = @($Time | ForEach-Object { New-ScheduledTaskTrigger -Daily -At $_ })
+# ⚠️ `-DontStopOnIdleEnd` 是**必须**的（2026-10-12 实测踩过）。
+#    `New-ScheduledTaskSettingsSet` 的**默认值**是 StopOnIdleEnd=$true +
+#    IdleDuration=PT10M —— 意思是"电脑恢复非空闲时停止任务"。
+#    结果：21:00 开始跑，21:26 用户回来动了一下电脑，Windows 就把任务杀了
+#    （LastTaskResult = 3221225786 = 0xC000013A = 控制台进程被终止），
+#    而且**死在投放阶段中间**，池子已消耗、日报还没写。
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
+    -DontStopOnIdleEnd `
     -StartWhenAvailable `
     -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 

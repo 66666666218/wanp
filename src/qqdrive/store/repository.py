@@ -544,6 +544,22 @@ class Store:
             "SELECT DISTINCT guild_id FROM publish_target WHERE state='ok'").fetchall()
         return {str(r[0]) for r in rows}
 
+    def joined_guild_ids(self) -> set[str]:
+        """我们**当前已加入**的频道 —— 发布护栏的第三个来源。
+
+        ⚠️ 这份数据必须由 `reconcile_joined()` 与云端对账（见 `Prospector.sync_joined`），
+        因为"加入即授权"把**加入这个动作本身**当成了授权依据 ——
+        如果 `joined` 是脏的，护栏放行的就是错的人。
+
+        语义（需求方口径 2026-10-12）：我们主动加入过（每天限 10 个）的频道，
+        就是打算投放的频道。在此之前护栏只认 `.env` 白名单 ∪ 台账，
+        结果**18 个已加入的频道（130 个版块）永远发不出去** ——
+        "每天发新的频道"对真正的新频道从未生效。
+        """
+        rows = self._conn.execute(
+            "SELECT guild_id FROM channel WHERE joined=1").fetchall()
+        return {str(r[0]) for r in rows}
+
     def list_targets(self, *, state: str | None = None) -> list[dict]:
         sql = "SELECT * FROM publish_target"
         args: list[Any] = []

@@ -797,11 +797,28 @@ publish_target(guild_id, channel_id, name, state, ok_count,
 | 发成功一次 | `Store.mark_target_ok()` | `state='ok'`，进入下一步的白名单 |
 | 存活率归零 | `Store.retire_target()` | `state='retired'`，**退出**白名单（不删行） |
 
-发布白名单 = `PUBLISH_ALLOWED_GUILDS` **∪** `publish_target.state='ok'` 的频道
-（见 `app.build_app`）。
+发布白名单 = `PUBLISH_ALLOWED_GUILDS` **∪** `publish_target.state='ok'` **∪**
+**当前已加入的频道**（`PUBLISH_TRUST_JOINED=true` 时，默认开）（见 `app.build_app`）。
 
-⚠️ 护栏本身**仍然 fail-closed**（空集合 = 拒绝一切），台账只是**第二个来源**。
-这条设计的关键：新频道发成功一次就自动进了下一轮，**不需要人去改 `.env`**。
+| 来源 | 含义 | 谁在维护 |
+| --- | --- | --- |
+| `.env` 白名单 | 手工钉死的底（防手滑发错地方） | 人 |
+| 台账 `state='ok'` | 发成功过、且没被存活率判死的版块 | `Publisher` 自动 |
+| **已加入的频道** | **加入即授权** | `sync_joined` 与云端对账 |
+
+⚠️ 第三条是**必须**的（2026-10-12 实测）：没有它，`pick_targets` 从"已加入"里挑目标，
+而护栏只认前两条 —— **新加入的频道第一帖必被自家护栏挡回**，
+"每天发新的频道"对真正的新频道从未生效（实测 **18 个频道 / 130 个版块**卡住）。
+语义上说得通：我们**主动加入过**（每天限 `DAILY_JOIN_LIMIT` 个）的频道，
+就是打算投放的频道。
+
+⚠️ 但护栏本身**仍然 fail-closed**：三个来源都空时拒绝一切。
+`PUBLISH_TRUST_JOINED=false` 可关掉第三条（代价就是上面那个卡死状态）。
+
+⚠️ 护栏拒绝必须**中断该目标**，不能"换个资源再试"。
+实测踩过：21:00 那轮「115网盘影视交流」被拒 14 次，每次都 `pi += 1`，
+**把整个素材池吃干净**，后面所有目标一条都发不出去。
+现在 `PublishResult.rejected` 会 `break`，统计里单列 `rejected`。
 
 ⚠️ **`Store.upsert_channel` 的 `joined` 只升不降**。实测踩过：
 `discover()` 把搜索结果逐个 upsert，而搜索返回的 `Channel` 默认 `joined=False`，
