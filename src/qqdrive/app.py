@@ -58,7 +58,11 @@ def build_app(config: AppConfig | None = None, *,
         signer = QuarkSignClient(host=cfg.sign.host, port=cfg.sign.port,
                                  token=cfg.sign.token, timeout=cfg.sign.timeout_s)
 
-    guard = PublishGuard(allowed_guilds=cfg.publish.allowed_set,
+    # 放行集合 = 环境白名单 ∪ 台账里发成功过的频道。
+    # ⚠️ 护栏本身**仍然 fail-closed**（空集合拒绝一切），这里只是把第二个来源并进来 ——
+    #    「每天发新的频道」靠的就是这一句：新频道发成功一次就自动进了下一轮的白名单，
+    #    不需要人去改 .env。（台账见 store.publish_target）
+    guard = PublishGuard(allowed_guilds=cfg.publish.allowed_set | store.allowed_guild_ids(),
                          daily_limit_per_target=cfg.publish.daily_limit)
     return Application(
         config=cfg,

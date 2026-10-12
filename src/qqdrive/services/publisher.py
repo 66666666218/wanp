@@ -232,6 +232,9 @@ class Publisher:
         self._store.record_publish(
             guild_id, channel_id, key,
             resource_name=draft.title, feed_id=res.feed_id, share_url=res.share_url)
+        # ★ 登记"这个版块发成功过" —— 台账是"每天发新的频道"的入口：
+        #   下一轮的发布白名单会自动包含它（见 app.build_app）。
+        self._store.mark_target_ok(guild_id, channel_id)
         res.elapsed_ms = int((time.time() - t0) * 1000)
         self._log(res, draft)
         return res

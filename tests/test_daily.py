@@ -1,0 +1,315 @@
+# -*- coding: utf-8 -*-
+"""每日编排测试（不发网络请求）。
+
+重点覆盖三件真会出事的事：
+
+    * **一个阶段炸了不能拖垮一整天** —— 一次搜索失败不该让今天一条都不发
+    * **失败必须出现在日报里** —— 静默跳过是本仓的母题
+    * **目标排序与退役** —— 发成功过的优先；存活率归零的摘掉，但**样本不够不动手**
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from qqdrive.core.config import AppConfig
+from qqdrive.models.entities import Board, Channel
+from qqdrive.services.daily import DailyReport, DailyRunner, write_report
+from qqdrive.services.prospector import Prospector
+from qqdrive.services.rollout import parse_targets
+from qqdrive.store.repository import Store
+
+
+class _FakeClient:
+    def __init__(self, replies: dict | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.replies = replies or {}
+
+    async def call(self, action: str, args: dict):
+        self.calls.append((action, args))
+        r = self.replies.get(action)
+        if isinstance(r, Exception):
+            raise r
+        return r if r is not None else {}
+
+
+class _FakeApp:
+    def __init__(self, store: Store, client=None) -> None:
+        self.store = store
+        self.config = AppConfig()
+        self.client = client
+        self.resolver = None
+        self.collector = None
+
+
+@pytest.fixture()
+def store(tmp_path) -> Store:
+    s = Store(str(tmp_path / "t.db"))
+    yield s
+    s.close()
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# --- 台账 ---
+
+def test_mark_target_ok_enters_allowlist(store: Store) -> None:
+    assert store.allowed_guild_ids() == set()
+    store.mark_target_ok("G1", "C1", name="某频道")
+    assert store.allowed_guild_ids() == {"G1"}
+
+
+def test_retired_target_leaves_allowlist(store: Store) -> None:
+    """退役了还放行，退役就没意义了。"""
+    store.mark_target_ok("G1", "C1")
+    store.retire_target("G1", "C1", "存活率 0%")
+    assert store.allowed_guild_ids() == set()
+    assert store.list_targets()[0]["state"] == "retired"
+    assert store.list_targets()[0]["note"] == "存活率 0%"
+
+
+def test_mark_target_ok_is_idempotent_and_counts(store: Store) -> None:
+    for _ in range(3):
+        store.mark_target_ok("G1", "C1")
+    row = store.list_targets()[0]
+    assert row["ok_count"] == 3
+    assert row["first_ok_at"] <= row["last_ok_at"]
+
+
+def test_dead_targets_needs_enough_samples(store: Store) -> None:
+    """**样本不够不动手** —— 2 条全删也可能只是运气。"""
+    for i in range(2):
+        store.record_survival("G1", "C1", f"k{i}", alive=False)
+    assert store.dead_targets(min_posts=3) == []
+
+    for i in range(2, 4):
+        store.record_survival("G1", "C1", f"k{i}", alive=False)
+    dead = store.dead_targets(min_posts=3)
+    assert len(dead) == 1 and dead[0]["total"] == 4
+
+
+def test_dead_targets_ignores_survivors(store: Store) -> None:
+    for i in range(5):
+        store.record_survival("G2", "C2", f"k{i}", alive=True)
+    assert store.dead_targets(min_posts=3) == []
+
+
+# --- 目标挑选 ---
+
+def test_pick_targets_prefers_proven_boards(store: Store) -> None:
+    store.mark_target_ok("G1", "C1", name="已验证")
+    store.upsert_channel(Channel(guild_id="G2", name="新手", joined=True))
+    store.upsert_boards([Board(guild_id="G2", channel_id="C9", name="版块")])
+
+    app = _FakeApp(store)
+    got = DailyRunner(app).pick_targets(10)
+
+    assert [t.guild_id for t in got] == ["G1", "G2"]
+    assert got[0].name == "已验证"
+
+
+def test_pick_targets_skips_blocked_and_unjoined(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="G1", name="没加入", joined=False))
+    store.upsert_boards([Board(guild_id="G1", channel_id="C1", name="x")])
+    store.upsert_channel(Channel(guild_id="G2", name="已加入", joined=True))
+    store.upsert_boards([Board(guild_id="G2", channel_id="C2", name="y")])
+    store.block_target("G2", "C2", "暂无权限")
+
+    got = DailyRunner(_FakeApp(store)).pick_targets(10)
+
+    assert got == [], "没加入的不投；进黑名单的不投"
+
+
+def test_pick_targets_respects_limit(store: Store) -> None:
+    for i in range(5):
+        store.mark_target_ok(f"G{i}", "C1")
+    assert len(DailyRunner(_FakeApp(store)).pick_targets(2)) == 2
+
+
+# --- 阶段隔离 ---
+
+def test_broken_stage_does_not_stop_the_rest(store: Store) -> None:
+    """一个阶段炸了，后面的照跑 —— 但必须记进日报。"""
+    app = _FakeApp(store)
+    runner = DailyRunner(app)
+    ran: list[str] = []
+
+    async def boom(_prosp) -> None:
+        ran.append("discover")
+        raise RuntimeError("搜索挂了")
+
+    async def ok() -> None:
+        ran.append("rollout")
+
+    runner._discover = boom          # type: ignore[method-assign]
+    runner._rollout = ok             # type: ignore[method-assign]
+    runner._retire = lambda: _noop()  # type: ignore[method-assign]
+    runner._sync = lambda: _noop()    # type: ignore[method-assign]
+    runner._join = lambda _p: _noop()  # type: ignore[method-assign]
+    runner._boards = lambda _p: _noop()  # type: ignore[method-assign]
+    runner._collect = lambda: _noop()  # type: ignore[method-assign]
+    runner._resolve = lambda: _noop()  # type: ignore[method-assign]
+    runner._alive = lambda: _noop()   # type: ignore[method-assign]
+
+    rep = _run(runner.run())
+
+    assert ran == ["discover", "rollout"], "后面的阶段必须照跑"
+    assert any("搜索挂了" in e for e in rep.errors)
+
+
+async def _noop() -> None:
+    return None
+
+
+def test_report_markdown_surfaces_errors() -> None:
+    rep = DailyReport()
+    rep.errors.append("解析口令: TransportError: 签名服务没起")
+    md = rep.render_markdown()
+    assert "签名服务没起" in md
+    assert "出错" in md
+
+
+def test_report_markdown_has_no_error_section_when_clean() -> None:
+    assert "出错" not in DailyReport().render_markdown()
+
+
+def test_write_report_lands_on_disk(tmp_path) -> None:
+    rep = DailyReport()
+    p = write_report(rep, str(tmp_path / "daily"))
+    assert p.exists() and p.suffix == ".md"
+
+
+# --- 纳新 ---
+
+def test_sync_joined_marks_channels_joined(store: Store) -> None:
+    import base64
+
+    def b64(s: str) -> str:
+        return base64.b64encode(s.encode()).decode()
+
+    client = _FakeClient({"get-my-join-guild-info": {
+        "msgRspSortGuilds": [{
+            "uint64GuildId": "G123",
+            "guildUserInfo": {"uint32IsMember": 2},
+            "msgGuildInfo": {"bytesGuildName": b64("资源分享站"),
+                             "bytesGuildNumber": b64("pd123"),
+                             "bytesProfile": b64("各种资源"),
+                             "uint32MemberNum": 888},
+        }]}})
+    n = _run(Prospector(store, client).sync_joined())
+
+    assert n == 1
+    ch = store.get_channel("G123")
+    assert ch is not None and ch.joined is True
+    assert ch.name == "资源分享站", "base64 字段必须解码"
+    assert ch.member_count == 888
+
+
+def test_join_new_skips_already_joined(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="G1", name="已加入", joined=True))
+    store.upsert_channel(Channel(guild_id="G2", name="待加入", joined=False))
+    client = _FakeClient()
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=10))
+
+    assert (ok, bad) == (1, 0)
+    assert [c[1]["guild_id"] for c in client.calls] == ["G2"]
+    assert store.get_channel("G2").joined is True
+
+
+def test_join_new_respects_limit(store: Store) -> None:
+    for i in range(5):
+        store.upsert_channel(Channel(guild_id=f"G{i}", joined=False))
+    client = _FakeClient()
+    _run(Prospector(store, client).join_new(limit=2))
+    assert len(client.calls) == 2
+
+
+def test_join_new_counts_failures_without_raising(store: Store) -> None:
+    from qqdrive.core.errors import ChannelError
+
+    store.upsert_channel(Channel(guild_id="G1", name="要审批", joined=False))
+    client = _FakeClient({"join-guild": ChannelError("需要管理员审批")})
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=10))
+
+    assert (ok, bad) == (0, 1)
+    assert store.get_channel("G1").joined is False, "没加进去就不能标成已加入"
+
+
+def test_discover_counts_only_new(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="OLD", name="老的"))
+    client = _FakeClient({"search-guild-content": {"channels": [
+        {"guild_id": "OLD", "name": "老的"},
+        {"guild_id": "NEW", "name": "新的"},
+    ]}})
+    fresh = _run(Prospector(store, client).discover(("网盘资源分享",)))
+
+    assert [c.guild_id for c in fresh] == ["NEW"]
+
+
+def test_discover_survives_search_error(store: Store) -> None:
+    from qqdrive.core.errors import ChannelError
+
+    client = _FakeClient({"search-guild-content": ChannelError("搜索失败")})
+    assert _run(Prospector(store, client).discover(("x",))) == []
+
+
+def test_discover_does_not_unjoin_known_channels(store: Store) -> None:
+    """实测踩过：搜索结果默认 `joined=False`，upsert 会把已加入的**抹掉**（29→23）。
+
+    后果不是"少一行数据" —— 后面"采集新频道 / 挑投放目标"全都看不见它们，
+    表现出来就是"每天发新的频道"这条线莫名断掉。
+    """
+    store.upsert_channel(Channel(guild_id="G1", name="我们的频道", joined=True))
+    client = _FakeClient({"search-guild-content": {"channels": [
+        {"guild_id": "G1", "name": "我们的频道"},     # 搜索返回里没有 joined 信息
+        {"guild_id": "G2", "name": "新看到的"},
+    ]}})
+    _run(Prospector(store, client).discover(("x",)))
+
+    assert store.get_channel("G1").joined is True, "看到过 ≠ 没加入"
+    assert store.get_channel("G2").joined is False
+
+
+def test_reconcile_joined_is_the_only_way_back_to_zero(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="G1", joined=True))
+    store.upsert_channel(Channel(guild_id="G2", joined=True))
+
+    gone = store.reconcile_joined({"G1"})
+
+    assert gone == 1
+    assert store.get_channel("G1").joined is True
+    assert store.get_channel("G2").joined is False
+
+
+def test_sync_joined_reconciles_both_ways(store: Store) -> None:
+    import base64
+
+    store.upsert_channel(Channel(guild_id="LEFT", name="退了的", joined=True))
+    client = _FakeClient({"get-my-join-guild-info": {"msgRspSortGuilds": [{
+        "uint64GuildId": "STAY",
+        "msgGuildInfo": {"bytesGuildName": base64.b64encode("还在".encode()).decode()},
+    }]}})
+
+    _run(Prospector(store, client).sync_joined())
+
+    assert store.get_channel("STAY").joined is True
+    assert store.get_channel("LEFT").joined is False
+
+
+# --- targets 解析 ---
+
+def test_parse_targets() -> None:
+    got = parse_targets("1:2:甲,3:4,坏,5:6:乙")
+    assert [(t.guild_id, t.channel_id, t.name) for t in got] == [
+        ("1", "2", "甲"), ("3", "4", "3"), ("5", "6", "乙")]
+
+
+def test_parse_targets_empty() -> None:
+    assert parse_targets("") == []
+    assert parse_targets(",,:,") == []

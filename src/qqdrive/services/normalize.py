@@ -86,6 +86,29 @@ def normalize_channel_search(data: dict[str, Any]) -> list[Channel]:
     return out
 
 
+def normalize_my_guilds(data: dict[str, Any]) -> list[Channel]:
+    """归一化「我加入的频道」（`get-my-join-guild-info`）。
+
+    ⚠️ 字段**全是 base64**（`bytesGuildName` / `bytesGuildNumber` / `bytesProfile`），
+    不 decode 出来就是一串乱码。
+    """
+    out: list[Channel] = []
+    for it in data.get("msgRspSortGuilds") or []:
+        gid = str(it.get("uint64GuildId") or "")
+        if not gid:
+            continue
+        info = it.get("msgGuildInfo") or {}
+        out.append(Channel(
+            guild_id=gid,
+            name=decode_b64(info.get("bytesGuildName")),
+            profile=decode_b64(info.get("bytesProfile")),
+            member_count=int(info.get("uint32MemberNum") or 0),
+            guild_number=decode_b64(info.get("bytesGuildNumber")),
+            joined=True,
+        ))
+    return out
+
+
 def normalize_boards(data: dict[str, Any], guild_id: str) -> list[Board]:
     """归一化版块列表。兼容原始嵌套形状与 CLI 扁平形状。"""
     out: list[Board] = []

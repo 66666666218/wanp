@@ -121,6 +121,27 @@ CREATE TABLE IF NOT EXISTS publish_blocklist (
     PRIMARY KEY (guild_id, channel_id)
 );
 
+--: 「可发版块台账」—— **发成功过的版块**。
+--:
+--: 为什么需要它：`PUBLISH_ALLOWED_GUILDS` 是**静态**白名单（写在 .env 里），
+--: 新发现的频道进不来。而版块接口**不返回权限信息**，只能"撞一次记一次"。
+--: 于是把"撞成功"的那一次落库，daily 下次就能自动投到它 —— 这就是"每天发新的频道"。
+--:
+--: ⚠️ 它是**护栏的第二个来源，不是护栏的替代**：`PublishGuard` 仍然 fail-closed，
+--:    只是放行集合 = 环境白名单 ∪ 本表 state='ok' 的频道。没记录 = 不放行。
+CREATE TABLE IF NOT EXISTS publish_target (
+    guild_id    TEXT NOT NULL,
+    channel_id  TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL DEFAULT 'ok',   -- ok / retired
+    ok_count    INTEGER NOT NULL DEFAULT 0,
+    fail_count  INTEGER NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT '',
+    first_ok_at INTEGER NOT NULL DEFAULT 0,
+    last_ok_at  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, channel_id)
+);
+
 CREATE TABLE IF NOT EXISTS collect_run (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     guild_id        TEXT NOT NULL,
@@ -190,6 +211,14 @@ class Store:
     # --- channel ---
 
     def upsert_channel(self, ch: Channel) -> None:
+        """写入/更新频道。
+
+        ⚠️ **`joined` 只升不降**。实测踩过：`discover()` 会把搜索结果逐个 upsert，
+        而搜索出来的 `Channel` 默认 `joined=False` —— 于是**把我们已加入的频道
+        改回了"没加入"**（实测 29 → 23），后面"采集新频道 / 挑投放目标"全都
+        看不见它们。
+        **只看到过 ≠ 没加入**。要真正摘掉，走 `reconcile_joined()`（以云端列表为准）。
+        """
         with self.tx() as c:
             c.execute(
                 """INSERT INTO channel (guild_id,name,profile,member_count,guild_number,
@@ -198,11 +227,29 @@ class Store:
                    ON CONFLICT(guild_id) DO UPDATE SET
                      name=excluded.name, profile=excluded.profile,
                      member_count=excluded.member_count, guild_number=excluded.guild_number,
-                     share_url=excluded.share_url, joined=excluded.joined""",
+                     share_url=excluded.share_url,
+                     joined=CASE WHEN excluded.joined=1 THEN 1 ELSE channel.joined END""",
                 (ch.guild_id, ch.name, ch.profile, ch.member_count, ch.guild_number,
                  ch.share_url, int(ch.joined), int(ch.enabled), ch.last_collected_at,
                  ch.created_at),
             )
+
+    def reconcile_joined(self, joined_ids: set[str]) -> int:
+        """以「我加入的频道」云端列表为准，双向校正 `joined`。
+
+        返回被改成 0 的频道数（= 我们已经不在里面的）。
+        ⚠️ 这是**唯一**能把 `joined` 降回 0 的地方 —— 别的路径只升不降，
+        因为"没在搜索结果里看到"不等于"退出了"。
+        """
+        cur = self._conn.execute("SELECT guild_id FROM channel WHERE joined=1")
+        have = {str(r[0]) for r in cur}
+        gone = have - joined_ids
+        with self.tx() as c:
+            for gid in joined_ids:
+                c.execute("UPDATE channel SET joined=1 WHERE guild_id=?", (gid,))
+            for gid in gone:
+                c.execute("UPDATE channel SET joined=0 WHERE guild_id=?", (gid,))
+        return len(gone)
 
     def get_channel(self, guild_id: str) -> Channel | None:
         row = self._conn.execute(
@@ -432,6 +479,84 @@ class Store:
     def list_blocked(self) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM publish_blocklist ORDER BY blocked_at DESC")]
+
+    # --- publish_target（可发版块台账）---
+
+    def mark_target_ok(self, guild_id: str, channel_id: str, *,
+                       name: str = "", at: int | None = None) -> None:
+        """记下"这个版块**发成功过**"。
+
+        这就是"每天发新的频道"的来源：daily 每次发成功都登记一次，
+        下一轮的放行集合自动包含它 —— 不再需要手工往 `.env` 里加。
+        """
+        now = at or int(time.time())
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_target
+                     (guild_id,channel_id,name,state,ok_count,fail_count,
+                      first_ok_at,last_ok_at)
+                   VALUES (?,?,?,'ok',1,0,?,?)
+                   ON CONFLICT(guild_id,channel_id) DO UPDATE SET
+                     name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE name END,
+                     ok_count=ok_count+1, state='ok',
+                     first_ok_at=CASE WHEN first_ok_at=0 THEN excluded.first_ok_at
+                                      ELSE first_ok_at END,
+                     last_ok_at=excluded.last_ok_at""",
+                (guild_id, channel_id, name, now, now))
+
+    def mark_target_fail(self, guild_id: str, channel_id: str) -> None:
+        """记一次失败（不退役，失败有各种临时原因）。"""
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_target (guild_id,channel_id,fail_count)
+                   VALUES (?,?,1)
+                   ON CONFLICT(guild_id,channel_id) DO UPDATE SET
+                     fail_count=fail_count+1""", (guild_id, channel_id))
+
+    def retire_target(self, guild_id: str, channel_id: str, reason: str = "") -> None:
+        """把这个版块从自动投放里摘掉。
+
+        两种触发：存活率被数据判定为 0（帖子被删光），或人工下线。
+        **不删行** —— 留着才能回答"当初为什么把它摘了"。
+        """
+        with self.tx() as c:
+            c.execute(
+                """INSERT INTO publish_target (guild_id,channel_id,state,note)
+                   VALUES (?,?,'retired',?)
+                   ON CONFLICT(guild_id,channel_id) DO UPDATE SET
+                     state='retired', note=excluded.note""",
+                (guild_id, channel_id, reason[:200]))
+
+    def allowed_guild_ids(self) -> set[str]:
+        """台账里"还有可发版块"的频道 —— 并入发布白名单。
+
+        ⚠️ 只看 `state='ok'`。已退役的频道不再放行（否则退役就没意义了）。
+        """
+        rows = self._conn.execute(
+            "SELECT DISTINCT guild_id FROM publish_target WHERE state='ok'").fetchall()
+        return {str(r[0]) for r in rows}
+
+    def list_targets(self, *, state: str | None = None) -> list[dict]:
+        sql = "SELECT * FROM publish_target"
+        args: list[Any] = []
+        if state:
+            sql += " WHERE state=?"
+            args.append(state)
+        sql += " ORDER BY last_ok_at DESC"
+        return [dict(r) for r in self._conn.execute(sql, args)]
+
+    def dead_targets(self, *, min_posts: int = 3, max_alive: int = 0) -> list[dict]:
+        """存活率归零的目标 —— 该退役了。
+
+        ⚠️ **样本不够不动手**（`min_posts`）：2 条帖子全被删也可能只是运气，
+        拿它下架一个频道是过拟合。实测踩过 —— 「二次元动漫资源库」6 条全删
+        才是可信信号，「全网影视」5 条全留则说明该留。
+        """
+        out = []
+        for r in self.survival_report():
+            if r["total"] >= min_posts and r["alive"] <= max_alive:
+                out.append(r)
+        return out
 
     # --- collect_run ---
 

@@ -1,0 +1,187 @@
+"""投放编排 + 存活巡检（可复用服务）。
+
+原先这两段写死在 `cli._rollout` / `cli._check_alive` 里。`daily` 也要用，
+照抄一遍意味着**以后改投放纪律要改两处** —— 两处迟早会分叉。
+这里抽出来，CLI 与 daily 共用同一份。
+
+三个函数：
+
+    rollout()            成批投放（选材 → 拟稿 → 发 → 记台账）
+    check_alive()        巡检已发帖子的存活率（**唯一拿得到的真实反馈**）
+    retire_dead_targets() 把存活率归零的目标从自动投放里摘掉
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from qqdrive.core.errors import QQDriveError
+from qqdrive.services.composer import compose
+from qqdrive.services.source import SourceError, make_source
+
+LogFn = Callable[[str], None]
+
+#: 巡检已发帖时的间隔（秒）—— 读接口 0.4 QPS 是可持续的，2 秒很宽裕。
+ALIVE_GAP = 2.0
+
+
+@dataclass(slots=True)
+class Target:
+    """一个投放目标。"""
+
+    name: str
+    guild_id: str
+    channel_id: str
+
+
+@dataclass(slots=True)
+class RolloutStats:
+    """一次成批投放的结果。"""
+
+    ok: int = 0
+    dup: int = 0
+    blocked: int = 0
+    fail: int = 0
+    pool: int = 0
+    targets: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
+                "fail": self.fail, "pool": self.pool, "targets": self.targets}
+
+
+async def rollout(app: Any, targets: list[Target], *, per: int = 3,
+                  style: str = "minimal", pan: str = "quark",
+                  dry_run: bool = False, allow_adult: bool = False,
+                  log: LogFn | None = None) -> RolloutStats:
+    """对一批目标成批投放。
+
+    逐目标推进，每个目标最多成功 `per` 条；去重 / 黑名单 / 熔断 / 配额
+    都由 `Publisher` 负责，本函数只负责"换下一个资源 / 换下一个目标"的编排。
+    """
+    log = log or (lambda _m: None)
+    stats = RolloutStats(targets=len(targets))
+    if not targets:
+        return stats
+
+    # ⚠️ 备选池的余量是 **+5 条**而不是早期的 **×3**：
+    #    现在每个名额都要付一次**真实的写操作**（夸克=转存、迅雷=建分享），
+    #    ×3 等于为用不上的素材白白转存/建链一堆。
+    want = per * len(targets) + 5
+    log(f"[准备] {len(targets)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
+    src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult)
+    pool = src.pool(want, log=log)
+    stats.pool = len(pool)
+    log(f"[准备] 备选池 {len(pool)} 条")
+    if not pool:
+        log("[中止] 没有可用素材")
+        return stats
+
+    gap = app.config.publish.gap_seconds
+    pi = 0
+    for t in targets:
+        log(f"--- {t.name} ({t.guild_id}/{t.channel_id}) ---")
+        got = 0
+        while got < per and pi < len(pool):
+            r = pool[pi]
+            draft = compose(r.name, r.share_url, r.passcode, style=style,
+                            specs=r.specs, status=r.status)
+            res = await app.publisher.publish(t.guild_id, t.channel_id, draft,
+                                              dry_run=dry_run)
+            if res.ok:
+                got += 1
+                stats.ok += 1
+                log(f"   ✅ {draft.title[:26]}  → {res.feed_id or '-'}")
+                pi += 1
+            elif res.duplicated:
+                stats.dup += 1
+                pi += 1                      # 换下一个资源
+                continue
+            elif res.blocked:
+                stats.blocked += 1
+                log(f"   ⛔ {res.error[:60]}")
+                break                        # 整个目标不可发，换下一个目标
+            else:
+                stats.fail += 1
+                log(f"   ❌ {draft.title[:22]}  {res.error[:52]}")
+                if app.publisher.tripped(t.guild_id, t.channel_id):
+                    log("   [熔断] 该目标连续失败达上限，跳过")
+                    break
+                pi += 1                      # 失败不算"已发"，换下一个资源
+            await asyncio.sleep(gap)
+        log("")
+    return stats
+
+
+async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
+                      log: LogFn | None = None) -> dict[str, int]:
+    """巡检已发帖子的存活率。
+
+    **这是本项目唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
+    但"帖子还在不在"可以查。它能回答：哪个频道愿意留我们的帖。
+    """
+    log = log or (lambda _m: None)
+    recs = app.store.list_published(limit=limit)
+    log(f"[巡检] {len(recs)} 条已发帖记录")
+    stat: collections.Counter[str] = collections.Counter()
+    for i, r in enumerate(recs, 1):
+        gid, ch = r["guild_id"], r["channel_id"]
+        fid = r.get("feed_id") or ""
+        name = r.get("resource_name") or ""
+        if not fid:
+            stat["(无 feed_id，跳过)"] += 1
+            continue
+        alive = True
+        try:
+            await app.client.call("get-feed-detail", {"feed_id": fid, "guild_id": gid})
+            stat["存活"] += 1
+        except QQDriveError:
+            alive = False
+            stat["已删"] += 1
+        app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
+                                  resource_name=name, alive=alive)
+        if i % 10 == 0:
+            log(f"   …{i}/{len(recs)}")
+        await asyncio.sleep(gap)
+    log(f"[巡检完成] {dict(stat)}")
+    return dict(stat)
+
+
+def retire_dead_targets(app: Any, *, min_posts: int = 3, max_alive: int = 0,
+                        log: LogFn | None = None) -> list[dict]:
+    """把存活率归零的目标从自动投放里摘掉。
+
+    ⚠️ **样本不够不动手**（`min_posts`）：2 条帖子全被删也可能只是运气，
+    拿它下架一个频道是过拟合。实测「二次元动漫资源库」6 条全删才是可信信号。
+
+    ⚠️ 退役**不是删除** —— 台账里留 `state='retired'` 与原因，
+    以后能回答"当初为什么把它摘了"。
+    """
+    log = log or (lambda _m: None)
+    dead = app.store.dead_targets(min_posts=min_posts, max_alive=max_alive)
+    for d in dead:
+        reason = f"存活率 0%（{d['alive']}/{d['total']}）"
+        app.store.retire_target(d["guild_id"], d["channel_id"], reason)
+        log(f"   [退役] {d['guild_id']}/{d['channel_id']}  {reason}")
+    if not dead:
+        log("   （没有需要退役的目标）")
+    return dead
+
+
+def parse_targets(spec: str) -> list[Target]:
+    """`guild_id:channel_id[:名称],...` → `[Target]`。"""
+    out: list[Target] = []
+    for item in (spec or "").split(","):
+        parts = item.strip().split(":")
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            continue
+        out.append(Target(name=parts[2] if len(parts) > 2 else parts[0],
+                          guild_id=parts[0], channel_id=parts[1]))
+    return out
+
+
+__all__ = ["Target", "RolloutStats", "rollout", "check_alive",
+           "retire_dead_targets", "parse_targets", "SourceError"]

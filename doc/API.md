@@ -34,9 +34,13 @@
   - [4.4 素材源（发布选材）](#44-素材源发布选材)
   - [4.5 成人内容过滤（默认开启，只挡硬性标记）](#45-成人内容过滤默认开启只挡硬性标记)
   - [4.6 简介是硬要求](#46-简介是硬要求)
-- [五、（Phase 2）PanSou 对接](#五phase-2pansou-对接)
-- [六、错误码](#六错误码)
-- [七、变更记录](#七变更记录)
+- [五、每日运营编排（CLI）](#五每日运营编排cli)
+  - [5.1 命令](#51-命令)
+  - [5.2 publish_target 台账（"每天发新的频道"的机制）](#52-publish_target-台账每天发新的频道的机制)
+  - [5.3 计划任务](#53-计划任务)
+- [六、（Phase 2）PanSou 对接](#六phase-2pansou-对接)
+- [七、错误码](#七错误码)
+- [八、变更记录](#八变更记录)
 
 ---
 
@@ -685,7 +689,95 @@ captcha 过期后 `_intro_file_ids` 会**吞掉异常返回空表**，上层看�
 
 ---
 
-## 五、（Phase 2）PanSou 对接
+## 五、每日运营编排（CLI）
+
+> 变更点 v0.4（2026-10-12）：新增 `daily` 命令与 `publish_target` 台账。
+> 需求方口径：「每天发新的频道，每天需要获取新鲜的血液来维持运转」。
+> **本仓没有 REST 服务，编排的唯一对外接口就是这条 CLI 命令。**
+
+### 5.1 命令
+
+```
+python -m qqdrive daily [--stages retire,sync,discover,join,boards,collect,resolve,rollout,alive]
+                        [--pan quark|xunlei] [--style ...]
+                        [--targets N] [--per N] [--dry-run]
+```
+
+| 阶段 | 做什么 | 性质 | 上限（`DailyConfig`） |
+| --- | --- | --- | --- |
+| `retire` | 存活率归零的目标摘掉 | 写（本地） | `DAILY_RETIRE_MIN_POSTS=3` |
+| `sync` | 拉「我加入的频道」，**双向**校正 | 读 | — |
+| `discover` | 按关键词搜频道并登记 | 读 | `DAILY_KEYWORDS` |
+| `join` | 对未加入的频道 `join-guild` | **写·外部可见** | `DAILY_JOIN_LIMIT=10` |
+| `boards` | 拉版块列表落库 | 读 | — |
+| `collect` | 采新频道帖子（含评论口令） | 读 | `DAILY_COLLECT_LIMIT=8` |
+| `resolve` | 口令 → 分享链 | 读（本地签名服务） | `DAILY_RESOLVE_LIMIT=300` |
+| `rollout` | 按台账排序投放 | **写·外部可见** | `DAILY_ROLLOUT_TARGETS=15` |
+| `alive` | 存活率回收 | 读 | `DAILY_ALIVE_LIMIT=200` |
+
+**响应示例**（stdout 是 JSON，stderr 是过程日志）：
+
+```json
+{
+  "started_at": 1791782640, "finished_at": 1791782977,
+  "retired": 1, "joined_known": 29, "discovered": 9, "joined": 0,
+  "join_failed": 0, "boards": 176, "collected": 1, "feeds_new": 34,
+  "resolved": {"processed": 300, "ok": 285, "env_error": 15, "...": "..."},
+  "rollout":  {"ok": 3, "dup": 0, "blocked": 0, "fail": 0, "pool": 8, "targets": 3},
+  "alive":    {"存活": 51, "已删": 6},
+  "errors": []
+}
+```
+
+退出码：`0` 无阶段出错，`1` 有阶段出错（`errors` 非空）。
+
+⚠️ **阶段之间互不阻塞** —— 任何一个阶段抛异常都只记进 `errors`，后面的照跑。
+一次搜索失败不该让今天一条都不发；但失败**必须出现在 `errors` 和日报里**。
+
+⚠️ **`--dry-run` 只跳过 `join` 与 `rollout`**（两个外部可见的写操作），
+`collect` / `resolve` 照跑 —— 它们才有血液产出。
+
+### 5.2 `publish_target` 台账（"每天发新的频道"的机制）
+
+```sql
+publish_target(guild_id, channel_id, name, state, ok_count,
+               fail_count, note, first_ok_at, last_ok_at)
+```
+
+| 动作 | 方法 | 效果 |
+| --- | --- | --- |
+| 发成功一次 | `Store.mark_target_ok()` | `state='ok'`，进入下一步的白名单 |
+| 存活率归零 | `Store.retire_target()` | `state='retired'`，**退出**白名单（不删行） |
+
+发布白名单 = `PUBLISH_ALLOWED_GUILDS` **∪** `publish_target.state='ok'` 的频道
+（见 `app.build_app`）。
+
+⚠️ 护栏本身**仍然 fail-closed**（空集合 = 拒绝一切），台账只是**第二个来源**。
+这条设计的关键：新频道发成功一次就自动进了下一轮，**不需要人去改 `.env`**。
+
+⚠️ **`Store.upsert_channel` 的 `joined` 只升不降**。实测踩过：
+`discover()` 把搜索结果逐个 upsert，而搜索返回的 `Channel` 默认 `joined=False`，
+于是**把我们已加入的频道改回了"没加入"**（29 → 23），
+后面"采集新频道 / 挑投放目标"全都看不见它们。
+要真正降回 0 只有一条路：`Store.reconcile_joined()`，以云端列表为准双向校正。
+
+### 5.3 计划任务
+
+```
+tools/install-daily-task.ps1            注册（默认每天 09:00 / 21:00）
+tools/install-daily-task.ps1 -Uninstall 注销
+tools/daily.bat                         执行入口（参数原样透传，可手工调试）
+```
+
+⚠️ `daily.bat` 必须 **纯 ASCII + CRLF + 注释里无落单 `)`**；
+`install-daily-task.ps1` 必须 **UTF-8 with BOM**。
+两条都是实测踩出来的（cmd 按 OEM 代码页解析 `.bat`，PS 5.1 按 ANSI 读无 BOM 的 `.ps1`）。
+
+详见 `doc/每日运营.md`。
+
+---
+
+## 六、（Phase 2）PanSou 对接
 
 用于扩充资源来源。接口同 v0.1：
 
@@ -699,7 +791,7 @@ captcha 过期后 `_intro_file_ids` 会**吞掉异常返回空表**，上层看�
 
 ---
 
-## 六、错误码
+## 七、错误码
 
 ### 5.1 本系统错误码
 
@@ -730,10 +822,11 @@ captcha 过期后 `_intro_file_ids` 会**吞掉异常返回空表**，上层看�
 
 ---
 
-## 七、变更记录
+## 八、变更记录
 
 | 版本 | 日期 | 变更点 |
 | --- | --- | --- |
+| v0.4.0 | 2026-10-12 | **新增每日运营编排**（第五节）：`daily` 命令九个阶段；<br>新增 `publish_target` 台账 —— 发成功一次即进入下一轮白名单，**新频道自动纳入投放**；<br>存活率归零自动退役（样本 <3 条不动手，防过拟合）；<br>新增 Windows 计划任务（`tools/daily.bat` + `install-daily-task.ps1`）；<br>新增 `services/{daily,prospector,rollout}.py`；修 `upsert_channel` 的 `joined` 被搜索结果降级 |
 | v0.3.0 | 2026-10-12 | **新增迅雷网盘通道**（第四节）：`xunlei verify/list/share` 三条命令；<br>复用 `D:\code\redian` 的 `xunlei_transfer`（`refresh_token` 兑一次就轮换，不能自己存一份）；<br>**简介口径**：复制进素材目录再分享目录，失败回退为并进清单，已存在则跳过（幂等） |
 | v0.2.0 | 2026-10-11 | **通道切换**：废弃 QQ 开放平台机器人接口，改为腾讯频道 CLI / MCP 网关；<br>新增「读接口清单 / 写接口清单 / MCP 协议 / CLI 降级通道」；<br>新增采集、分析、Agent、资源链接等本系统接口；<br>新增 `42900`、`50201` 错误码与频道 retCode 表 |
 | v0.1.0 | 2026-10-10 | 初稿：本系统 REST 接口、QQ 开放平台发帖/发消息对接、PanSou 对接 |

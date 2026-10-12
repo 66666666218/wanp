@@ -254,121 +254,74 @@ async def _rollout(targets: str, per: int, style: str, dry_run: bool,
                    pan: str = "quark", allow_adult: bool = False) -> int:
     """对多个外部频道成批投放。
 
-    targets 格式：`guild_id:channel_id:名称,guild_id:channel_id:名称`
+    targets 格式：`guild_id:channel_id[:名称],guild_id:channel_id[:名称]`
 
-    逐目标推进，每个目标最多成功 `per` 条；由 Publisher 负责
-    去重 / 黑名单 / 熔断 / 配额，本函数只负责"换下一个资源"的编排。
+    编排本体在 `services/rollout.py`（daily 用的是同一份，别在这里加逻辑）。
     """
-    from qqdrive.services.composer import compose
-    from qqdrive.services.source import SourceError, make_source
+    from qqdrive.services.rollout import parse_targets, rollout
 
-    parsed = []
-    for item in targets.split(","):
-        parts = item.strip().split(":")
-        if len(parts) < 2:
-            _err(f"[跳过] 目标格式不对: {item!r}（应为 guild_id:channel_id[:名称]）")
-            continue
-        parsed.append((parts[2] if len(parts) > 2 else parts[0], parts[0], parts[1]))
+    parsed = parse_targets(targets)
     if not parsed:
-        _err("[失败] 没有有效目标")
+        _err("[失败] 没有有效目标（应为 guild_id:channel_id[:名称]）")
         return 2
 
     app = build_app(need_sign_service=False)
-    # ⚠️ 备选池的余量是 **+5 条**而不是早期的 **×3**：
-    #    现在每个名额都要付一次**真实的写操作**（夸克=转存、迅雷=建分享），
-    #    ×3 等于为用不上的素材白白转存/建链一堆。
-    want = per * len(parsed) + 5
-    _err(f"[准备] {len(parsed)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
     try:
-        src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult)
-        try:
-            pool = src.pool(want, log=_err)
-        except SourceError as exc:
-            _err(f"[失败] {exc}")
-            return 1
-        _err(f"[准备] 备选池 {len(pool)} 条")
-        if not pool:
-            return 1
-
-        total = {"ok": 0, "dup": 0, "blocked": 0, "fail": 0}
-        pi = 0
-        for name, gid, ch in parsed:
-            _err(f"--- {name} ({gid}/{ch}) ---")
-            got = 0
-            while got < per and pi < len(pool):
-                r = pool[pi]
-                d = compose(r.name, r.share_url, r.passcode, style=style,
-                            specs=r.specs, status=r.status)
-                res = await app.publisher.publish(gid, ch, d, dry_run=dry_run)
-                if res.ok:
-                    got += 1
-                    total["ok"] += 1
-                    _err(f"   ✅ {d.title[:26]}  → {res.feed_id or '-'}")
-                    pi += 1
-                elif res.duplicated:
-                    total["dup"] += 1
-                    pi += 1                     # 换下一个资源
-                    continue
-                elif res.blocked:
-                    total["blocked"] += 1
-                    _err(f"   ⛔ {res.error[:60]}")
-                    break                       # 整个目标不可发，换下一个目标
-                else:
-                    total["fail"] += 1
-                    _err(f"   ❌ {d.title[:22]}  {res.error[:52]}")
-                    if app.publisher.tripped(gid, ch):
-                        _err("   [熔断] 该目标连续失败达上限，跳过")
-                        break
-                    # 失败不算"已发"，换下一个资源继续试
-                    pi += 1
-                await asyncio.sleep(app.config.publish.gap_seconds)
-            _err("")
+        stats = await rollout(app, parsed, per=per, style=style, pan=pan,
+                              dry_run=dry_run, allow_adult=allow_adult, log=_err)
     finally:
         await app.client.aclose()
         app.store.close()
-    _err(f"[完成] {json.dumps(total, ensure_ascii=False)}"
+    _err(f"[完成] {json.dumps(stats.as_dict(), ensure_ascii=False)}"
          f"{'  (dry-run)' if dry_run else ''}")
     return 0
+
+
+async def _daily(stages: str, dry_run: bool, pan: str, style: str,
+                 targets: int, per: int) -> int:
+    """每日运营一轮：纳新 → 采集 → 解析 → 投放 → 巡检。
+
+    编排本体在 `services/daily.py`（`--stages` 可只跑其中几步）。
+    """
+    from qqdrive.services.daily import DailyRunner, write_report
+
+    picked = {s.strip() for s in stages.split(",") if s.strip()} or None
+    app = build_app(need_sign_service=True)
+    runner = DailyRunner(app, dry_run=dry_run, log=_err, pan=pan, style=style,
+                         rollout_targets=targets, rollout_per=per)
+    try:
+        rep = await runner.run(stages=picked)
+    finally:
+        await app.client.aclose()
+        app.store.close()
+
+    path = write_report(rep, app.config.daily.report_dir)
+    _out(rep.as_dict())
+    _err(f"[日报] {path}")
+    return 1 if rep.errors else 0
 
 
 async def _check_alive(limit: int) -> int:
     """巡检已发帖子的存活率。
 
-    这是本项目**唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
+    **这是本项目唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
     但"帖子还在不在"可以查。它能回答：哪个频道愿意留我们的帖。
+
+    编排本体在 `services/rollout.py`。
     """
-    import collections
+    from qqdrive.services.rollout import check_alive
+
     app = build_app(need_sign_service=False)
     try:
-        recs = app.store.list_published(limit=limit)
-        _err(f"[巡检] {len(recs)} 条已发帖记录")
-        stat = collections.Counter()
-        for i, r in enumerate(recs, 1):
-            gid, ch = r["guild_id"], r["channel_id"]
-            fid = r.get("feed_id") or ""
-            name = r.get("resource_name") or ""
-            if not fid:
-                stat["(无 feed_id，跳过)"] += 1
-                continue
-            alive = True
-            try:
-                await app.client.call("get-feed-detail", {"feed_id": fid, "guild_id": gid})
-                stat["存活"] += 1
-            except QQDriveError:
-                alive = False
-                stat[f"已删·{gid}"] += 1
-            app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
-                                      resource_name=name, alive=alive)
-            if i % 10 == 0:
-                _err(f"   …{i}/{len(recs)}")
-            await asyncio.sleep(2.0)
-        _err(f"[巡检完成] {dict(stat)}")
+        await check_alive(app, limit=limit, log=_err)
         _err("=== 按频道存活率 ===")
         for x in app.store.survival_report():
             _err("   %s / %s : %d/%d 存活 (%.0f%%)" % (
-                x["guild_id"], x["channel_id"], x["alive"], x["total"], x["rate"]*100))
+                x["guild_id"], x["channel_id"], x["alive"], x["total"],
+                x["rate"] * 100))
     finally:
-        await app.client.aclose(); app.store.close()
+        await app.client.aclose()
+        app.store.close()
     return 0
 
 
@@ -665,6 +618,20 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("check-alive", help="巡检已发帖子的存活率（唯一真实反馈）")
     s.add_argument("--limit", type=int, default=200)
 
+    s = sub.add_parser("daily", help="每日运营一轮：纳新→采集→解析→投放→巡检")
+    s.add_argument("--stages", default="",
+                   help="只跑指定阶段（逗号分隔）：retire,sync,discover,join,boards,"
+                        "collect,resolve,rollout,alive；留空=全跑")
+    s.add_argument("--pan", default="", choices=("", "quark", "xunlei"),
+                   help="素材源，留空取 DAILY_PAN")
+    s.add_argument("--style", default="",
+                   choices=("", "minimal", "guide", "spec", "full", "category", "status"),
+                   help="拟稿形式，留空取 DAILY_STYLE")
+    s.add_argument("--targets", type=int, default=0, help="本轮最多投几个目标")
+    s.add_argument("--per", type=int, default=0, help="每个目标发几条")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只演练：不 join、不发布（采集/解析照跑）")
+
     s = sub.add_parser("xunlei", help="迅雷渠道（复用 redian 实现）")
     s.add_argument("action", choices=("verify", "list", "share"),
                    help="verify=连通性+配额；list=列出盘里可发的素材；share=按资源名建我方分享链")
@@ -724,6 +691,9 @@ def main(argv: list[str] | None = None) -> int:
                                     a.allow_adult))
     if a.cmd == "check-alive":
         return asyncio.run(_check_alive(a.limit))
+    if a.cmd == "daily":
+        return asyncio.run(_daily(a.stages, a.dry_run, a.pan, a.style,
+                                  a.targets, a.per))
     if a.cmd == "xunlei":
         return _xunlei(a.action, a.name, a.limit, a.no_intro)
     if a.cmd == "match":

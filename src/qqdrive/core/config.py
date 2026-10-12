@@ -66,6 +66,15 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    """逗号分隔的列表。**留空 = 用默认值**（不是"空列表"）——
+    配置里写了 `DAILY_KEYWORDS=` 时，想要的是"没改"，不是"什么都不搜"。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    return tuple(x.strip() for x in raw.split(",") if x.strip())
+
+
 @dataclass(frozen=True, slots=True)
 class ChannelConfig:
     """通道层配置。"""
@@ -212,6 +221,54 @@ class QuarkConfig:
         return bool(self.cookie)
 
 
+#: 默认搜索关键词 —— 找"像我们一样在发网盘资源"的频道。
+#:
+#: 实测口径：关键词要**贴着频道简介的写法**。搜索走的是 `search-guild-content`
+#: 的 channel scope，命中靠名字/简介匹配，写"网盘资源分享"比写"资源"精准得多。
+DEFAULT_DAILY_KEYWORDS = (
+    "网盘资源分享",
+    "夸克网盘",
+    "资源分享",
+    "影视资源",
+    "短剧资源",
+    "动漫资源",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DailyConfig:
+    """每日运营编排的配置。
+
+    ⚠️ **每个阶段都有上限**，没有"跑完为止"的开关。理由是这些阶段大半是
+    **写操作**（join / 发布）：一天涌进几十个频道、发几百条帖，
+    比慢一点更容易被平台和频道主注意到。
+    """
+
+    keywords: tuple[str, ...] = field(
+        default_factory=lambda: _env_list("DAILY_KEYWORDS", DEFAULT_DAILY_KEYWORDS))
+    #: 一天最多加入几个新频道（写操作，必须有上限）
+    join_limit: int = field(default_factory=lambda: _env_int("DAILY_JOIN_LIMIT", 10))
+    #: 一天最多采集几个新频道
+    collect_limit: int = field(default_factory=lambda: _env_int("DAILY_COLLECT_LIMIT", 8))
+    collect_pages: int = field(default_factory=lambda: _env_int("DAILY_COLLECT_PAGES", 2))
+    #: 一轮最多解析多少条口令（签名服务是本地进程，配额另算）
+    resolve_limit: int = field(default_factory=lambda: _env_int("DAILY_RESOLVE_LIMIT", 300))
+    #: 一轮最多投几个目标
+    rollout_targets: int = field(default_factory=lambda: _env_int("DAILY_ROLLOUT_TARGETS", 15))
+    #: 每个目标发几条
+    rollout_per: int = field(default_factory=lambda: _env_int("DAILY_ROLLOUT_PER", 2))
+    #: 存活率归零但**样本不足**时不退役（防过拟合）
+    retire_min_posts: int = field(default_factory=lambda: _env_int("DAILY_RETIRE_MIN_POSTS", 3))
+    #: 巡检最多查多少条已发帖
+    alive_limit: int = field(default_factory=lambda: _env_int("DAILY_ALIVE_LIMIT", 200))
+    #: 素材源（quark / xunlei）
+    pan: str = field(default_factory=lambda: _env_str("DAILY_PAN", "quark"))
+    #: 拟稿形式
+    style: str = field(default_factory=lambda: _env_str("DAILY_STYLE", "minimal"))
+    #: 日报落盘目录
+    report_dir: str = field(default_factory=lambda: _env_str("DAILY_REPORT_DIR", "data/daily"))
+
+
 @dataclass(frozen=True, slots=True)
 class AppConfig:
     channel: ChannelConfig = field(default_factory=ChannelConfig)
@@ -220,6 +277,7 @@ class AppConfig:
     sign: SignConfig = field(default_factory=SignConfig)
     quark: QuarkConfig = field(default_factory=QuarkConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
+    daily: DailyConfig = field(default_factory=DailyConfig)
 
 
 def load_config(*, dotenv_path: str | Path = ".env") -> AppConfig:

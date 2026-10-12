@@ -1,0 +1,315 @@
+"""每日运营编排：把"血液"从别人频道搬进我们的盘，再把我们的帖子铺出去。
+
+## 为什么要有它
+
+需求方口径（2026-10-12）：
+
+> 「每天发新的频道，每天需要获取新鲜的血液来维持运转」
+
+存量是**会耗尽的**：迅雷盘里现成素材 44 条、夸克已解析链 143 条，
+按每天几十条的量三两天就见底。真正源源不断的入口是**新频道里的口令** ——
+采集 → 解析 → 转存 → 换成我方链 → 投放，这条线不断，才有得发。
+
+## 八个阶段
+
+| 阶段 | 动作 | 性质 |
+| --- | --- | --- |
+| ① 退役 | 存活率归零的目标从自动投放里摘掉 | 写（本地库） |
+| ② 校正 | 拉"我加入的频道"，修正本地标记 | 读 |
+| ③ 纳新 | 按关键词搜频道并登记 | 读 |
+| ④ 入群 | 对未加入的频道执行 join | **写（外部可见）** |
+| ⑤ 版块 | 拉版块列表落库 | 读 |
+| ⑥ 采集 | 采新频道帖子（评论里常藏口令） | 读 |
+| ⑦ 解析 | 口令 → 分享链 | 读（本地签名服务） |
+| ⑧ 投放 | 按台账排序 rollout | **写（外部可见）** |
+| ⑨ 巡检 | 存活率回收，供明日退役用 | 读 |
+
+⚠️ **阶段之间互不阻塞**：任何一个阶段炸了，后面的照跑。
+一次搜索失败不该让今天一条都不发 —— 但失败必须**出现在日报里**，
+不能悄悄跳过（本仓母题）。
+
+⚠️ **每个阶段都有上限**（见 `DailyConfig`）。④⑧ 是外部可见的写操作，
+"一天涌进几十个频道"比"一天一个"可疑得多。
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from qqdrive.core.errors import QQDriveError
+from qqdrive.services.prospector import Prospector
+from qqdrive.services.rollout import (
+    Target,
+    check_alive,
+    retire_dead_targets,
+    rollout,
+)
+
+LogFn = Callable[[str], None]
+
+
+@dataclass(slots=True)
+class DailyReport:
+    """一天一轮的量化记录。"""
+
+    started_at: int = field(default_factory=lambda: int(time.time()))
+    finished_at: int = 0
+    retired: int = 0
+    joined_known: int = 0
+    discovered: int = 0
+    joined: int = 0
+    join_failed: int = 0
+    boards: int = 0
+    collected: int = 0
+    feeds_new: int = 0
+    resolved: dict[str, Any] = field(default_factory=dict)
+    rollout: dict[str, Any] = field(default_factory=dict)
+    alive: dict[str, Any] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"started_at": self.started_at, "finished_at": self.finished_at,
+                "retired": self.retired, "joined_known": self.joined_known,
+                "discovered": self.discovered, "joined": self.joined,
+                "join_failed": self.join_failed, "boards": self.boards,
+                "collected": self.collected, "feeds_new": self.feeds_new,
+                "resolved": self.resolved, "rollout": self.rollout,
+                "alive": self.alive, "errors": self.errors}
+
+    def render_markdown(self) -> str:
+        """日报正文（落盘，供第二天对照）。"""
+        t0 = time.strftime("%Y-%m-%d %H:%M", time.localtime(self.started_at))
+        t1 = time.strftime("%H:%M", time.localtime(self.finished_at or self.started_at))
+        lines = [
+            f"# 每日运营日报 {time.strftime('%Y-%m-%d', time.localtime(self.started_at))}",
+            "",
+            f"运行窗口：{t0} → {t1}",
+            "",
+            "## 纳新",
+            "",
+            f"- 云端报告已加入：**{self.joined_known}** 个频道",
+            f"- 新发现并登记：**{self.discovered}** 个",
+            f"- 本轮加入：**{self.joined}** 个（失败 {self.join_failed}）",
+            f"- 版块落库：**{self.boards}** 条",
+            "",
+            "## 采血",
+            "",
+            f"- 采集频道：{self.collected} 个，新帖 {self.feeds_new} 条",
+            f"- 口令解析：`{self.resolved}`",
+            "",
+            "## 投放",
+            "",
+            f"- `{self.rollout}`",
+            "",
+            "## 存活巡检",
+            "",
+            f"- `{self.alive}`",
+            f"- 本轮退役目标：{self.retired} 个",
+            "",
+        ]
+        if self.errors:
+            lines += ["## ⚠️ 出错（这些阶段没能完成）", ""]
+            lines += [f"- {e}" for e in self.errors]
+            lines.append("")
+        return "\n".join(lines)
+
+
+class DailyRunner:
+    """每日一轮的编排器。"""
+
+    def __init__(self, app: Any, *, dry_run: bool = False,
+                 log: LogFn | None = None, pan: str = "", style: str = "",
+                 rollout_targets: int = 0, rollout_per: int = 0) -> None:
+        self._app = app
+        self._cfg = app.config.daily
+        self._dry = dry_run
+        self._log: LogFn = log or (lambda _m: None)
+        # 命令行覆盖（配置是 frozen dataclass，不能就地改）
+        self._pan = pan or self._cfg.pan
+        self._style = style or self._cfg.style
+        self._target_limit = rollout_targets or self._cfg.rollout_targets
+        self._per = rollout_per or self._cfg.rollout_per
+        self.report = DailyReport()
+
+    # --- 阶段包装 ---
+
+    async def _stage(self, name: str, fn: Callable[[], Any]) -> Any:
+        """跑一个阶段；炸了记进日报，**不打断后面的阶段**。"""
+        self._log(f"=== [{name}] ===")
+        try:
+            return await fn()
+        except Exception as exc:  # noqa: BLE001 - 一个阶段不该拖垮一整天
+            msg = f"{name}: {type(exc).__name__}: {exc}"
+            self._log(f"   ⛔ {msg}")
+            self.report.errors.append(msg)
+            return None
+
+    # --- 编排 ---
+
+    async def run(self, *, stages: set[str] | None = None) -> DailyReport:
+        """跑一轮。
+
+        Args:
+            stages: 只跑指定阶段（名字见下）。None = 全跑。
+                用在"今天只想补一次解析"这种场景。
+        """
+        want = stages or {"retire", "sync", "discover", "join", "boards",
+                          "collect", "resolve", "rollout", "alive"}
+        prosp = Prospector(self._app.store, self._app.client)
+
+        if "retire" in want:
+            await self._stage("退役", self._retire)
+        if "sync" in want:
+            await self._stage("校正已加入", self._sync)
+        if "discover" in want:
+            await self._stage("纳新", lambda: self._discover(prosp))
+        if "join" in want:
+            await self._stage("入群", lambda: self._join(prosp))
+        if "boards" in want:
+            await self._stage("版块", lambda: self._boards(prosp))
+        if "collect" in want:
+            await self._stage("采集", self._collect)
+        if "resolve" in want:
+            await self._stage("解析口令", self._resolve)
+        if "rollout" in want:
+            await self._stage("投放", self._rollout)
+        if "alive" in want:
+            await self._stage("存活巡检", self._alive)
+
+        self.report.finished_at = int(time.time())
+        self._log(f"[完成] {self.report.as_dict()}")
+        return self.report
+
+    # --- 各阶段 ---
+
+    async def _retire(self) -> None:
+        dead = retire_dead_targets(self._app, min_posts=self._cfg.retire_min_posts,
+                                   log=self._log)
+        self.report.retired = len(dead)
+
+    async def _sync(self) -> None:
+        n = await Prospector(self._app.store, self._app.client).sync_joined(log=self._log)
+        self.report.joined_known = n
+
+    async def _discover(self, prosp: Prospector) -> None:
+        fresh = await prosp.discover(self._cfg.keywords, log=self._log)
+        self.report.discovered = len(fresh)
+        for c in fresh[:10]:
+            self._log(f"   + {c.name or c.guild_id}  ({c.member_count} 人)")
+
+    async def _join(self, prosp: Prospector) -> None:
+        if self._dry:
+            self._log("   (dry-run，跳过 join)")
+            return
+        ok, bad = await prosp.join_new(limit=self._cfg.join_limit, log=self._log)
+        self.report.joined, self.report.join_failed = ok, bad
+
+    async def _boards(self, prosp: Prospector) -> None:
+        # 只拉"已加入但还没版块记录"的 —— 全量重拉是白烧配额
+        todo = [c.guild_id for c in self._app.store.list_channels()
+                if c.joined and not self._app.store.list_boards(c.guild_id)]
+        self.report.boards = await prosp.refresh_boards(todo, log=self._log)
+
+    async def _collect(self) -> None:
+        app, cfg = self._app, self._cfg
+        todo = [c for c in app.store.list_channels()
+                if c.joined and (c.last_collected_at is None)]
+        todo = todo[:max(0, cfg.collect_limit)]
+        if not todo:
+            self._log("   （没有待采集的频道）")
+            return
+        self._log(f"   采集 {len(todo)} 个频道（每频道 {cfg.collect_pages} 页）")
+        new = 0
+        for c in todo:
+            try:
+                run = await app.collector.collect_guild(
+                    c.guild_id, pages=cfg.collect_pages, with_comments=True)
+            except QQDriveError as exc:
+                self._log(f"   ⚠️ {c.name or c.guild_id}: {str(exc)[:50]}")
+                continue
+            self.report.collected += 1
+            new += int(getattr(run, "feeds_new", 0) or 0)
+            self._log(f"   ✅ {c.name or c.guild_id}: 新帖 {getattr(run, 'feeds_new', 0)}")
+        self.report.feeds_new = new
+
+    async def _resolve(self) -> None:
+        stats = await self._app.resolver.resolve_pending(limit=self._cfg.resolve_limit)
+        self.report.resolved = stats.as_dict()
+        self._log(f"   {self.report.resolved}")
+        if stats.env_error and stats.ok == 0:
+            # 一条都没成、全是环境错误 ⇒ 签名服务多半没起。
+            # 单列一条 error，免得日报上只看到一串 0 却不知道原因。
+            self._log("   ⚠️ 全部是环境错误 —— 检查本机签名服务（127.0.0.1:29341）")
+
+    def pick_targets(self, limit: int) -> list[Target]:
+        """挑本轮要投的目标。
+
+        两个来源，按可信度排：
+            ① 台账里**发成功过**的版块（`publish_target.state='ok'`）
+            ② 已加入、但还没试过的频道 —— 各取第一个未进黑名单的版块
+
+        ② 是"每天发新的频道"的入口：试成了就进 ①（`Publisher` 会自动登记），
+        试失败（无权限）就进黑名单，下一轮换下一个版块。
+        """
+        store = self._app.store
+        out: list[Target] = []
+        seen: set[tuple[str, str]] = set()
+
+        for t in store.list_targets(state="ok"):
+            key = (t["guild_id"], t["channel_id"])
+            if key in seen or store.is_blocked(*key):
+                continue
+            seen.add(key)
+            out.append(Target(name=t["name"] or t["guild_id"],
+                              guild_id=t["guild_id"], channel_id=t["channel_id"]))
+            if len(out) >= limit:
+                return out
+
+        tried = {t.guild_id for t in out}
+        for ch in store.list_channels():
+            if not ch.joined or ch.guild_id in tried:
+                continue
+            for b in store.list_boards(ch.guild_id):
+                key = (b.guild_id, b.channel_id)
+                if key in seen or store.is_blocked(*key):
+                    continue
+                seen.add(key)
+                out.append(Target(name=ch.name or ch.guild_id,
+                                  guild_id=b.guild_id, channel_id=b.channel_id))
+                break
+            if len(out) >= limit:
+                break
+        return out
+
+    async def _rollout(self) -> None:
+        targets = self.pick_targets(self._target_limit)
+        if not targets:
+            self._log("   （没有可投目标 —— 先让 ④入群 / ⑤版块 跑起来）")
+            return
+        self._log(f"   目标 {len(targets)} 个：" +
+                  ", ".join(f"{t.name[:12]}" for t in targets[:8]))
+        stats = await rollout(self._app, targets, per=self._per,
+                              style=self._style, pan=self._pan,
+                              dry_run=self._dry, log=self._log)
+        self.report.rollout = stats.as_dict()
+
+    async def _alive(self) -> None:
+        stat = await check_alive(self._app, limit=self._cfg.alive_limit, log=self._log)
+        self.report.alive = stat
+        for x in self._app.store.survival_report():
+            self._log("   %s / %s : %d/%d (%.0f%%)" % (
+                x["guild_id"], x["channel_id"], x["alive"], x["total"],
+                x["rate"] * 100))
+
+
+def write_report(report: DailyReport, directory: str = "data/daily") -> Path:
+    """把日报落盘。返回写出的路径。"""
+    d = Path(directory)
+    d.mkdir(parents=True, exist_ok=True)
+    day = time.strftime("%Y-%m-%d", time.localtime(report.started_at))
+    path = d / f"{day}.md"
+    path.write_text(report.render_markdown(), encoding="utf-8")
+    return path
