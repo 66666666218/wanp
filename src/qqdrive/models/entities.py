@@ -24,6 +24,7 @@ RESOLVE_OK = "ok"                    # 解析成功，拿到 pwd_id
 RESOLVE_EXPIRED = "expired"          # 服务端受理但无分享码（口令过期）
 RESOLVE_CANDIDATE = "candidate"      # 看着像口令但未解析（还有救）
 RESOLVE_NOT_A_KOUling = "not_a_kouling"
+RESOLVE_NOT_PAN = "not_pan"          # 明文链接，但**不是网盘分享链**（终态）
 RESOLVE_FAILED = "failed"            # 确定失败（服务端拒绝）
 RESOLVE_ENV_ERROR = "env_error"      # 环境故障（不可据此判死）
 

@@ -26,9 +26,10 @@ set PYTHONUTF8=1
 
 if not exist data\daily mkdir data\daily
 
-REM The local sign service is a prerequisite for kouling resolution.
-REM We only note its absence here - never auto-start it.
-powershell -NoProfile -Command "if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 29341 -InformationLevel Quiet -WarningAction SilentlyContinue)) { Write-Output 'WARN sign service 127.0.0.1:29341 not listening - kouling resolution will fail this run' }" >> data\daily\run.log 2>&1
+REM The local sign service only accelerates kouling resolution. Without it
+REM the run falls back to plain direct links, which is a supported mode -
+REM not a failure. We only note its absence, never auto-start it.
+powershell -NoProfile -Command "if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 29341 -InformationLevel Quiet -WarningAction SilentlyContinue)) { Write-Output 'WARN sign service 127.0.0.1:29341 not listening - kouling links will be skipped, direct links only' }" >> data\daily\run.log 2>&1
 
 REM Timestamp from PowerShell, not %DATE%: cmd emits %DATE% in the OEM
 REM codepage, which leaves mojibake bytes inside a UTF-8 log.

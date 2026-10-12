@@ -36,6 +36,7 @@
   - [4.6 简介是硬要求](#46-简介是硬要求)
 - [五、每日运营编排（CLI）](#五每日运营编排cli)
   - [5.1 命令](#51-命令)
+  - [5.1.1 直链解析（不走签名服务的主路径）](#511-直链解析不走签名服务的主路径)
   - [5.2 publish_target 台账（"每天发新的频道"的机制）](#52-publish_target-台账每天发新的频道的机制)
   - [5.3 计划任务](#53-计划任务)
 - [六、（Phase 2）PanSou 对接](#六phase-2pansou-对接)
@@ -711,7 +712,7 @@ python -m qqdrive daily [--stages retire,sync,discover,join,boards,collect,resol
 | `join` | 对未加入的频道 `join-guild` | **写·外部可见** | `DAILY_JOIN_LIMIT=10` |
 | `boards` | 拉版块列表落库 | 读 | — |
 | `collect` | 采新频道帖子（含评论口令） | 读 | `DAILY_COLLECT_LIMIT=8` |
-| `resolve` | 口令 → 分享链 | 读（本地签名服务） | `DAILY_RESOLVE_LIMIT=300` |
+| `resolve` | 直链分类（本地）/ 口令 → 分享链 | 读（口令需签名服务） | `DAILY_RESOLVE_LIMIT=300`**（只对走网络的口令生效）** |
 | `rollout` | 按台账排序投放 | **写·外部可见** | `DAILY_ROLLOUT_TARGETS=15` |
 | `alive` | 存活率回收 | 读 | `DAILY_ALIVE_LIMIT=200` |
 
@@ -736,6 +737,27 @@ python -m qqdrive daily [--stages retire,sync,discover,join,boards,collect,resol
 
 ⚠️ **`--dry-run` 只跳过 `join` 与 `rollout`**（两个外部可见的写操作），
 `collect` / `resolve` 照跑 —— 它们才有血液产出。
+
+### 5.1.1 直链解析（不走签名服务的主路径）
+
+`resolve` 阶段有两条路，**明文直链是主路**：
+
+| 线索 kind | 走哪 | 需要签名服务 | 耗时 |
+| --- | --- | --- | --- |
+| `hyperlink` / `plain_url` | `PAN_URL_PATTERNS` 分类 | **否**（纯本地） | 3106 条 5 秒 |
+| `kouling` / `comment_kouling` | 本机签名服务 → utoken/v2/parse | 是 | 受限 `limit` |
+
+两条纪律：
+
+1. **直链必须先分类**。实测首轮把直链一律标 `ok`，422 条"成功"里只有 **161 条**
+   真是夸克分享链，其余是 `m.q.qq.com`、`pd.qq.com`、`y.music.163.com`、
+   `image.guangzi.qq.com`，还有 120 条**不是 URL** —— 台账虚高 **2.6 倍**。
+   现在不是网盘链的标 `not_pan`（终态，不计入成功）。
+2. **没有签名服务时不碰口令**，且直链**不受 `limit` 约束**（花 CPU 不花配额）。
+   口令**留在 pending** 而不是判死 —— 服务起来后要能被再捡走。
+   `skipped_kouling` 会报出被跳过的条数。
+
+实测效果：`pending` 3590 → **218**，夸克可用池 143 → **1396 条 / 69 个频道**。
 
 ### 5.2 `publish_target` 台账（"每天发新的频道"的机制）
 
