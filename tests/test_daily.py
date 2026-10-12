@@ -36,12 +36,26 @@ class _FakeClient:
 
 
 class _FakeApp:
-    def __init__(self, store: Store, client=None) -> None:
+    def __init__(self, store: Store, client=None, collector=None) -> None:
         self.store = store
         self.config = AppConfig()
         self.client = client
         self.resolver = None
-        self.collector = None
+        self.collector = collector
+
+
+class _FakeCollector:
+    def __init__(self) -> None:
+        self.called: list[str] = []
+
+    async def collect_guild(self, guild_id: str, pages: int = 2,
+                            with_comments: bool = False):
+        from qqdrive.models.entities import CollectRun
+
+        self.called.append(guild_id)
+        run = CollectRun(guild_id=guild_id)
+        run.feeds_new = 1
+        return run
 
 
 @pytest.fixture()
@@ -313,3 +327,106 @@ def test_parse_targets() -> None:
 def test_parse_targets_empty() -> None:
     assert parse_targets("") == []
     assert parse_targets(",,:,") == []
+
+
+# --- 采集轮转 ---
+
+def test_collect_rotates_oldest_first(store: Store) -> None:
+    """实测踩过：只挑"从没采过的" ⇒ 采过一次的频道从此再也不采，
+    每轮报"没有待采集的频道"，采血阶段等于不存在。
+
+    而新帖是**持续**发出来的 —— 必须反复采同一批频道。
+    """
+    store.upsert_channel(Channel(guild_id="NEVER", joined=True, last_collected_at=None))
+    store.upsert_channel(Channel(guild_id="OLD", joined=True, last_collected_at=1000))
+    store.upsert_channel(Channel(guild_id="MID", joined=True, last_collected_at=5000))
+    coll = _FakeCollector()
+
+    rep = _run(DailyRunner(_FakeApp(store, collector=coll))._collect())
+
+    assert coll.called == ["NEVER", "OLD", "MID"], "没采过的先来，其余按最久没采排"
+    assert rep is None or True          # _collect 只改 report，不返回
+
+
+def test_collect_skips_unjoined(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="OUT", joined=False))
+    coll = _FakeCollector()
+    _run(DailyRunner(_FakeApp(store, collector=coll))._collect())
+    assert coll.called == []
+
+
+# --- 入群 ---
+
+def test_join_new_records_failure_reason(store: Store) -> None:
+    from qqdrive.core.errors import ChannelError
+
+    store.upsert_channel(Channel(guild_id="G1", name="满员了", joined=False))
+    client = _FakeClient({"join-guild": ChannelError("频道成员人数已达上限")})
+
+    _run(Prospector(store, client).join_new(limit=10))
+
+    assert store.get_channel("G1").join_error == "频道成员人数已达上限"
+
+
+def test_permanently_unjoinable_channels_are_not_retried(store: Store) -> None:
+    """满员/封禁这种再试一万次也一样，不能每天烧同一批额度。"""
+    for i in range(15):
+        c = Channel(guild_id=f"FULL{i}", joined=False)
+        c.join_error = "频道成员人数已达上限"
+        store.upsert_channel(c)
+    store.upsert_channel(Channel(guild_id="FRESH", name="能加的", joined=False))
+    client = _FakeClient()
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=10))
+
+    assert (ok, bad) == (1, 0)
+    assert [c[1]["guild_id"] for c in client.calls] == ["FRESH"]
+
+
+def test_never_tried_channels_come_first(store: Store) -> None:
+    """否则同一批失败者会一直占满前 limit 个位置。"""
+    c = Channel(guild_id="TRIED", joined=False)
+    c.join_error = "需要管理员审批"
+    store.upsert_channel(c)
+    for i in range(3):
+        store.upsert_channel(Channel(guild_id=f"NEW{i}", joined=False))
+    client = _FakeClient()
+
+    _run(Prospector(store, client).join_new(limit=2))
+
+    tried = [c[1]["guild_id"] for c in client.calls]
+    assert "TRIED" not in tried, "试过的排后面，别占满额度"
+    assert len(tried) == 2
+
+
+def test_is_permanent_join_error() -> None:
+    from qqdrive.services.prospector import is_permanent_join_error as perm
+
+    assert perm("频道成员人数已达上限") is True
+    assert perm("该频道已被封禁") is True
+    assert perm("需要管理员审批") is False, "审批可能过几天就过了"
+    assert perm("") is False
+
+
+def test_successful_join_clears_previous_error(store: Store) -> None:
+    c = Channel(guild_id="G1", joined=False)
+    c.join_error = "网络抖动"
+    store.upsert_channel(c)
+    _run(Prospector(store, _FakeClient()).join_new(limit=10))
+
+    ch = store.get_channel("G1")
+    assert ch.joined is True and ch.join_error == ""
+
+
+# --- join-guild 实参 ---
+
+def test_join_guild_arg_is_uint64_guild_id() -> None:
+    """实测踩过：写成 `guildId` 会被服务端 schema 挡回来，
+    报 `Error at "/uint64GuildId": property "uint64GuildId" is missing`，
+    10 个入群全部失败。这个接口的参数命名跟 get-guild-info 不一样。"""
+    from qqdrive.channels.mcp_args import build_mcp_args
+
+    args = build_mcp_args("join-guild", {"guild_id": "592843764045681811"})
+
+    assert args["uint64GuildId"] == "592843764045681811"
+    assert "guildId" not in args

@@ -518,6 +518,32 @@ echo '{"guild_id":"123456","get_type":2}' | tencent-channel-cli feed get-guild-f
 - 长贴**不支持**话题标签，传入会直接报错；
 - 成功后**不返回 `feed_id`**，只返回分享短链。
 
+#### 3.6.6 `manage.join-guild` — 加入频道
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `uint64GuildId` | string(uint) | ✅ | 频道 ID |
+| `joinGuildComment` | string | | 附言 |
+| `joinGuildAnswers` | | | 入群问题回答 |
+
+⚠️ **字段名是 `uint64GuildId`，不是 `guildId`**。写成 `guildId` 会被服务端 schema 挡回来：
+
+```
+requestBody validate failed:
+Error at "/uint64GuildId": property "uint64GuildId" is missing
+```
+
+这个接口的命名**跟隔壁不一样** —— `get-guild-info` 在 `reqGuildInfos[]` 里用的是裸
+`guildId`。同一个网关里两种写法并存，别照着隔壁抄。
+（实测踩过：第一轮 daily 的 10 次入群**全部**因为这个失败。）
+
+**失败的两种性质**（`Prospector` 会区分并分别处置）：
+
+| 例子 | 性质 | 处置 |
+| --- | --- | --- |
+| `频道成员人数已达上限` | **永久** | 记 `channel.join_error`，以后不再试 |
+| `需要管理员审批` | 临时 | 留痕但重试，且**排在没试过的后面** |
+
 ---
 
 ## 四、网盘通道 —— 迅雷（复用 redian 实现）

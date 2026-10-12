@@ -45,6 +45,17 @@ class ProspectStats:
                 "boards_found": self.boards_found, "errors": self.errors[:5]}
 
 
+#: 加入失败的**永久**原因 —— 再试一万次也一样，别把每天的额度烧在上面。
+#: 实测：「夸克网盘影视4k专区」是"频道成员人数已达上限"。
+#: ⚠️ 不含"需要审批"这类 —— 那可能过几天管理员就批了。
+_PERMANENT_JOIN_ERRORS = ("已达上限", "人数已满", "成员上限", "已被封禁", "频道不存在")
+
+
+def is_permanent_join_error(msg: str) -> bool:
+    """这个加入失败的原因是不是永久的。"""
+    return any(h in (msg or "") for h in _PERMANENT_JOIN_ERRORS)
+
+
 class Prospector:
     """纳新器。"""
 
@@ -102,14 +113,32 @@ class Prospector:
     async def join_new(self, *, limit: int = 10, log: LogFn | None = None) -> tuple[int, int]:
         """对"登记了但没加入"的频道执行 join。返回 (成功, 失败)。
 
-        ⚠️ `limit` 是**必须**的护栏：一天涌进几十个频道比一天一个更可疑，
-        而且 join 失败往往是"需要审批/答题"，硬撞只是浪费配额。
+        ⚠️ `limit` 是**必须**的护栏：一天涌进几十个频道比一天一个更可疑。
+
+        ⚠️ 两条筛选纪律（都是实测踩出来的）：
+            · **永久的失败不再试** —— 「频道成员人数已达上限」这种再试一万次也一样，
+              不清掉就会每天都把额度烧在同一批满员频道上，真正能加的永远轮不到；
+            · **没试过的排前面** —— 否则同一批失败者会一直占满前 `limit` 个位置。
         """
         log = log or (lambda _m: None)
-        todo = [c for c in self._store.list_channels() if not c.joined][:max(0, limit)]
+        skipped = 0
+        todo: list[Channel] = []
+        for c in self._store.list_channels():
+            if c.joined:
+                continue
+            if is_permanent_join_error(c.join_error):
+                skipped += 1
+                continue
+            todo.append(c)
+        # 没试过的（join_error 为空）排前面
+        todo.sort(key=lambda c: bool(c.join_error))
+        todo = todo[:max(0, limit)]
+        if skipped:
+            log(f"   （跳过 {skipped} 个永久加不进去的：满员/封禁/不存在）")
         if not todo:
             log("   （没有待加入的频道）")
             return 0, 0
+
         log(f"   待加入 {len(todo)} 个（上限 {limit}）")
         ok = bad = 0
         for c in todo:
@@ -117,11 +146,16 @@ class Prospector:
                 await self._client.call("join-guild", {"guild_id": c.guild_id})
                 ok += 1
                 c.joined = True
+                c.join_error = ""
                 self._store.upsert_channel(c)
+                self._store.record_join_error(c.guild_id, "")
                 log(f"   ✅ 加入 {c.name or c.guild_id}")
             except QQDriveError as exc:
                 bad += 1
-                log(f"   ❌ 加入失败 {c.name or c.guild_id}: {str(exc)[:60]}")
+                msg = str(exc)
+                self._store.record_join_error(c.guild_id, msg)
+                mark = "（永久，以后不再试）" if is_permanent_join_error(msg) else ""
+                log(f"   ❌ 加入失败 {c.name or c.guild_id}: {msg[:60]}{mark}")
         return ok, bad
 
     async def refresh_boards(self, guild_ids: list[str], *,

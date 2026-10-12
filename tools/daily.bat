@@ -40,6 +40,9 @@ REM Arguments are passed through for manual debugging:
 REM     tools\daily.bat --dry-run
 REM     tools\daily.bat --stages sync,retire
 REM Called with no arguments by the scheduler, this runs every stage.
-python -m qqdrive.cli daily %* >> data\daily\run.log 2>&1
+REM -u = unbuffered. Without it python block-buffers stdout when it is
+REM redirected to a file, so run.log stays empty until the process exits -
+REM you cannot watch a 15-minute run make progress.
+python -u -m qqdrive.cli daily %* >> data\daily\run.log 2>&1
 echo exit=%ERRORLEVEL% >> data\daily\run.log
 endlocal

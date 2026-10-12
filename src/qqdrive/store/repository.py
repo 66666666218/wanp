@@ -176,6 +176,7 @@ class Store:
     #: 后加的列 (表, 列名, 列定义) —— SQLite 不会自动补，必须显式 ADD COLUMN
     _LATER_COLUMNS: tuple[tuple[str, str, str], ...] = (
         ("collect_run", "comment_requests", "INTEGER NOT NULL DEFAULT 0"),
+        ("channel", "join_error", "TEXT NOT NULL DEFAULT ''"),
     )
 
     def _migrate(self) -> None:
@@ -222,8 +223,9 @@ class Store:
         with self.tx() as c:
             c.execute(
                 """INSERT INTO channel (guild_id,name,profile,member_count,guild_number,
-                                        share_url,joined,enabled,last_collected_at,created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)
+                                        share_url,joined,enabled,last_collected_at,created_at,
+                                        join_error)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(guild_id) DO UPDATE SET
                      name=excluded.name, profile=excluded.profile,
                      member_count=excluded.member_count, guild_number=excluded.guild_number,
@@ -231,7 +233,7 @@ class Store:
                      joined=CASE WHEN excluded.joined=1 THEN 1 ELSE channel.joined END""",
                 (ch.guild_id, ch.name, ch.profile, ch.member_count, ch.guild_number,
                  ch.share_url, int(ch.joined), int(ch.enabled), ch.last_collected_at,
-                 ch.created_at),
+                 ch.created_at, ch.join_error),
             )
 
     def reconcile_joined(self, joined_ids: set[str]) -> int:
@@ -263,6 +265,12 @@ class Store:
             sql += " WHERE enabled=1"
         sql += " ORDER BY member_count DESC"
         return [_row_to_channel(r) for r in self._conn.execute(sql)]
+
+    def record_join_error(self, guild_id: str, error: str) -> None:
+        """记下加入失败的原因（空串 = 清掉）。"""
+        with self.tx() as c:
+            c.execute("UPDATE channel SET join_error=? WHERE guild_id=?",
+                      ((error or "")[:200], guild_id))
 
     def mark_collected(self, guild_id: str, ts: int | None = None) -> None:
         with self.tx() as c:
@@ -616,6 +624,7 @@ def _row_to_channel(r: sqlite3.Row) -> Channel:
                    member_count=r["member_count"], guild_number=r["guild_number"],
                    share_url=r["share_url"], joined=bool(r["joined"]),
                    enabled=bool(r["enabled"]), last_collected_at=r["last_collected_at"],
+                   join_error=r["join_error"] if "join_error" in r.keys() else "",
                    created_at=r["created_at"])
 
 

@@ -111,8 +111,18 @@ def _search_guild_feeds(a: dict) -> dict:
 
 
 def _join_guild(a: dict) -> dict:
-    """加入频道。实测参数极简，只需 guild_id（可选附言/回答）。"""
-    out: dict[str, Any] = {"guildId": str(a.get("guild_id") or "")}
+    """加入频道。
+
+    ⚠️ 字段是 **`uint64GuildId`** 不是 `guildId`（2026-10-12 实测踩过）。
+    写成 `guildId` 会被服务端 schema 挡回来，报：
+
+        requestBody validate failed:
+        Error at "/uint64GuildId": property "uint64GuildId" is missing
+
+    这个接口的参数命名**跟 `get-guild-info` 不一样** —— 后者在 `reqGuildInfos[]`
+    里用的是裸 `guildId`。同一个网关里两种写法并存，别照着隔壁抄。
+    """
+    out: dict[str, Any] = {"uint64GuildId": str(a.get("guild_id") or "")}
     if a.get("join_guild_comment"):
         out["joinGuildComment"] = str(a["join_guild_comment"])
     if a.get("join_guild_answers"):

@@ -41,6 +41,10 @@ class Channel:
     share_url: str = ""
     joined: bool = False
     enabled: bool = True
+    #: 上次加入失败的原因（空 = 没试过或成功过）。
+    #: 留痕是为了**别把每天的入群额度烧在同一批满员频道上** ——
+    #: 实测「夸克网盘影视4k专区」是"频道成员人数已达上限"，再试一万次也一样。
+    join_error: str = ""
     last_collected_at: int | None = None
     created_at: int = field(default_factory=lambda: int(time.time()))
 

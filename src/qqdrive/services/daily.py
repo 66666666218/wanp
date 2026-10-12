@@ -215,13 +215,19 @@ class DailyRunner:
 
     async def _collect(self) -> None:
         app, cfg = self._app, self._cfg
-        todo = [c for c in app.store.list_channels()
-                if c.joined and (c.last_collected_at is None)]
-        todo = todo[:max(0, cfg.collect_limit)]
+        # ⚠️ **不能只挑"从没采过的"**（实测踩过：那一版条件恒为空，
+        #    每轮都报"没有待采集的频道"，采血阶段等于不存在）。
+        #    新帖是**持续**发出来的，"每天获取新鲜血液"恰恰要求**反复采同一批频道**。
+        #    改成按"最久没采的优先"轮转 —— 从没采过的排最前。
+        joined = [c for c in app.store.list_channels() if c.joined]
+        joined.sort(key=lambda c: (c.last_collected_at is not None,
+                                   c.last_collected_at or 0))
+        todo = joined[:max(0, cfg.collect_limit)]
         if not todo:
-            self._log("   （没有待采集的频道）")
+            self._log("   （没有已加入的频道可采 —— 先让 ④入群 跑）")
             return
-        self._log(f"   采集 {len(todo)} 个频道（每频道 {cfg.collect_pages} 页）")
+        self._log(f"   采集 {len(todo)} 个频道（每频道 {cfg.collect_pages} 页），"
+                  f"最久没采的优先")
         new = 0
         for c in todo:
             try:
@@ -231,8 +237,9 @@ class DailyRunner:
                 self._log(f"   ⚠️ {c.name or c.guild_id}: {str(exc)[:50]}")
                 continue
             self.report.collected += 1
-            new += int(getattr(run, "feeds_new", 0) or 0)
-            self._log(f"   ✅ {c.name or c.guild_id}: 新帖 {getattr(run, 'feeds_new', 0)}")
+            fresh = int(getattr(run, "feeds_new", 0) or 0)
+            new += fresh
+            self._log(f"   ✅ {c.name or c.guild_id}: 新帖 {fresh}")
         self.report.feeds_new = new
 
     async def _resolve(self) -> None:
