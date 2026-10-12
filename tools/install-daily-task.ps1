@@ -1,6 +1,7 @@
 ﻿# 注册/更新「每日运营」计划任务。
 #
 #   powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1
+#   powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Rounds 4
 #   powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Time 09:00,21:00
 #   powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Uninstall
 #
@@ -11,11 +12,15 @@
 #    存密码意味着凭据落进任务计划，"能跑"换来的是"多一处凭据"，
 #    对一台个人机器不划算。
 #
-# ⚠️ 默认 **两个时间点**（09:00 / 21:00）：需求方口径是"一天分几轮去投递"，
-#    一天十几条集中在一次里，比分成两轮更像在刷屏。
+# ⚠️ 一天跑几轮 = 同一个频道每天被投几次。加轮次**之前**先确认两件事：
+#    1. `PUBLISH_DAILY_LIMIT` 是真·每日上限（跨进程查库，2026-10-13 已修）
+#    2. `DAILY_JOIN_LIMIT` 也是真·每日（同上）
+#    否则加轮次会把这些数字静默放大同样的倍数。
 
 param(
-    [string[]]$Time = @("09:00", "21:00"),
+    [string[]]$Time = @(),
+    [int]$Rounds = 0,
+    [string]$Window = "09:00-23:00",
     [string]$TaskName = "qqqindao-daily",
     [switch]$Uninstall
 )
@@ -34,8 +39,30 @@ if (-not (Test-Path $bat)) {
     throw "找不到 $bat —— 计划任务需要它作为执行入口"
 }
 
+# `-Rounds N` 在 `-Window` 给的时段里**均匀**铺 N 个触发点。
+# 为什么不是整点固定几个：轮次是要逐步加上去的，"均匀铺开"比
+# "记住 09/13/15/21 这几个时间点" 更容易维护，也不会在扩轮次时挤成一堆。
+function Get-RoundTimes {
+    param([int]$N, [string]$Window)
+    $parts = $Window.Split("-")
+    $start = [datetime]::ParseExact($parts[0].Trim(), "HH:mm", $null)
+    $end   = [datetime]::ParseExact($parts[1].Trim(), "HH:mm", $null)
+    if ($N -le 1) { return @($start.ToString("HH:mm")) }
+    $step = ($end - $start).TotalMinutes / ($N - 1)
+    return @(0..($N - 1) | ForEach-Object {
+        $start.AddMinutes($_ * $step).ToString("HH:mm")
+    })
+}
+
+if ($Rounds -gt 0) {
+    $Time = Get-RoundTimes -N $Rounds -Window $Window
+} elseif (-not $Time -or $Time.Count -eq 0) {
+    $Time = @("09:00", "21:00")     # 默认两轮
+}
+
 $action = New-ScheduledTaskAction -Execute $bat -WorkingDirectory $root
 $triggers = @($Time | ForEach-Object { New-ScheduledTaskTrigger -Daily -At $_ })
+
 # ⚠️ `-DontStopOnIdleEnd` 是**必须**的（2026-10-12 实测踩过）。
 #    `New-ScheduledTaskSettingsSet` 的**默认值**是 StopOnIdleEnd=$true +
 #    IdleDuration=PT10M —— 意思是"电脑恢复非空闲时停止任务"。
@@ -56,7 +83,7 @@ Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers `
 Write-Host "已注册计划任务：$TaskName"
 Write-Host "  执行    : $bat"
 Write-Host "  工作目录: $root"
-foreach ($t in $Time) { Write-Host "  触发    : 每天 $t" }
+Write-Host ("  每天 {0} 轮: {1}" -f $Time.Count, ($Time -join " / "))
 Write-Host ""
 Write-Host "查看：schtasks /query /tn $TaskName /v /fo LIST"
 Write-Host "立即跑一次：schtasks /run /tn $TaskName"

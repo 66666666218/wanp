@@ -418,7 +418,115 @@ def test_successful_join_clears_previous_error(store: Store) -> None:
     assert ch.joined is True and ch.join_error == ""
 
 
-# --- join-guild 实参 ---
+# --- 每日上限（跨进程）---
+
+def test_published_today_is_per_day_not_per_process(store: Store) -> None:
+    """实测踩过：`PublishGuard._counts` 是**内存字典**，进程一退就清零 ——
+    `PUBLISH_DAILY_LIMIT=3` 实际是"每轮 3 条"，一天跑 N 轮就放大 N 倍。
+    """
+    import time
+
+    now = int(time.time())
+    store.record_publish("G1", "C1", "k1", at=now)
+    store.record_publish("G1", "C1", "k2", at=now)
+    store.record_publish("G1", "C2", "k3", at=now)      # 别的版块不算
+    store.record_publish("G1", "C1", "k9", at=now - 3 * 86400)  # 前天不算
+
+    assert store.published_today("G1", "C1") == 2
+    assert store.published_today("G1", "C2") == 1
+    assert store.published_today("G2", "C1") == 0
+
+
+def test_guard_uses_injected_daily_counter(store: Store) -> None:
+    """换个进程再跑，上限也还在 —— 这才是"每日"的意思。"""
+    import time
+    from qqdrive.services.publisher import PublishGuard
+
+    now = int(time.time())
+    for i in range(3):
+        store.record_publish("G1", "C1", f"k{i}", at=now)
+
+    guard = PublishGuard({"G1"}, daily_limit_per_target=3,
+                         count_used=store.published_today)
+
+    assert guard.check("G1", "C1") != "", "已到 3 条就该拒"
+    assert guard.check("G1", "C2") == "", "别的版块不受影响"
+
+
+def test_joined_today_counts_only_today(store: Store) -> None:
+    import time
+
+    store.upsert_channel(Channel(guild_id="OLD", joined=True))
+    store.mark_joined("OLD", ts=int(time.time()) - 3 * 86400)
+    store.upsert_channel(Channel(guild_id="NEW", joined=True))
+    store.mark_joined("NEW")
+
+    assert store.joined_today() == 1
+
+
+def test_mark_joined_does_not_move_the_timestamp(store: Store) -> None:
+    """重复标记不能把 `joined_at` 越推越远，否则"每天几个"永远算不对。"""
+    import time
+
+    store.upsert_channel(Channel(guild_id="G1", joined=True))
+    first = int(time.time()) - 3 * 86400
+    store.mark_joined("G1", ts=first)
+    store.mark_joined("G1")                      # 今天又标了一次
+
+    assert store.joined_today() == 0, "还是三天前加的，不算今天"
+    assert store.get_channel("G1").joined is True
+
+
+def test_join_budget_is_daily(store: Store, monkeypatch) -> None:
+    """`DAILY_JOIN_LIMIT` 是**每天**的上限，不是每轮。
+
+    加入是这条链上最外部可见的动作，一天跑 4 轮静默变成 40 个是要出事的方向。
+    """
+    import time
+
+    monkeypatch.setenv("DAILY_JOIN_LIMIT", "3")
+    store.upsert_channel(Channel(guild_id="DONE", joined=True))
+    store.mark_joined("DONE", ts=int(time.time()))     # 今天已加 1 个
+    for i in range(5):
+        store.upsert_channel(Channel(guild_id=f"NEW{i}", joined=False))
+
+    client = _FakeClient()
+    runner = DailyRunner(_FakeApp(store, client=client))
+
+    _run(runner._join(Prospector(store, client)))
+
+    assert len(client.calls) == 2, "今日额度 3，已用 1，只剩 2 个"
+
+
+def test_join_stops_when_daily_budget_exhausted(store: Store, monkeypatch) -> None:
+    import time
+
+    monkeypatch.setenv("DAILY_JOIN_LIMIT", "1")
+    store.upsert_channel(Channel(guild_id="DONE", joined=True))
+    store.mark_joined("DONE", ts=int(time.time()))
+    store.upsert_channel(Channel(guild_id="NEW", joined=False))
+
+    client = _FakeClient()
+    runner = DailyRunner(_FakeApp(store, client=client))
+    _run(runner._join(Prospector(store, client)))
+
+    assert client.calls == [], "额度用尽就不该再发 join 请求"
+
+
+def test_pick_targets_skips_targets_that_hit_the_daily_cap(store: Store) -> None:
+    """轮次越多越容易反复选中已到顶的目标，把真正没发过的挤出去。"""
+    import time
+    from qqdrive.core.config import AppConfig
+
+    store.mark_target_ok("G1", "C1")
+    store.mark_target_ok("G2", "C2")
+    now = int(time.time())
+    for i in range(AppConfig().publish.daily_limit):
+        store.record_publish("G1", "C1", f"k{i}", at=now)
+
+    got = DailyRunner(_FakeApp(store)).pick_targets(10)
+
+    assert [t.guild_id for t in got] == ["G2"], "发满的 G1 不该再占名额"
 
 def test_join_guild_arg_is_uint64_guild_id() -> None:
     """实测踩过：写成 `guildId` 会被服务端 schema 挡回来，

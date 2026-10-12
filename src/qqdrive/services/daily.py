@@ -204,7 +204,16 @@ class DailyRunner:
         if self._dry:
             self._log("   (dry-run，跳过 join)")
             return
-        ok, bad = await prosp.join_new(limit=self._cfg.join_limit, log=self._log)
+        # ⚠️ `DAILY_JOIN_LIMIT` 是**每天**的上限，不是每轮。
+        #    原先只作用在单轮里 —— 一天跑 2 轮就是 20 个、4 轮就是 40 个，
+        #    而**加入是这条链上最外部可见的动作**，静默翻几倍是要出事的方向。
+        used = self._app.store.joined_today()
+        budget = max(0, self._cfg.join_limit - used)
+        if budget <= 0:
+            self._log(f"   （今日已加入 {used}/{self._cfg.join_limit} 个，额度用尽）")
+            return
+        self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，本轮额度 {budget}")
+        ok, bad = await prosp.join_new(limit=budget, log=self._log)
         self.report.joined, self.report.join_failed = ok, bad
 
     async def _boards(self, prosp: Prospector) -> None:
@@ -262,12 +271,21 @@ class DailyRunner:
         试失败（无权限）就进黑名单，下一轮换下一个版块。
         """
         store = self._app.store
+        cap = self._app.config.publish.daily_limit
         out: list[Target] = []
         seen: set[tuple[str, str]] = set()
 
+        def _spent(gid: str, cid: str) -> bool:
+            """今天这个目标已经发满了 —— 选它进来只会被护栏挡回，白占一个名额。
+
+            ⚠️ 这条在"一天跑几轮"下才变得重要：轮次越多，
+            越容易反复选中同几个已经到顶的目标，而真正没发过的新目标排不上。
+            """
+            return store.published_today(gid, cid) >= cap
+
         for t in store.list_targets(state="ok"):
             key = (t["guild_id"], t["channel_id"])
-            if key in seen or store.is_blocked(*key):
+            if key in seen or store.is_blocked(*key) or _spent(*key):
                 continue
             seen.add(key)
             out.append(Target(name=t["name"] or t["guild_id"],
@@ -281,7 +299,7 @@ class DailyRunner:
                 continue
             for b in store.list_boards(ch.guild_id):
                 key = (b.guild_id, b.channel_id)
-                if key in seen or store.is_blocked(*key):
+                if key in seen or store.is_blocked(*key) or _spent(*key):
                     continue
                 seen.add(key)
                 out.append(Target(name=ch.name or ch.guild_id,

@@ -829,14 +829,38 @@ publish_target(guild_id, channel_id, name, state, ok_count,
 ### 5.3 计划任务
 
 ```
-tools/install-daily-task.ps1            注册（默认每天 09:00 / 21:00）
-tools/install-daily-task.ps1 -Uninstall 注销
-tools/daily.bat                         执行入口（参数原样透传，可手工调试）
+tools/install-daily-task.ps1                     注册（默认每天 09:00 / 21:00）
+tools/install-daily-task.ps1 -Rounds 4           每天 4 轮，在 09:00-23:00 里均匀铺开
+tools/install-daily-task.ps1 -Time 09:00,21:00   显式指定
+tools/install-daily-task.ps1 -Uninstall          注销
+tools/daily.bat                                  执行入口（参数原样透传，可手工调试）
 ```
 
 ⚠️ `daily.bat` 必须 **纯 ASCII + CRLF + 注释里无落单 `)`**；
 `install-daily-task.ps1` 必须 **UTF-8 with BOM**。
 两条都是实测踩出来的（cmd 按 OEM 代码页解析 `.bat`，PS 5.1 按 ANSI 读无 BOM 的 `.ps1`）。
+
+⚠️ 任务设置里的 **`-DontStopOnIdleEnd` 是必须的**。`New-ScheduledTaskSettingsSet`
+的默认值是 `StopOnIdleEnd=$true` + `IdleDuration=PT10M` —— 语义是
+"**电脑恢复非空闲时停止任务**"。实测（2026-10-12）：21:00 起跑，21:26 用户回来
+动了一下电脑，Windows 就把任务杀了（`LastTaskResult=3221225786=0xC000013A`），
+而且死在投放阶段中间，日报都没写出来。
+
+#### 每日上限必须跨进程（"一天几轮"的前提）
+
+| 配置 | 含义 | 只按每轮算的后果 |
+| --- | --- | --- |
+| `PUBLISH_DAILY_LIMIT` | 每个版块**每天**最多几条 | 2 轮 = 6 条，4 轮 = 12 条 |
+| `DAILY_JOIN_LIMIT` | **每天**最多加入几个频道 | 2 轮 = 20 个，4 轮 = 40 个 |
+
+两者现在都以**本地日界**为准，跨进程有效：
+`Store.published_today()`（查 `publish_record`）与
+`Store.joined_today()`（查 `channel.joined_at`）。
+`PublishGuard(count_used=...)` 接受一个回调，`build_app` 传的是
+`store.published_today` —— 内存计数一退就清零，那只是"每轮上限"。
+
+⚠️ `pick_targets` 还会**跳过当天已发满的目标**（`published_today >= daily_limit`）。
+轮次一多，同几个到顶的目标会反复占掉每轮的名额，真正没发过的反而排不上。
 
 详见 `doc/每日运营.md`。
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from qqdrive.channels.base import BaseChannelClient
 from qqdrive.core.errors import QQDriveError, RateLimitError
@@ -97,12 +97,21 @@ def is_permission_error(msg: str) -> bool:
 
 
 class PublishGuard:
-    """发布护栏：白名单 + 每日配额。"""
+    """发布护栏：白名单 + 每日配额。
+
+    ⚠️ **"每日"必须是真每日**。原先 `_counts` 是**进程内内存字典**，
+    进程一退就清零 —— `PUBLISH_DAILY_LIMIT=3` 实际是"**每轮** 3 条"，
+    一天跑 2 轮就是每频道每天 6 条，跑 4 轮就是 12 条。
+    现在通过 `count_used` 回调查库（`Store.published_today`），跨进程有效。
+    """
 
     def __init__(self, allowed_guilds: set[str] | None = None,
-                 daily_limit_per_target: int = 5) -> None:
+                 daily_limit_per_target: int = 5,
+                 count_used: Callable[[str, str], int] | None = None) -> None:
         self._allowed = allowed_guilds or set()
         self._daily_limit = daily_limit_per_target
+        #: (guild, channel) -> 今日已发条数。None = 退回进程内计数（仅测试用）
+        self._count_used = count_used
         self._counts: dict[str, int] = {}
         self._day = time.strftime("%Y-%m-%d")
 
@@ -111,6 +120,11 @@ class PublishGuard:
         if today != self._day:
             self._day = today
             self._counts.clear()
+
+    def _used(self, guild_id: str, channel_id: str) -> int:
+        if self._count_used is not None:
+            return self._count_used(guild_id, channel_id)
+        return self._counts.get(f"{guild_id}:{channel_id}", 0)
 
     def check(self, guild_id: str, channel_id: str) -> str:
         """通过返回空串，否则返回拒绝原因。"""
@@ -124,8 +138,7 @@ class PublishGuard:
         if guild_id not in self._allowed:
             return (f"频道 {guild_id} 不在发布白名单内"
                     f"（PUBLISH_ALLOWED_GUILDS）—— 防手滑发错地方")
-        key = f"{guild_id}:{channel_id}"
-        if self._counts.get(key, 0) >= self._daily_limit:
+        if self._used(guild_id, channel_id) >= self._daily_limit:
             return f"该目标今日已达上限 {self._daily_limit} 条"
         return ""
 

@@ -158,6 +158,16 @@ CREATE TABLE IF NOT EXISTS collect_run (
 """
 
 
+def midnight(ts: int | None = None) -> int:
+    """某个时刻所在**当地日**的零点（"今天已发几条"要按本机日界算）。
+
+    用本地时区而不是 UTC：运维看的是墙上的钟，"今天"就该是本地的一天。
+    """
+    lt = time.localtime(ts if ts is not None else time.time())
+    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
+                            0, 0, 0, 0, 0, -1)))
+
+
 class Store:
     """数据访问层。"""
 
@@ -177,6 +187,8 @@ class Store:
     _LATER_COLUMNS: tuple[tuple[str, str, str], ...] = (
         ("collect_run", "comment_requests", "INTEGER NOT NULL DEFAULT 0"),
         ("channel", "join_error", "TEXT NOT NULL DEFAULT ''"),
+        #: 加入时刻 —— 「每天最多加几个」的唯一依据（见 joined_today）
+        ("channel", "joined_at", "INTEGER NOT NULL DEFAULT 0"),
     )
 
     def _migrate(self) -> None:
@@ -248,7 +260,12 @@ class Store:
         gone = have - joined_ids
         with self.tx() as c:
             for gid in joined_ids:
-                c.execute("UPDATE channel SET joined=1 WHERE guild_id=?", (gid,))
+                # 新加入的补上时刻（已经有 joined_at 的不动 —— 它是"哪天加的"）
+                c.execute(
+                    """UPDATE channel
+                          SET joined=1,
+                              joined_at=CASE WHEN joined_at>0 THEN joined_at ELSE ? END
+                        WHERE guild_id=?""", (int(time.time()), gid))
             for gid in gone:
                 c.execute("UPDATE channel SET joined=0 WHERE guild_id=?", (gid,))
         return len(gone)
@@ -276,6 +293,42 @@ class Store:
         with self.tx() as c:
             c.execute("UPDATE channel SET last_collected_at=? WHERE guild_id=?",
                       (ts or int(time.time()), guild_id))
+
+    def mark_joined(self, guild_id: str, ts: int | None = None) -> None:
+        """标记"我们加入了它"并记下**时刻**。
+
+        ⚠️ `joined_at` 是「每天最多加几个」这条上限的**唯一依据**（见 `joined_today`）。
+        原先那条上限只作用在单轮里；改成一天跑几轮之后，它会被**静默放大几倍**
+        （2 轮 × 10 = 20，4 轮 × 10 = 40）。
+        ⚠️ 只在**从未加入 → 已加入**时写 `joined_at`，重复写会把"今天"越推越远。
+        """
+        with self.tx() as c:
+            c.execute(
+                """UPDATE channel
+                      SET joined=1, join_error='',
+                          joined_at=CASE WHEN joined=1 AND joined_at>0
+                                         THEN joined_at ELSE ? END
+                    WHERE guild_id=?""",
+                (ts or int(time.time()), guild_id))
+
+    def joined_today(self, ts: int | None = None) -> int:
+        """**今天**加入了几个频道（跨进程有效 —— 这是日上限的意义所在）。"""
+        return int(self._conn.execute(
+            "SELECT COUNT(*) FROM channel WHERE joined=1 AND joined_at>=?",
+            (midnight(ts),)).fetchone()[0])
+
+    def published_today(self, guild_id: str, channel_id: str,
+                        ts: int | None = None) -> int:
+        """该目标**今天**已发成功几条。
+
+        ⚠️ 必须查库，不能用进程内计数。实测踩过：`PublishGuard._counts` 是内存字典，
+        **进程一退就清零** —— `PUBLISH_DAILY_LIMIT=3` 实际是"每轮 3 条"，
+        2 轮就成了每频道每天 6 条。一天跑几轮的话，这个差值会成倍放大。
+        """
+        return int(self._conn.execute(
+            """SELECT COUNT(*) FROM publish_record
+                WHERE guild_id=? AND channel_id=? AND published_at>=?""",
+            (guild_id, channel_id, midnight(ts))).fetchone()[0])
 
     # --- board ---
 

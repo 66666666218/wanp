@@ -74,8 +74,12 @@ def build_app(config: AppConfig | None = None, *,
     allowed = cfg.publish.allowed_set | store.allowed_guild_ids()
     if cfg.publish.trust_joined:
         allowed |= store.joined_guild_ids()
+    # ⚠️ `count_used` 必须查库：进程内计数一退就清零，
+    #    那样 `PUBLISH_DAILY_LIMIT` 只是"每轮上限"，
+    #    一天跑 N 轮就会被静默放大 N 倍。
     guard = PublishGuard(allowed_guilds=allowed,
-                         daily_limit_per_target=cfg.publish.daily_limit)
+                         daily_limit_per_target=cfg.publish.daily_limit,
+                         count_used=store.published_today)
     return Application(
         config=cfg,
         store=store,

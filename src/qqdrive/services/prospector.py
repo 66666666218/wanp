@@ -145,10 +145,9 @@ class Prospector:
             try:
                 await self._client.call("join-guild", {"guild_id": c.guild_id})
                 ok += 1
-                c.joined = True
-                c.join_error = ""
-                self._store.upsert_channel(c)
-                self._store.record_join_error(c.guild_id, "")
+                # ⚠️ 走 mark_joined 而不是 upsert_channel —— 它会顺带写 `joined_at`，
+                #    而那是「每天最多加几个」的唯一依据（见 Store.joined_today）。
+                self._store.mark_joined(c.guild_id)
                 log(f"   ✅ 加入 {c.name or c.guild_id}")
             except QQDriveError as exc:
                 bad += 1
