@@ -495,6 +495,40 @@ def test_quark_own_exclude_is_additive(monkeypatch) -> None:
     assert made == [], "默认名单 + 自定义项，两个都该被挡"
 
 
+# --- 盘名清洗 ---
+
+@pytest.mark.parametrize("raw,want", [
+    # 实测夸克根目录那批：下划线既当题材前缀，又插在片名中间规避过滤
+    ("爱情_剧情_阿_甘正_传", "阿甘正传"),
+    ("奇幻_冒险_加勒_比海_盗", "加勒比海盗"),
+    ("科幻_动作_星_际_穿_越", "星际穿越"),
+    # 没有下划线的不动 —— 这条规则的依据是"下划线是分隔符"
+    ("沧元图", "沧元图"),
+    ("My Dearest", "My Dearest"),
+    ("漫威蜘蛛侠系列三部合集 4K REMUX原盘", "漫威蜘蛛侠系列三部合集 4K REMUX原盘"),
+    # 全是题材词 → 原样返回（别返回空）
+    ("剧情_悬疑", "剧情_悬疑"),
+    ("", ""),
+])
+def test_clean_drive_name(raw: str, want: str) -> None:
+    assert source.clean_drive_name(raw) == want
+
+
+def test_quark_own_parses_the_cleaned_name(monkeypatch) -> None:
+    """不洗的话发出去的标题会是「爱情」—— 读者完全不知道是什么。"""
+    from qqdrive.services.format_analysis import parse_title_slots
+
+    assert parse_title_slots(source.clean_drive_name("爱情_剧情_阿_甘正_传")).name == "阿甘正传"
+
+    _fake_quark(monkeypatch, [
+        {"file_name": "爱情_剧情_阿_甘正_传", "fid": "F1", "dir": True},
+    ])
+    out = source.QuarkOwnSource(_QuarkCfg()).pool(1)
+
+    assert out[0].name == "阿甘正传", "标题要用洗过的名字"
+    assert out[0].origin == "爱情_剧情_阿_甘正_传", "origin 留盘上原名，好回溯"
+
+
 # --- 工厂 ---
 
 def test_make_source_picks_by_pan() -> None:

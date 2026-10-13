@@ -286,6 +286,43 @@ DEFAULT_OWN_EXCLUDE = (
 )
 
 
+#: 盘名里常见的**题材前缀**（实测夸克根目录那批）。
+_GENRE_WORDS = frozenset({
+    "爱情", "剧情", "奇幻", "冒险", "科幻", "动作", "喜剧", "恐怖", "悬疑",
+    "战争", "犯罪", "动画", "纪录", "美剧", "韩剧", "日剧", "国产剧", "英剧",
+    "动漫", "电影", "综艺", "短剧", "有声", "小说", "游戏", "国漫",
+})
+
+
+def clean_drive_name(raw: str) -> str:
+    """盘里的目录名 → 更像资源名的样子。
+
+    实测（2026-10-13 夸克根目录）有一批是 `下划线分隔` 的：
+
+        爱情_剧情_阿_甘正_传      → 阿甘正传
+        奇幻_冒险_加勒_比海_盗     → 加勒比海盗
+
+    它被两用：既当前面的**题材前缀**，又**插在片名中间**规避关键词过滤。
+    不处理的话 `parse_title_slots` 只会把第一个题材词当资源名 ——
+    发出去就是一条标题叫「爱情」的帖子，读者完全不知道是什么。
+
+    做法：拆下划线 → 去掉**开头**的题材词 → 剩下的**直接拼起来**（因为中间那些
+    下划线本来就是硬插进去的）。
+
+    ⚠️ 只在**含下划线**时才动手。没有下划线的名字原样返回 ——
+    这条规则的依据是"下划线是分隔符"，对 `My Dearest` 这类名字不适用也不该适用。
+    """
+    s = (raw or "").strip()
+    if "_" not in s:
+        return s
+    parts = [p for p in s.split("_") if p]
+    if not parts:
+        return s
+    while parts and parts[0] in _GENRE_WORDS:
+        parts.pop(0)
+    return "".join(parts) if parts else s
+
+
 class QuarkOwnSource(Source):
     """从**我方**夸克盘里**已有的**资源直接开链（不转存）。
 
@@ -378,7 +415,9 @@ class QuarkOwnSource(Source):
                 if not looks_like_resource(name, allow_adult=self._allow_adult):
                     skipped += 1
                     continue
-                slots = parse_title_slots(name)
+                # ⚠️ 解析用**清洗后**的名字（下划线分隔的题材前缀要拆掉），
+                #    但 `origin` 留原名 —— 出了事要能回到盘上那一条。
+                slots = parse_title_slots(clean_drive_name(name))
                 # 根目录这层的名字很长（`…4K REMUX原盘 杜比视界 国英音轨 特效字幕`），
                 # 清洗后太短的说明取不出像样的标题，发了也没人知道是什么。
                 if len(slots.name) < 2 or slots.name in _SKIP_EXACT:
@@ -449,7 +488,7 @@ class XunleiSource(Source):
                 else:
                     skipped += 1
                 continue
-            slots = parse_title_slots(raw)
+            slots = parse_title_slots(clean_drive_name(raw))
             # 迅雷盘里的目录名很脏（`W-伪装z男（更至24无雾版新增小日记17.19…`），
             # 清洗后太短的说明这条路子取不出像样的资源名，跳过比发个怪标题强。
             if len(slots.name) < 2 or slots.name in _SKIP_EXACT:
