@@ -26,6 +26,19 @@ from typing import Any, Callable
 
 LogFn = Callable[[str], None]
 
+_CODE_RE = re.compile(r"code=(\d+)")
+
+
+def _err_code(reason: str) -> str:
+    """从转存失败原因里抠出错误码，便于归类统计。
+
+    实测见到的码：`41012` 好友取消了分享 / **`32003` 容量不足** /
+    `41010` 涉及违规 / `41008` 需要提取码 / `41019` 分享已过期。
+    归类的意义是**一眼看出根因**：30 个 `32003` 和 30 个 `41012` 是两件完全不同的事。
+    """
+    m = _CODE_RE.search(reason or "")
+    return f"code={m.group(1)}" if m else (reason or "")[:24]
+
 
 class SourceError(RuntimeError):
     """素材源不可用（未配置凭据 / 依赖缺失）—— **不是"没有素材"**。"""
@@ -101,7 +114,22 @@ class QuarkSource(Source):
         quark = QuarkDrive(self._cfg.quark.cookie)
         out: list[Resource] = []
         seen: set[str] = set()
+        fails: list[str] = []
         try:
+            # ★ 先把容量喊出来。实测（2026-10-13 09:00 那轮）夸克盘只剩 29 MB，
+            #   42 次转存里 30 次报 `32003 capacity limit` —— 而日志里只看得到
+            #   一串"转存失败"，根因（盘满了）得从错误码里猜。
+            try:
+                qt = quark.quota()
+                free_mb = qt["free"] / 1024 ** 2
+                log(f"   夸克盘 {qt['used']/1024**4:.1f}/{qt['total']/1024**4:.1f} TB，"
+                    f"剩余 {free_mb:.0f} MB")
+                if free_mb < 1024:
+                    log("   ⚠️ 夸克盘几乎满了 —— **新的转存会全部失败**，"
+                        "本轮只能靠盘里已经有的（先查后转那条路）")
+            except Exception as exc:  # noqa: BLE001 - 查不到容量不该拦住选材
+                log(f"   （查容量失败：{str(exc)[:60]}）")
+
             for row in rows:
                 if len(out) >= need:
                     break
@@ -116,6 +144,7 @@ class QuarkSource(Source):
                                            save_dir=self._cfg.quark.save_dir,
                                            title=slots.name)
                 if not tr.ok:
+                    fails.append(_err_code(tr.reason))
                     log(f"   ⚠️ 转存失败 {slots.name[:20]}: {tr.reason[:50]}")
                     continue
                 out.append(Resource(slots.name, tr.share_url, tr.passcode,
@@ -123,6 +152,12 @@ class QuarkSource(Source):
                                     origin=row["title"]))
         finally:
             quark.close()
+        if fails:
+            from collections import Counter
+
+            top = Counter(fails).most_common(3)
+            log("   （转存失败 %d 次：%s）" % (
+                len(fails), "，".join(f"{k} ×{v}" for k, v in top)))
         return out
 
 

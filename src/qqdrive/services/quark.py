@@ -35,6 +35,8 @@ import httpx
 SHARE_HOST = "drive-pc.quark.cn"
 #: 文件操作接口
 FILE_HOST = "drive-h.quark.cn"
+#: 账号信息（容量/会员）接口
+MEMBER_HOST = "drive-pc.quark.cn"
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -389,6 +391,22 @@ class QuarkDrive:
         return True
 
     # --- 复合流程 ---
+
+    def quota(self) -> dict[str, int]:
+        """盘容量。返回 `{"used", "total", "free"}`（字节）。
+
+        ⚠️ **必须能查**：实测（2026-10-13 09:00 那轮）夸克盘只剩 **29 MB**（86 TB 用满），
+        于是 42 次转存里 **30 次**报 `code=32003 capacity limit` ——
+        而日志里看到的只是一串"转存失败"，看不出根因是**盘满了**。
+        有了它就能在选材一开始就把这句话喊出来。
+
+        ⚠️ `member` 接口的容量字段在**顶层**，不在 `data` 里（实测）。
+        """
+        d = self._get(MEMBER_HOST, "/1/clouddrive/member",
+                      {"pr": "ucpro", "fr": "pc"})
+        total = int(d.get("total_capacity") or 0)
+        used = int(d.get("use_capacity") or 0)
+        return {"used": used, "total": total, "free": max(0, total - used)}
 
     def find_existing_items(self, resource_name: str) -> list[dict[str, Any]]:
         """按资源名在盘里找**可用的**已有条目（已过滤种子/说明/广告）。

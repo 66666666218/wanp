@@ -260,11 +260,14 @@ class Store:
         gone = have - joined_ids
         with self.tx() as c:
             for gid in joined_ids:
-                # 新加入的补上时刻（已经有 joined_at 的不动 —— 它是"哪天加的"）
+                # ⚠️ 判据必须是**旧的 `joined` 值**（SQLite 的 UPDATE 表达式取的是改前那行），
+                #    不能用 `joined_at>0` —— 实测踩过：加这一列时所有老频道都是
+                #    `joined_at=0`，于是它们被**一次性盖成"今天加入"**，
+                #    「今日已加入 47/10」直接把当天额度吃光，入群阶段整个跳过。
                 c.execute(
                     """UPDATE channel
                           SET joined=1,
-                              joined_at=CASE WHEN joined_at>0 THEN joined_at ELSE ? END
+                              joined_at=CASE WHEN joined=1 THEN joined_at ELSE ? END
                         WHERE guild_id=?""", (int(time.time()), gid))
             for gid in gone:
                 c.execute("UPDATE channel SET joined=0 WHERE guild_id=?", (gid,))

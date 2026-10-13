@@ -464,8 +464,32 @@ def test_joined_today_counts_only_today(store: Store) -> None:
     assert store.joined_today() == 1
 
 
+def test_reconcile_joined_does_not_restamp_existing_members(store: Store) -> None:
+    """实测踩过（2026-10-13 09:00 那轮）：加 `joined_at` 这一列时，
+    所有老频道都是 `joined_at=0`，而判据写的是 `joined_at>0` ——
+    于是 `reconcile_joined` 把它们**一次性盖成"今天加入"**，
+    「今日已加入 47/10，额度用尽」直接把当天额度吃光，入群阶段整个跳过。
+
+    正确判据是**旧的 `joined` 值**：本来就已加入的不该被重新盖章。
+    """
+    store.upsert_channel(Channel(guild_id="OLD", joined=True))     # joined_at 仍是 0
+
+    store.reconcile_joined({"OLD"})
+
+    assert store.get_channel("OLD").joined is True
+    assert store.joined_today() == 0, "老成员不该算成今天加入的"
+
+
+def test_reconcile_joined_stamps_real_newcomers(store: Store) -> None:
+    store.upsert_channel(Channel(guild_id="NEW", joined=False))
+
+    store.reconcile_joined({"NEW"})
+
+    assert store.joined_today() == 1, "真的新加入的要记时刻"
+
+
 def test_mark_joined_does_not_move_the_timestamp(store: Store) -> None:
-    """重复标记不能把 `joined_at` 越推越远，否则"每天几个"永远算不对。"""
+    """重复标记不能把 `joined_at` 越推越远，否则「每天几个」永远算不对。"""
     import time
 
     store.upsert_channel(Channel(guild_id="G1", joined=True))
