@@ -552,6 +552,88 @@ def test_pick_targets_skips_targets_that_hit_the_daily_cap(store: Store) -> None
 
     assert [t.guild_id for t in got] == ["G2"], "发满的 G1 不该再占名额"
 
+def test_dead_targets_uses_a_rate_threshold(store: Store) -> None:
+    """判据是**比率**不是"存活数 = 0"。
+
+    实测踩过（2026-10-13）：有目标从 2/2（100%）掉到 **1/6（17%）** ——
+    那明显不该继续投，但"存活数 = 0"的规则**抓不到它**，它会一直被投下去。
+    """
+    for i in range(6):
+        store.record_survival("G1", "C1", f"k{i}", alive=(i == 0))   # 1/6
+
+    dead = store.dead_targets(min_posts=3, max_rate=0.3)
+
+    assert len(dead) == 1 and dead[0]["rate"] == round(1 / 6, 3)
+
+
+def test_dead_targets_keeps_decent_ones(store: Store) -> None:
+    for i in range(5):
+        store.record_survival("G2", "C2", f"k{i}", alive=True)       # 5/5
+    for i in range(4):
+        store.record_survival("G3", "C3", f"k{i}", alive=(i < 2))    # 2/4 = 50%
+
+    dead = store.dead_targets(min_posts=3, max_rate=0.3)
+
+    assert dead == [], "5/5 与 50% 都该留着"
+
+
+def test_retire_dead_targets_marks_state(store: Store) -> None:
+    from qqdrive.services.rollout import retire_dead_targets
+
+    for i in range(6):
+        store.record_survival("G1", "C1", f"k{i}", alive=(i == 0))
+    store.mark_target_ok("G1", "C1")
+
+    dead = retire_dead_targets(_FakeApp(store), min_posts=3, max_rate=0.3)
+
+    assert len(dead) == 1
+    assert store.allowed_guild_ids() == set(), "退役后不该再放行"
+    assert "17%" in store.list_targets()[0]["note"]
+
+
+def test_join_new_can_be_restricted_to_discovered(store: Store) -> None:
+    """只加**刚搜索发现**的频道。
+
+    实测踩过（2026-10-13）：原来是"从所有未加入频道里按人数排前 10 个"，
+    于是加进来 9 个**小说群** —— 采了 212 条新帖却只解析出 9 条链接
+    （还全是非网盘链）。它们不产网盘资源，白占额度。
+    """
+    store.upsert_channel(Channel(guild_id="COOL", name="热门闲聊群", joined=False))
+    store.upsert_channel(Channel(guild_id="FOUND", name="网盘资源分享站", joined=False))
+    client = _FakeClient()
+
+    ok, _ = _run(Prospector(store, client).join_new(
+        limit=10, only_guild_ids={"FOUND"}))
+
+    assert ok == 1
+    assert [c[1]["guild_id"] for c in client.calls] == ["FOUND"]
+    assert store.get_channel("COOL").joined is False
+
+
+def test_join_new_unrestricted_when_none(store: Store) -> None:
+    """`only_guild_ids=None` = 不限制（手工 `--stages join` 时的兜底）。"""
+    store.upsert_channel(Channel(guild_id="A", joined=False))
+    store.upsert_channel(Channel(guild_id="B", joined=False))
+    client = _FakeClient()
+
+    ok, _ = _run(Prospector(store, client).join_new(limit=10))
+
+    assert ok == 2
+
+
+def test_daily_join_uses_only_this_runs_discoveries(store: Store, monkeypatch) -> None:
+    monkeypatch.setenv("DAILY_JOIN_LIMIT", "10")
+    store.upsert_channel(Channel(guild_id="OLD_NEW", joined=False))   # 库里早有，但不是本轮发现的
+    client = _FakeClient()
+    runner = DailyRunner(_FakeApp(store, client=client))
+    runner._fresh_ids = {"FRESH"}
+    store.upsert_channel(Channel(guild_id="FRESH", joined=False))
+
+    _run(runner._join(Prospector(store, client)))
+
+    assert [c[1]["guild_id"] for c in client.calls] == ["FRESH"]
+
+
 def test_join_guild_arg_is_uint64_guild_id() -> None:
     """实测踩过：写成 `guildId` 会被服务端 schema 挡回来，
     报 `Error at "/uint64GuildId": property "uint64GuildId" is missing`，

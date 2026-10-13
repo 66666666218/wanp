@@ -207,9 +207,12 @@ async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
     return dict(stat)
 
 
-def retire_dead_targets(app: Any, *, min_posts: int = 3, max_alive: int = 0,
+def retire_dead_targets(app: Any, *, min_posts: int = 3, max_rate: float = 0.3,
                         log: LogFn | None = None) -> list[dict]:
-    """把存活率归零的目标从自动投放里摘掉。
+    """把**存活率过低**的目标从自动投放里摘掉。
+
+    ⚠️ 判据是**比率**不是"存活数 = 0"：实测有目标从 2/2 掉到 **1/6（17%）**，
+    "存活数 = 0"抓不到它，它会一直被投下去。
 
     ⚠️ **样本不够不动手**（`min_posts`）：2 条帖子全被删也可能只是运气，
     拿它下架一个频道是过拟合。实测「二次元动漫资源库」6 条全删才是可信信号。
@@ -218,9 +221,9 @@ def retire_dead_targets(app: Any, *, min_posts: int = 3, max_alive: int = 0,
     以后能回答"当初为什么把它摘了"。
     """
     log = log or (lambda _m: None)
-    dead = app.store.dead_targets(min_posts=min_posts, max_alive=max_alive)
+    dead = app.store.dead_targets(min_posts=min_posts, max_rate=max_rate)
     for d in dead:
-        reason = f"存活率 0%（{d['alive']}/{d['total']}）"
+        reason = f"存活率 {d['rate']*100:.0f}%（{d['alive']}/{d['total']}）"
         app.store.retire_target(d["guild_id"], d["channel_id"], reason)
         log(f"   [退役] {d['guild_id']}/{d['channel_id']}  {reason}")
     if not dead:

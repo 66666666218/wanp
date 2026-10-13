@@ -818,7 +818,15 @@ publish_target(guild_id, channel_id, name, state, ok_count,
 | 动作 | 方法 | 效果 |
 | --- | --- | --- |
 | 发成功一次 | `Store.mark_target_ok()` | `state='ok'`，进入下一步的白名单 |
-| 存活率归零 | `Store.retire_target()` | `state='retired'`，**退出**白名单（不删行） |
+| 存活率过低 | `Store.retire_target()` | `state='retired'`，**退出**白名单（不删行） |
+
+⚠️ 退役判据是**存活率**（`DAILY_RETIRE_MAX_RATE=0.3` 且样本 ≥ `DAILY_RETIRE_MIN_POSTS`），
+**不是「存活数 = 0」**。实测有目标从 2/2 掉到 **1/6（17%）** ——
+「存活数 = 0」抓不到它，它会一直被投下去。
+
+⚠️ `join` 阶段只加**本轮搜索发现**的频道。原先按人数从全库排，
+实测加进来 9 个小说群 —— 采了 212 条新帖却只解析出 9 条链接（全是非网盘链），
+白占额度。搜索命中说明名字/简介贴着「网盘资源」，比「人多」靠谱。
 
 发布白名单 = `PUBLISH_ALLOWED_GUILDS` **∪** `publish_target.state='ok'` **∪**
 **当前已加入的频道**（`PUBLISH_TRUST_JOINED=true` 时，默认开）（见 `app.build_app`）。

@@ -278,6 +278,10 @@ class DailyConfig:
     rollout_per: int = field(default_factory=lambda: _env_int("DAILY_ROLLOUT_PER", 2))
     #: 存活率归零但**样本不足**时不退役（防过拟合）
     retire_min_posts: int = field(default_factory=lambda: _env_int("DAILY_RETIRE_MIN_POSTS", 3))
+    #: 存活率低于这个数就退役（**比率**，不是"存活数=0"）。
+    #: 实测有目标从 2/2 掉到 1/6（17%）—— "存活数=0"抓不到它，它会一直被投。
+    retire_max_rate: float = field(
+        default_factory=lambda: _env_float("DAILY_RETIRE_MAX_RATE", 0.3))
     #: 巡检最多查多少条已发帖
     alive_limit: int = field(default_factory=lambda: _env_int("DAILY_ALIVE_LIMIT", 200))
     #: 素材源（quark-own / quark / xunlei）。

@@ -127,6 +127,9 @@ class DailyRunner:
         self._cfg = app.config.daily
         self._dry = dry_run
         self._log: LogFn = log or (lambda _m: None)
+        #: 本轮**搜索发现**的频道 id（`_join` 只加这些）。
+        #: None = 没跑纳新阶段 → 不限制（手工 `--stages join` 时的兜底）。
+        self._fresh_ids: set[str] | None = None
         # 命令行覆盖（配置是 frozen dataclass，不能就地改）
         self._pan = pan or self._cfg.pan
         self._style = style or self._cfg.style
@@ -187,7 +190,7 @@ class DailyRunner:
 
     async def _retire(self) -> None:
         dead = retire_dead_targets(self._app, min_posts=self._cfg.retire_min_posts,
-                                   log=self._log)
+                                   max_rate=self._cfg.retire_max_rate, log=self._log)
         self.report.retired = len(dead)
 
     async def _sync(self) -> None:
@@ -197,6 +200,12 @@ class DailyRunner:
     async def _discover(self, prosp: Prospector) -> None:
         fresh = await prosp.discover(self._cfg.keywords, log=self._log)
         self.report.discovered = len(fresh)
+        # ★ 记下来给 `_join` 用：**只加刚发现的**。
+        #   实测踩过（2026-10-13）：原来是"从所有未加入频道里按人数排前 10 个"，
+        #   于是加进来 9 个**小说群** —— 采了 212 条新帖却只解析出 9 条链接
+        #   （还全是非网盘链）。它们是真人社区但**不产网盘资源**，白占额度。
+        #   搜索命中说明名字/简介贴着"网盘资源"，比"人多"靠谱得多。
+        self._fresh_ids = {c.guild_id for c in fresh}
         for c in fresh[:10]:
             self._log(f"   + {c.name or c.guild_id}  ({c.member_count} 人)")
 
@@ -213,7 +222,8 @@ class DailyRunner:
             self._log(f"   （今日已加入 {used}/{self._cfg.join_limit} 个，额度用尽）")
             return
         self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，本轮额度 {budget}")
-        ok, bad = await prosp.join_new(limit=budget, log=self._log)
+        ok, bad = await prosp.join_new(limit=budget, log=self._log,
+                                       only_guild_ids=self._fresh_ids)
         self.report.joined, self.report.join_failed = ok, bad
 
     async def _boards(self, prosp: Prospector) -> None:

@@ -115,8 +115,17 @@ class Prospector:
             log(f"   搜索「{kw}」: {len(hits)} 个命中，其中 {new} 个是新的")
         return fresh
 
-    async def join_new(self, *, limit: int = 10, log: LogFn | None = None) -> tuple[int, int]:
+    async def join_new(self, *, limit: int = 10, log: LogFn | None = None,
+                       only_guild_ids: set[str] | None = None) -> tuple[int, int]:
         """对"登记了但没加入"的频道执行 join。返回 (成功, 失败)。
+
+        Args:
+            only_guild_ids: 只在这些频道里挑（`None` = 不限）。
+                ⚠️ `daily` 传的是**本轮搜索发现**的频道。实测踩过（2026-10-13）：
+                原来是"从所有未加入频道里按人数排前 10 个"，于是加进来 **9 个小说群** ——
+                采了 212 条新帖却只解析出 9 条链接（还全是非网盘链）。
+                它们是真人社区，但**不产网盘资源**，白占额度。
+                搜索命中说明名字/简介贴着"网盘资源"，比"人多"靠谱得多。
 
         ⚠️ `limit` 是**必须**的护栏：一天涌进几十个频道比一天一个更可疑。
 
@@ -130,6 +139,8 @@ class Prospector:
         todo: list[Channel] = []
         for c in self._store.list_channels():
             if c.joined:
+                continue
+            if only_guild_ids is not None and c.guild_id not in only_guild_ids:
                 continue
             if is_permanent_join_error(c.join_error):
                 skipped += 1

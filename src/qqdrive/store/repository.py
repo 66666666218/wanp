@@ -645,8 +645,12 @@ class Store:
         sql += " ORDER BY last_ok_at DESC"
         return [dict(r) for r in self._conn.execute(sql, args)]
 
-    def dead_targets(self, *, min_posts: int = 3, max_alive: int = 0) -> list[dict]:
-        """存活率归零的目标 —— 该退役了。
+    def dead_targets(self, *, min_posts: int = 3, max_rate: float = 0.3) -> list[dict]:
+        """**存活率低于 `max_rate`** 的目标 —— 该退役了。
+
+        ⚠️ 判据是**比率**，不是"存活数 = 0"（2026-10-13 改）。
+        实测有目标从 2/2（100%）掉到 **1/6（17%）** —— 那明显不该继续投，
+        但"存活数 = 0"的规则**抓不到它**，它会一直被投下去。
 
         ⚠️ **样本不够不动手**（`min_posts`）：2 条帖子全被删也可能只是运气，
         拿它下架一个频道是过拟合。实测踩过 —— 「二次元动漫资源库」6 条全删
@@ -654,7 +658,7 @@ class Store:
         """
         out = []
         for r in self.survival_report():
-            if r["total"] >= min_posts and r["alive"] <= max_alive:
+            if r["total"] >= min_posts and r["rate"] < max_rate:
                 out.append(r)
         return out
 
