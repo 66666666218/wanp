@@ -636,10 +636,20 @@ _batch_copy(简介目录的文件 → 素材目录)  →  share_files([素材目
 
 `publish` / `rollout` 新增 `--pan`，素材来源由 `services/source.py` 决定：
 
-| `--pan` | 类 | 素材从哪来 | 是否转存 |
+| `--pan` | 类 | 素材从哪来 | 需要空间 |
 | --- | --- | --- | --- |
-| `quark`（默认） | `QuarkSource` | 采集到的**他人**分享链（`resource_link` 表） | 是 |
+| `quark-own`（默认） | `QuarkOwnSource` | **我方夸克盘里已有的**（`qqdrive`） | **否** |
+| `quark` | `QuarkSource` | 采集到的**他人**分享链（`resource_link` 表） | **是**（要转存） |
 | `xunlei` | `XunleiSource` | **我方**迅雷盘里已有的条目 | **否** |
+
+⚠️ **默认是 `quark-own` 而不是 `quark`**（2026-10-13 实测）：转存要空间，而我们的
+夸克盘 **86 TB 已满、只剩 29 MB** —— 42 次转存里 30 次报 `32003 capacity limit`，
+"转存→换链"整条路断掉。而**建分享链不占空间**：盘里已经躺着的东西，
+`create_share()` 一下就有链了。盘里的历史内容我们只占 ~1%（`qqdrive` 755 GB +
+`redian监听_*` ~150 GB），清理自己的东西**对 86 TB 没有意义**。
+
+`QuarkOwnSource` 的范围默认是 `cfg.quark.save_dir`（`qqdrive`）——
+那是**我们为发布而转存进来**的，不是盘里其它历史内容。
 
 统一出参：
 

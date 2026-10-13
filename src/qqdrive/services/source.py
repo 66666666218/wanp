@@ -243,6 +243,93 @@ def looks_like_resource(raw_name: str, *, allow_adult: bool = False) -> bool:
     return name not in _SKIP_EXACT
 
 
+class QuarkOwnSource(Source):
+    """从**我方**夸克盘里**已有的**资源直接开链（不转存）。
+
+    为什么需要它（2026-10-13 实测）：**转存要空间，建分享链不要**。
+    我们的夸克盘 86 TB 已满（剩余 29 MB），每次转存都报
+    `code=32003 capacity limit` —— "转存→换成我方链"这条路整条断掉。
+    但盘里已经躺着的东西，`create_share()` 一下就有链了，**一分空间都不占**。
+
+    范围默认是 `cfg.quark.save_dir`（`qqdrive`）—— 那是**我们为发布而转存进来**的，
+    不是盘里其它历史内容。要扩大范围改 `dir_name`。
+    """
+
+    pan = "quark-own"
+
+    def __init__(self, cfg: Any, *, dir_name: str = "",
+                 allow_adult: bool = False) -> None:
+        self._cfg = cfg
+        self._dir = dir_name or cfg.quark.save_dir
+        self._allow_adult = allow_adult
+
+    def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
+        from qqdrive.services.composer import resource_key
+        from qqdrive.services.format_analysis import parse_title_slots
+        from qqdrive.services.quark import QuarkDrive, QuarkError
+
+        log = log or (lambda _m: None)
+        if not self._cfg.quark.enabled:
+            raise SourceError("未配置 QUARK_COOKIE")
+
+        quark = QuarkDrive(self._cfg.quark.cookie)
+        out: list[Resource] = []
+        seen: set[str] = set()
+        skipped = adult = failed = 0
+        try:
+            fid = "0"
+            if self._dir:
+                found = quark.find_existing(self._dir)
+                if not found:
+                    raise SourceError(f"夸克盘里找不到目录「{self._dir}」")
+                fid = found
+            kids = quark.list_dir(fid, size=200)
+            log(f"   我方夸克盘「{self._dir or '根'}」下 {len(kids)} 项")
+
+            for k in kids:
+                if len(out) >= need:
+                    break
+                name = str(k.get("file_name") or "")
+                kid = str(k.get("fid") or "")
+                if not kid or not name:
+                    continue
+                if not self._allow_adult and is_adult(name):
+                    adult += 1
+                    continue
+                # ⚠️ 这里也要把 allow_adult 传下去 —— 否则 `--allow-adult` 只过了
+                #    上面那关，又在这里被同一条规则挡回去（实测被测试抓到）。
+                if not looks_like_resource(name, allow_adult=self._allow_adult):
+                    skipped += 1
+                    continue
+                slots = parse_title_slots(name)
+                if len(slots.name) < 2 or slots.name in _SKIP_EXACT:
+                    skipped += 1
+                    continue
+                key = resource_key(slots.name)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    sid = quark.create_share([kid], slots.name)
+                    url, pwd = quark.share_password(sid)
+                except QuarkError as exc:
+                    failed += 1
+                    log(f"   ⚠️ 建链失败 {slots.name[:18]}: {str(exc)[:50]}")
+                    continue
+                out.append(Resource(slots.name, url, pwd,
+                                    tuple(slots.specs), slots.status, slots.category,
+                                    origin=name))
+        finally:
+            quark.close()
+        if skipped:
+            log(f"   （跳过 {skipped} 个不像资源的条目）")
+        if adult:
+            log(f"   （跳过 {adult} 个含成人标记的；要发得加 --allow-adult）")
+        if failed:
+            log(f"   （建链失败 {failed} 个）")
+        return out
+
+
 class XunleiSource(Source):
     """从**我方**迅雷盘里已有的资源直接开链（不转存）。"""
 
@@ -334,15 +421,24 @@ def _content_clean(folder: dict[str, Any]) -> bool:
 
 
 #: 可用的素材源
-SOURCES: dict[str, type[Source]] = {"quark": QuarkSource, "xunlei": XunleiSource}
+SOURCES: tuple[str, ...] = ("quark-own", "quark", "xunlei")
 
 
 def make_source(pan: str, cfg: Any, store_path: str, *,
                 exclude_guild: str = "", allow_adult: bool = False) -> Source:
-    """按网盘类型建素材源。"""
-    cls = SOURCES.get((pan or "").strip().lower())
-    if cls is None:
-        raise SourceError(f"未知素材源 {pan!r}（可选：{'/'.join(SOURCES)}）")
-    if cls is QuarkSource:
+    """按网盘类型建素材源。
+
+    | `pan` | 类 | 需要空间 |
+    | --- | --- | --- |
+    | `quark-own`（默认） | `QuarkOwnSource` | **否**（盘里已有，直接开链） |
+    | `quark` | `QuarkSource` | 是（要转存） |
+    | `xunlei` | `XunleiSource` | **否**（盘里已有，直接开链） |
+    """
+    key = (pan or "").strip().lower()
+    if key == "quark-own":
+        return QuarkOwnSource(cfg, allow_adult=allow_adult)
+    if key == "quark":
         return QuarkSource(cfg, store_path, exclude_guild=exclude_guild)
-    return cls(allow_adult=allow_adult)
+    if key == "xunlei":
+        return XunleiSource(allow_adult=allow_adult)
+    raise SourceError(f"未知素材源 {pan!r}（可选：{'/'.join(SOURCES)}）")

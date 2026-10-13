@@ -596,8 +596,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("guild_id", help="目标频道（必须在发布白名单内）")
     s.add_argument("channel_id", help="目标版块")
     s.add_argument("--limit", type=int, default=1, help="本次发几条，默认 1")
-    s.add_argument("--pan", default="quark", choices=("quark", "xunlei"),
-                   help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
+    s.add_argument("--pan", default="quark-own",
+                   choices=("quark-own", "quark", "xunlei"),
+                   help="素材源：quark-own=用我方夸克盘里已有的（不转存，默认）；"
+                        "quark=转存他人链（需空间）；xunlei=用我方迅雷盘里已有的")
     s.add_argument("--style", default="guide",
                    choices=("minimal", "guide", "spec", "full", "category"))
     s.add_argument("--allow-adult", action="store_true",
@@ -607,8 +609,10 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("rollout", help="对多个外部频道成批投放")
     s.add_argument("targets", help="guild_id:channel_id[:名称]，逗号分隔多个")
     s.add_argument("--per", type=int, default=3, help="每个目标发几条，默认 3")
-    s.add_argument("--pan", default="quark", choices=("quark", "xunlei"),
-                   help="素材源：quark=转存他人链；xunlei=用我方迅雷盘里已有的资源")
+    s.add_argument("--pan", default="quark-own",
+                   choices=("quark-own", "quark", "xunlei"),
+                   help="素材源：quark-own=用我方夸克盘里已有的（不转存，默认）；"
+                        "quark=转存他人链（需空间）；xunlei=用我方迅雷盘里已有的")
     s.add_argument("--style", default="minimal",
                    choices=("minimal", "guide", "spec", "full", "category", "status"))
     s.add_argument("--allow-adult", action="store_true",
@@ -622,8 +626,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--stages", default="",
                    help="只跑指定阶段（逗号分隔）：retire,sync,discover,join,boards,"
                         "collect,resolve,rollout,alive；留空=全跑")
-    s.add_argument("--pan", default="", choices=("", "quark", "xunlei"),
-                   help="素材源，留空取 DAILY_PAN")
+    s.add_argument("--pan", default="", choices=("", "quark-own", "quark", "xunlei"),
+                   help="素材源，留空取 DAILY_PAN（默认 quark-own）")
     s.add_argument("--style", default="",
                    choices=("", "minimal", "guide", "spec", "full", "category", "status"),
                    help="拟稿形式，留空取 DAILY_STYLE")

@@ -248,6 +248,144 @@ def test_empty_folder_is_skipped(monkeypatch) -> None:
     assert source.XunleiSource().pool(1) == []
 
 
+# --- quark-own：从我方盘里已有的资源开链（不转存）---
+
+class _QuarkCfg:
+    class quark:                      # noqa: N801
+        enabled = True
+        cookie = "fake-cookie"
+        save_dir = "qqdrive"
+
+
+def _fake_quark(monkeypatch, items: list[dict], *, dir_fid: str | None = "DIRFID"):
+    """装一个假的 QuarkDrive，返回记录建链请求的列表。"""
+    from qqdrive.services import quark as Q
+
+    made: list[tuple[list[str], str]] = []
+
+    class _Fake:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def find_existing(self, name: str) -> str:
+            return dir_fid or ""
+
+        def list_dir(self, fid: str = "0", *, size: int = 200) -> list[dict]:
+            return list(items)
+
+        def create_share(self, fids: list[str], title: str,
+                         expire_days: int = 7) -> str:
+            made.append((fids, title))
+            return "sid-1"
+
+        def share_password(self, sid: str) -> tuple[str, str]:
+            return "https://pan.quark.cn/s/fake", "abcd"
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(Q, "QuarkDrive", _Fake)
+    return made
+
+
+_OWN_ITEMS = [
+    {"file_name": "沧元图", "fid": "F1", "dir": True, "size": 0},
+    {"file_name": "2027版 一轮复习训练（高质量）", "fid": "F2", "dir": True, "size": 0},
+    {"file_name": "A开头游戏", "fid": "J1", "dir": True, "size": 0},   # 脚手架
+    {"file_name": "F-浮力汇总（🥩🚗）", "fid": "A1", "dir": True, "size": 0},  # 硬性成人
+]
+
+
+def test_quark_own_creates_links_without_transferring(monkeypatch) -> None:
+    """核心价值：**建分享链不占空间**。
+
+    实测（2026-10-13）夸克盘 86 TB 满、只剩 29 MB，`32003 capacity limit`
+    让"转存→换链"整条路断掉 —— 但盘里已经躺着的东西开个链就能发。
+    """
+    made = _fake_quark(monkeypatch, _OWN_ITEMS)
+    out = source.QuarkOwnSource(_QuarkCfg()).pool(5)
+
+    assert [r.name for r in out] == ["沧元图", "一轮复习训练"]
+    assert all(r.share_url == "https://pan.quark.cn/s/fake" for r in out)
+    assert all(r.passcode == "abcd" for r in out)
+    assert [m[0] for m in made] == [["F1"], ["F2"]], "只用盘里已有的 fid 建链"
+    assert out[0].origin == "沧元图", "origin 留盘里的原始名"
+
+
+def test_quark_own_filters_scaffolding_and_adult(monkeypatch) -> None:
+    made = _fake_quark(monkeypatch, _OWN_ITEMS)
+    source.QuarkOwnSource(_QuarkCfg()).pool(5)
+    assert ["J1"] not in [m[0] for m in made], "索引壳不该建链"
+    assert ["A1"] not in [m[0] for m in made], "硬性成人标记默认跳过"
+
+
+def test_quark_own_adult_can_be_allowed(monkeypatch) -> None:
+    made = _fake_quark(monkeypatch, _OWN_ITEMS)
+    source.QuarkOwnSource(_QuarkCfg(), allow_adult=True).pool(5)
+    assert ["A1"] in [m[0] for m in made]
+
+
+def test_quark_own_stops_at_need(monkeypatch) -> None:
+    made = _fake_quark(monkeypatch, _OWN_ITEMS)
+    source.QuarkOwnSource(_QuarkCfg()).pool(1)
+    assert len(made) == 1, "建链也是请求，不能顺手建一堆"
+
+
+def test_quark_own_raises_when_dir_missing(monkeypatch) -> None:
+    _fake_quark(monkeypatch, _OWN_ITEMS, dir_fid=None)
+    with pytest.raises(source.SourceError, match="找不到目录"):
+        source.QuarkOwnSource(_QuarkCfg()).pool(1)
+
+
+def test_quark_own_survives_share_failure(monkeypatch) -> None:
+    from qqdrive.services import quark as Q
+
+    _fake_quark(monkeypatch, _OWN_ITEMS)
+
+    class _Boom:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def find_existing(self, name):
+            return "DIRFID"
+
+        def list_dir(self, fid="0", *, size=200):
+            return list(_OWN_ITEMS)
+
+        def create_share(self, fids, title, expire_days=7):
+            if fids == ["F1"]:
+                raise Q.QuarkError("建链失败")
+            return "sid"
+
+        def share_password(self, sid):
+            return "https://x", ""
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(Q, "QuarkDrive", _Boom)
+    out = source.QuarkOwnSource(_QuarkCfg()).pool(5)
+    assert [r.name for r in out] == ["一轮复习训练"], "一个失败不该毁掉整批"
+
+
+def test_make_source_quark_own() -> None:
+    assert isinstance(source.make_source("quark-own", _QuarkCfg(), ""),
+                      source.QuarkOwnSource)
+    assert isinstance(source.make_source("QUARK-OWN", _QuarkCfg(), ""),
+                      source.QuarkOwnSource)
+
+
+def test_quark_own_requires_cookie() -> None:
+    class _NoCookie:
+        class quark:                  # noqa: N801
+            enabled = False
+            cookie = ""
+            save_dir = "qqdrive"
+
+    with pytest.raises(source.SourceError, match="QUARK_COOKIE"):
+        source.QuarkOwnSource(_NoCookie()).pool(1)
+
+
 # --- 工厂 ---
 
 def test_make_source_picks_by_pan() -> None:

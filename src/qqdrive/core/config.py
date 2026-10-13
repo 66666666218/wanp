@@ -280,8 +280,13 @@ class DailyConfig:
     retire_min_posts: int = field(default_factory=lambda: _env_int("DAILY_RETIRE_MIN_POSTS", 3))
     #: 巡检最多查多少条已发帖
     alive_limit: int = field(default_factory=lambda: _env_int("DAILY_ALIVE_LIMIT", 200))
-    #: 素材源（quark / xunlei）
-    pan: str = field(default_factory=lambda: _env_str("DAILY_PAN", "quark"))
+    #: 素材源（quark-own / quark / xunlei）。
+    #:
+    #: ⚠️ 默认 `quark-own` = **从我方夸克盘里已有的资源直接开链**，不转存。
+    #: 为什么默认它：转存要空间，而我们的夸克盘 86 TB 已满（2026-10-13 实测只剩 29 MB），
+    #: `quark` 那条路每次都报 `32003 capacity limit`。
+    #: 建分享链**不占空间** —— 盘里已有的东西开个链就能发。
+    pan: str = field(default_factory=lambda: _env_str("DAILY_PAN", "quark-own"))
     #: 拟稿形式
     style: str = field(default_factory=lambda: _env_str("DAILY_STYLE", "minimal"))
     #: 日报落盘目录
