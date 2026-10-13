@@ -27,6 +27,17 @@ LogFn = Callable[[str], None]
 #: 巡检已发帖时的间隔（秒）—— 读接口 0.4 QPS 是可持续的，2 秒很宽裕。
 ALIVE_GAP = 2.0
 
+#: 撞到写限流后的**首次**退避秒数，之后翻倍。
+#:
+#: 实测（2026-10-13 17:00 那轮）：`PUBLISH_GAP_SECONDS=30` 的**固定**间隔已经不够 ——
+#: 连续 16 条全部 `操作过于频繁`，而当时的实现只是"记一笔、换下一个目标"，
+#: 于是它**一直在撞同一堵墙**，每撞一次都在加深限流。
+RATE_BACKOFF = 60.0
+RATE_BACKOFF_MAX = 600.0
+#: 连续撞几次限流就**结束本轮**。
+#: 平台明确在说"太频繁"，继续撞只会把恢复时间推得更远；剩下的留给下一轮。
+MAX_RATE_HITS = 5
+
 
 @dataclass(slots=True)
 class Target:
@@ -46,20 +57,25 @@ class RolloutStats:
     blocked: int = 0
     #: 被自家护栏挡下的目标数（白名单 / 每日上限）
     rejected: int = 0
+    #: **撞平台写限流的次数**。与 fail 分开：这个数一高就说明该降速了。
+    rate_limited: int = 0
     fail: int = 0
     pool: int = 0
     targets: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
-                "rejected": self.rejected, "fail": self.fail,
-                "pool": self.pool, "targets": self.targets}
+                "rejected": self.rejected, "rate_limited": self.rate_limited,
+                "fail": self.fail, "pool": self.pool, "targets": self.targets}
 
 
 async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   style: str = "minimal", pan: str = "quark",
                   dry_run: bool = False, allow_adult: bool = False,
                   own_dir: str = "", own_exclude: tuple[str, ...] = (),
+                  rate_backoff: float = RATE_BACKOFF,
+                  rate_backoff_max: float = RATE_BACKOFF_MAX,
+                  max_rate_hits: int = MAX_RATE_HITS,
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
 
@@ -93,6 +109,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
 
     gap = app.config.publish.gap_seconds
     pi = 0
+    rate_hits = 0
     for t in targets:
         log(f"--- {t.name} ({t.guild_id}/{t.channel_id}) ---")
         got = 0
@@ -105,32 +122,53 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
             if res.ok:
                 got += 1
                 stats.ok += 1
+                rate_hits = 0                # 成功了就说明限流过去了
                 log(f"   ✅ {draft.title[:26]}  → {res.feed_id or '-'}")
                 pi += 1
+                await asyncio.sleep(gap)
             elif res.duplicated:
+                # 纯本地判断，没碰平台 —— **不用等**
                 stats.dup += 1
-                pi += 1                      # 换下一个资源
+                pi += 1
                 continue
-            elif res.blocked:
-                stats.blocked += 1
-                log(f"   ⛔ {res.error[:60]}")
-                break                        # 整个目标不可发，换下一个目标
             elif res.rejected:
                 # ★ **被自家护栏挡下也要停**。实测踩过：2026-10-12 21:00 那轮，
                 #   「115网盘影视交流」被白名单拒了 14 次，每次都 `pi += 1`，
                 #   **把整个素材池吃干净了** —— 后面所有目标一条都发不出去。
                 #   护栏拒绝是"这个目标不该投"，不是"换个资源再试"。
+                #   同样是本地判断，不用等。
                 stats.rejected += 1
                 log(f"   🚫 {res.error[:60]}")
                 break
+            elif res.blocked:
+                stats.blocked += 1
+                log(f"   ⛔ {res.error[:60]}")
+                await asyncio.sleep(gap)     # blocked 是**平台**回的，占它的写配额
+                break                        # 整个目标不可发，换下一个目标
+            elif res.rate_limited:
+                # ★ **平台在说"太频繁了" —— 必须真退避，而且不能一直撞。**
+                #   实测（2026-10-13 17:00 那轮）：30 秒的固定间隔已经不够了，
+                #   连续 16 条全部限流，而实现只是"记一笔、换下一个目标"，
+                #   于是它一直在撞同一堵墙 —— 每撞一次都在加深限流。
+                stats.rate_limited += 1
+                rate_hits += 1
+                if rate_hits >= max_rate_hits:
+                    log(f"   ⛔ 连续 {rate_hits} 次限流 —— 平台在压我们，"
+                        f"本轮就此打住（剩下的留到下一轮）")
+                    return stats
+                wait = min(rate_backoff * (2 ** (rate_hits - 1)), rate_backoff_max)
+                log(f"   ⏳ 撞限流，退避 {wait:.0f}s（第 {rate_hits} 次）")
+                await asyncio.sleep(wait)
+                continue                     # ⚠️ 不推进 pi：这条资源还没发出去
             else:
                 stats.fail += 1
                 log(f"   ❌ {draft.title[:22]}  {res.error[:52]}")
                 if app.publisher.tripped(t.guild_id, t.channel_id):
                     log("   [熔断] 该目标连续失败达上限，跳过")
+                    await asyncio.sleep(gap)
                     break
                 pi += 1                      # 失败不算"已发"，换下一个资源
-            await asyncio.sleep(gap)
+                await asyncio.sleep(gap)
         log("")
     return stats
 

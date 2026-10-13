@@ -63,6 +63,9 @@ class PublishResult:
     duplicated: bool = False
     #: True = 该版块不可发，已记入黑名单
     blocked: bool = False
+    #: True = **撞到平台写限流**（`操作过于频繁`）。与普通失败分开 ——
+    #: 限流必须**退避**，不能按普通间隔继续撞同一堵墙。
+    rate_limited: bool = False
     #: True = **被我们自己的护栏挡下**（白名单 / 每日上限）。
     #: 与 blocked 的区别：这不是平台拒绝，是本地策略拒绝 ——
     #: 但**调用方同样必须停止对这个目标的尝试**（见 rollout 里的说明）。
@@ -225,6 +228,7 @@ class Publisher:
             data = await self._client.call("publish-feed", args)
         except RateLimitError as exc:
             res.error = f"触发限流: {exc}"
+            res.rate_limited = True
             self._bump(guild_id, channel_id)
             return res
         except QQDriveError as exc:

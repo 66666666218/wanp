@@ -643,6 +643,119 @@ def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> N
     assert stats.rejected == 1 and stats.fail == 0
 
 
+def test_rollout_backs_off_and_aborts_on_sustained_rate_limit(
+        store: Store, monkeypatch) -> None:
+    """实测踩过（2026-10-13 17:00）：30 秒的**固定**间隔已经不够，
+    连续 16 条全部限流 —— 而当时的实现只是"记一笔、换下一个目标"，
+    于是它**一直在撞同一堵墙**，每撞一次都在加深限流。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(30)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    tried: list[str] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            tried.append(draft.title)
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, error="触发限流: 操作过于频繁",
+                                 rate_limited=True)
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    targets = [Target("甲", "G1", "C1"), Target("乙", "G2", "C2")]
+    stats = _run(R.rollout(app, targets, per=2, rate_backoff=0.01,
+                           rate_backoff_max=0.02, max_rate_hits=3))
+
+    assert len(tried) == 3, "撞够上限就该**结束本轮**，别再撞"
+    assert stats.rate_limited == 3
+    assert stats.ok == 0
+
+
+def test_rollout_resets_rate_counter_after_a_success(store: Store, monkeypatch) -> None:
+    """限流偶尔来一下不该直接结束本轮 —— 成功即清零。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(30)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    seq = iter([True, False, True, False] * 10)     # 限流 / 成功 交替
+    calls = {"n": 0}
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            calls["n"] += 1
+            rl = next(seq)
+            return PublishResult(ok=not rl, guild_id=gid, channel_id=ch,
+                                 title=draft.title, feed_id="" if rl else "F",
+                                 error="触发限流" if rl else "",
+                                 rate_limited=rl)
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=3,
+                           rate_backoff=0.01, max_rate_hits=2))
+
+    assert stats.ok == 3, "交替出现时限流计数会被清零，不该提前结束"
+    assert stats.rate_limited >= 1
+
+
+def test_duplicated_does_not_wait(store: Store, monkeypatch) -> None:
+    """`duplicated` 是**纯本地**判断（查库），没碰平台 —— 不用等间隔。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(50)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    # gap 设成很大：只要有 sleep 就会明显拖慢；本地跳过就不该有
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "30")
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, duplicated=True)
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    t0 = __import__("time").time()
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=2))
+    elapsed = __import__("time").time() - t0
+
+    assert stats.dup == len(pool), "全判重就把池子走完（都是本地判断）"
+    assert elapsed < 5, "本地判重不该按平台间隔等（实测踩过：白等 30 秒）"
+
+
 def test_rollout_treats_plain_failure_as_retry_with_next_resource(
         store: Store, monkeypatch) -> None:
     """对照组：普通失败（非护栏、非黑名单）**应该**换下一个资源继续试。"""
