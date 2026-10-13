@@ -618,7 +618,7 @@ def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> N
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
 
     class _Src:
-        def pool(self, need, log=None):
+        def pool(self, need, log=None, skip_keys=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
@@ -653,7 +653,7 @@ def test_rollout_treats_plain_failure_as_retry_with_next_resource(
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(5)]
 
     class _Src:
-        def pool(self, need, log=None):
+        def pool(self, need, log=None, skip_keys=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())

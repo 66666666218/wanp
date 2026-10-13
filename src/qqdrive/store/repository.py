@@ -320,6 +320,26 @@ class Store:
             "SELECT COUNT(*) FROM channel WHERE joined=1 AND joined_at>=?",
             (midnight(ts),)).fetchone()[0])
 
+    def published_keys_for(self, targets: list[tuple[str, str]]) -> set[str]:
+        """这些目标已经发过的 `resource_key`。
+
+        ⚠️ **选材时必须跳过它们**（2026-10-13 实测）：`pool()` 每轮从盘里
+        **顺序取前 N 条**，而发布去重是**按目标**的 —— 第一轮把前 30 条用掉后，
+        第二轮 `pi` 从头走全是重复，走到池子尽头就没了。
+        **结果是"扩大取材范围"根本不产生新材料，只是反复拿同样那几条。**
+
+        注意是**并集**（这些目标里任一个发过的都跳过），不是逐目标判断：
+        这样池子里每一条对**每个**目标都是新的，一圈下来不会有空转。
+        代价是同一个资源不会在同一轮里发给两个目标 —— 换来的是"每轮都有产出"。
+        """
+        out: set[str] = set()
+        for gid, cid in targets:
+            rows = self._conn.execute(
+                "SELECT resource_key FROM publish_record WHERE guild_id=? AND channel_id=?",
+                (gid, cid)).fetchall()
+            out |= {str(r[0]) for r in rows}
+        return out
+
     def published_today(self, guild_id: str, channel_id: str,
                         ts: int | None = None) -> int:
         """该目标**今天**已发成功几条。

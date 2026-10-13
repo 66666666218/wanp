@@ -59,6 +59,7 @@ class RolloutStats:
 async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   style: str = "minimal", pan: str = "quark",
                   dry_run: bool = False, allow_adult: bool = False,
+                  own_dir: str = "", own_exclude: tuple[str, ...] = (),
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
 
@@ -75,8 +76,15 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     #    ×3 等于为用不上的素材白白转存/建链一堆。
     want = per * len(targets) + 5
     log(f"[准备] {len(targets)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
-    src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult)
-    pool = src.pool(want, log=log)
+    src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult,
+                      own_dir=own_dir, own_exclude=own_exclude)
+    # ★ 选材时**跳过这些目标已经发过的**。
+    #   不跳的话 `pool()` 每轮从头顺序取，第二轮取到的还是同样那几条、
+    #   全被判重复，走到池子尽头就没了 —— 于是"扩大取材范围"根本不产生新材料。
+    skip = app.store.published_keys_for([(t.guild_id, t.channel_id) for t in targets])
+    if skip:
+        log(f"   目标已发过 {len(skip)} 个资源，选材跳过")
+    pool = src.pool(want, log=log, skip_keys=skip)
     stats.pool = len(pool)
     log(f"[准备] 备选池 {len(pool)} 条")
     if not pool:

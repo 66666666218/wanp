@@ -318,7 +318,9 @@ class DailyRunner:
                   ", ".join(f"{t.name[:12]}" for t in targets[:8]))
         stats = await rollout(self._app, targets, per=self._per,
                               style=self._style, pan=self._pan,
-                              dry_run=self._dry, log=self._log)
+                              dry_run=self._dry, log=self._log,
+                              own_dir=self._cfg.own_dir,
+                              own_exclude=self._cfg.own_exclude)
         self.report.rollout = stats.as_dict()
 
     async def _alive(self) -> None:

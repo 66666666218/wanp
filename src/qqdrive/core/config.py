@@ -287,6 +287,13 @@ class DailyConfig:
     #: `quark` 那条路每次都报 `32003 capacity limit`。
     #: 建分享链**不占空间** —— 盘里已有的东西开个链就能发。
     pan: str = field(default_factory=lambda: _env_str("DAILY_PAN", "quark-own"))
+    #: `quark-own` 的取材目录。**留空 = 整个盘**（根目录非容器项 + 各容器下一层）。
+    #: 指定目录名则只看那一个目录。
+    own_dir: str = field(default_factory=lambda: _env_str("DAILY_OWN_DIR", ""))
+    #: **追加**到默认保守名单上的排除项（逗号分隔的子串）。
+    #: 默认名单见 `services/source.DEFAULT_OWN_EXCLUDE`，不会被替换掉。
+    own_exclude: tuple[str, ...] = field(
+        default_factory=lambda: _env_list("DAILY_OWN_EXCLUDE", ()))
     #: 拟稿形式
     style: str = field(default_factory=lambda: _env_str("DAILY_STYLE", "minimal"))
     #: 日报落盘目录

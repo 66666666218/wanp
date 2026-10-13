@@ -334,7 +334,7 @@ def test_quark_own_stops_at_need(monkeypatch) -> None:
 def test_quark_own_raises_when_dir_missing(monkeypatch) -> None:
     _fake_quark(monkeypatch, _OWN_ITEMS, dir_fid=None)
     with pytest.raises(source.SourceError, match="找不到目录"):
-        source.QuarkOwnSource(_QuarkCfg()).pool(1)
+        source.QuarkOwnSource(_QuarkCfg(), dir_name="qqdrive").pool(1)
 
 
 def test_quark_own_survives_share_failure(monkeypatch) -> None:
@@ -375,6 +375,22 @@ def test_make_source_quark_own() -> None:
                       source.QuarkOwnSource)
 
 
+def test_quark_own_skips_already_published_keys(monkeypatch) -> None:
+    """选材必须跳过"这些目标已经发过的"。
+
+    不跳的话 `pool()` 每轮从头顺序取，第二轮取到的还是同样那几条、全被判重复，
+    走到池子尽头就没了 —— "扩大取材范围"根本不产生新材料（2026-10-13 实测）。
+    """
+    from qqdrive.services.composer import resource_key
+
+    made = _fake_quark(monkeypatch, _OWN_ITEMS)
+    out = source.QuarkOwnSource(_QuarkCfg()).pool(
+        5, skip_keys={resource_key("沧元图")})
+
+    assert [r.name for r in out] == ["一轮复习训练"], "已发过的不该再进池子"
+    assert [m[0] for m in made] == [["F2"]], "也不该为它再建一次链"
+
+
 def test_quark_own_requires_cookie() -> None:
     class _NoCookie:
         class quark:                  # noqa: N801
@@ -384,6 +400,99 @@ def test_quark_own_requires_cookie() -> None:
 
     with pytest.raises(source.SourceError, match="QUARK_COOKIE"):
         source.QuarkOwnSource(_NoCookie()).pool(1)
+
+
+# --- 整个盘的模式（dir_name 留空）---
+
+def _fake_tree(monkeypatch, tree: dict[str, list[dict]]):
+    """按 fid 返回不同子项的假盘。"""
+    from qqdrive.services import quark as Q
+
+    made: list[tuple[list[str], str]] = []
+
+    class _Fake:
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def find_existing(self, name: str) -> str:
+            return name
+
+        def list_dir(self, fid: str = "0", *, size: int = 200) -> list[dict]:
+            return list(tree.get(str(fid), []))
+
+        def create_share(self, fids: list[str], title: str,
+                         expire_days: int = 7) -> str:
+            made.append((fids, title))
+            return "sid"
+
+        def share_password(self, sid: str) -> tuple[str, str]:
+            return "https://pan.quark.cn/s/fake", ""
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(Q, "QuarkDrive", _Fake)
+    return made
+
+
+def test_quark_own_whole_drive_descends_containers(monkeypatch) -> None:
+    """根目录那层大多是**容器**（`qqdrive`、`redian监听_*`、`来自：分享`…）。
+
+    把容器本身当资源发出去毫无意义（分享一个叫「qqdrive」的目录给读者？），
+    所以容器要**下探一层**，自己不进候选。
+    """
+    tree = {
+        "0": [
+            {"file_name": "qqdrive", "fid": "C1", "dir": True},
+            {"file_name": "漫威蜘蛛侠系列三部合集 4K REMUX原盘 杜比视界", "fid": "R1",
+             "dir": True},
+        ],
+        "C1": [
+            {"file_name": "沧元图", "fid": "F1", "dir": True},
+            {"file_name": "A开头游戏", "fid": "J1", "dir": True},     # 脚手架
+        ],
+    }
+    made = _fake_tree(monkeypatch, tree)
+    out = source.QuarkOwnSource(_QuarkCfg()).pool(5)
+    names = [r.name for r in out]
+
+    assert "沧元图" in names, "容器里的子项要能取到"
+    assert "qqdrive" not in names, "容器本身不能当资源发出去"
+    fids = [m[0] for m in made]
+    assert ["C1"] not in fids, "不该给容器建链"
+    assert ["J1"] not in fids, "容器里的脚手架同样要挡"
+
+
+def test_quark_own_excludes_personal_and_ad_dirs(monkeypatch) -> None:
+    """实测根目录里有私人文件（`泰罗六期班录像`）和**把微信号写进目录名**的广告目录
+    （`平台有限制 …地球号 hey_kiddo25…`）—— 发出去就是散播别人的联系方式，
+    而且收不回来。
+    """
+    tree = {"0": [
+        {"file_name": "泰罗六期班录像", "fid": "P1", "dir": True},
+        {"file_name": "E2E验证", "fid": "P2", "dir": True},
+        {"file_name": "新建文件夹", "fid": "P3", "dir": True},
+        {"file_name": "平台有限制 有问题地球号 hey_kiddo25", "fid": "P4", "dir": True},
+        {"file_name": "沧元图", "fid": "R1", "dir": True},
+    ]}
+    made = _fake_tree(monkeypatch, tree)
+
+    source.QuarkOwnSource(_QuarkCfg()).pool(5)
+
+    assert [m[0] for m in made] == [["R1"]], "私人/广告目录一个都不能发"
+
+
+def test_quark_own_exclude_is_additive(monkeypatch) -> None:
+    """传进来的排除项是**追加**，不该把默认那份保守名单顶掉。"""
+    tree = {"0": [
+        {"file_name": "泰罗六期班录像", "fid": "P1", "dir": True},
+        {"file_name": "沧元图", "fid": "R1", "dir": True},
+    ]}
+    made = _fake_tree(monkeypatch, tree)
+
+    source.QuarkOwnSource(_QuarkCfg(), exclude=("沧元图",)).pool(5)
+
+    assert made == [], "默认名单 + 自定义项，两个都该被挡"
 
 
 # --- 工厂 ---

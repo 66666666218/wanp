@@ -22,6 +22,7 @@ import re
 import sqlite3
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from collections.abc import Iterator
 from typing import Any, Callable
 
 LogFn = Callable[[str], None]
@@ -70,8 +71,17 @@ class Source(ABC):
     pan: str = ""
 
     @abstractmethod
-    def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
-        """准备至少 `need` 条可发布素材（拿不到那么多就返回已有的）。"""
+    def pool(self, need: int, *, log: LogFn | None = None,
+             skip_keys: set[str] | None = None) -> list[Resource]:
+        """准备至少 `need` 条可发布素材（拿不到那么多就返回已有的）。
+
+        Args:
+            skip_keys: **已经发过的** `resource_key` 集合 —— 必须跳过。
+                ⚠️ 不传它的后果很实在：`pool()` 每轮是从头顺序取的，
+                而发布去重是**按目标**的 —— 第一轮把前 N 条用掉后，
+                第二轮取到的还是同样那几条，全被判重复，走到池子尽头就没了。
+                于是"扩大取材范围"根本不产生新材料（2026-10-13 实测）。
+        """
 
 
 class QuarkSource(Source):
@@ -84,7 +94,8 @@ class QuarkSource(Source):
         self._store_path = store_path
         self._exclude = exclude_guild
 
-    def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
+    def pool(self, need: int, *, log: LogFn | None = None,
+             skip_keys: set[str] | None = None) -> list[Resource]:
         from qqdrive.services.composer import resource_key
         from qqdrive.services.format_analysis import parse_title_slots
         from qqdrive.services.quark import QuarkDrive
@@ -115,6 +126,7 @@ class QuarkSource(Source):
         out: list[Resource] = []
         seen: set[str] = set()
         fails: list[str] = []
+        skipped = 0
         try:
             # ★ 先把容量喊出来。实测（2026-10-13 09:00 那轮）夸克盘只剩 29 MB，
             #   42 次转存里 30 次报 `32003 capacity limit` —— 而日志里只看得到
@@ -139,6 +151,9 @@ class QuarkSource(Source):
                 key = resource_key(slots.name)
                 if not key or key in seen:
                     continue
+                if skip_keys and key in skip_keys:      # 这些目标已经发过了
+                    skipped += 1
+                    continue
                 seen.add(key)
                 tr = quark.bring_and_share(row["share_url"], resource_name=row["title"],
                                            save_dir=self._cfg.quark.save_dir,
@@ -152,6 +167,8 @@ class QuarkSource(Source):
                                     origin=row["title"]))
         finally:
             quark.close()
+        if skipped:
+            log(f"   （跳过 {skipped} 个已发过 / 取不出名字的）")
         if fails:
             from collections import Counter
 
@@ -243,6 +260,32 @@ def looks_like_resource(raw_name: str, *, allow_adult: bool = False) -> bool:
     return name not in _SKIP_EXACT
 
 
+#: 根目录里这些是**容器**（要下探一层），不是资源本身。
+#: 实测 2026-10-13 的根目录：`qqdrive`（我们的 176 项）+ `redian监听_*`×19 +
+#: 夸克自己的 `来自：/夸克上传/夸克云解压` + redian 的 `监听宣传`。
+#: 把它们**整个**当资源发出去毫无意义（分享一个叫"qqdrive"的目录给读者？）。
+DEFAULT_OWN_CONTAINERS = (
+    "qqdrive", "redian监听", "来自：", "夸克上传", "夸克云解压", "监听宣传",
+)
+
+#: **永不发布**的条目（子串匹配）。
+#:
+#: 默认这份是"看着就像私人的 / 明显不是资源 / 名字里带联系方式"的：
+#:   · `E2E验证`、`新建文件夹` —— 自己的测试与临时目录
+#:   · `泰罗六期班录像` —— 看着是个人课程录像，发到公开频道收不回来
+#:   · `卫星号`/`地球号`/`hey_kiddo`/`平台有限制`/`若和谐` ——
+#:     实测有一批目录**把微信号写进了目录名**（`平台有限制 …有问题地球号 hey_kiddo25…`），
+#:     这种发出去就是把别人的联系方式散播出去
+#:   · `网盘拉新` —— 同行推广教程
+#:
+#: ⚠️ 这份名单是**保守**的：宁可少发，不可发错。要放宽改 `DAILY_OWN_EXCLUDE`
+#:    （逗号分隔，会**追加**到这份默认名单上）。
+DEFAULT_OWN_EXCLUDE = (
+    "E2E验证", "新建文件夹", "泰罗六期班录像",
+    "卫星号", "地球号", "平台有限制", "若和谐", "网盘拉新", "hey_kiddo",
+)
+
+
 class QuarkOwnSource(Source):
     """从**我方**夸克盘里**已有的**资源直接开链（不转存）。
 
@@ -251,19 +294,59 @@ class QuarkOwnSource(Source):
     `code=32003 capacity limit` —— "转存→换成我方链"这条路整条断掉。
     但盘里已经躺着的东西，`create_share()` 一下就有链了，**一分空间都不占**。
 
-    范围默认是 `cfg.quark.save_dir`（`qqdrive`）—— 那是**我们为发布而转存进来**的，
-    不是盘里其它历史内容。要扩大范围改 `dir_name`。
+    `dir_name` 留空（默认）= **整个盘**：根目录的非容器项 + 各容器下的一层子项。
+    指定 `dir_name` 则只看那一个目录。
     """
 
     pan = "quark-own"
 
     def __init__(self, cfg: Any, *, dir_name: str = "",
-                 allow_adult: bool = False) -> None:
+                 allow_adult: bool = False,
+                 exclude: tuple[str, ...] = ()) -> None:
         self._cfg = cfg
-        self._dir = dir_name or cfg.quark.save_dir
+        self._dir = dir_name
         self._allow_adult = allow_adult
+        # 传进来的排除项是**追加**，不是替换 —— 默认那份保守名单不该被误删
+        self._exclude = DEFAULT_OWN_EXCLUDE + tuple(exclude or ())
 
-    def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
+    def _excluded(self, name: str) -> bool:
+        return any(x and x in name for x in self._exclude)
+
+    @staticmethod
+    def _is_container(name: str) -> bool:
+        return any(name.startswith(c) for c in DEFAULT_OWN_CONTAINERS)
+
+    def _iter_items(self, quark, log: LogFn) -> Iterator[dict[str, Any]]:
+        """惰性产出候选条目（找到 `need` 个就能提前停，不用把整个盘列完）。"""
+        if self._dir:
+            fid = quark.find_existing(self._dir)
+            if not fid:
+                raise SourceError(f"夸克盘里找不到目录「{self._dir}」")
+            yield from quark.list_dir(fid, size=200)
+            return
+
+        root = quark.list_dir("0", size=200)
+        log(f"   我方夸克盘根目录 {len(root)} 项")
+        containers = 0
+        for item in root:
+            name = str(item.get("file_name") or "")
+            if self._excluded(name):
+                continue
+            if not self._is_container(name):
+                yield item
+                continue
+            # 容器：下探一层。**不把容器本身当资源**。
+            containers += 1
+            try:
+                for sub in quark.list_dir(str(item.get("fid") or ""), size=200):
+                    if not self._excluded(str(sub.get("file_name") or "")):
+                        yield sub
+            except Exception as exc:  # noqa: BLE001 - 一个容器列不动不该毁掉整批
+                log(f"   ⚠️ 列「{name[:16]}」失败：{str(exc)[:40]}")
+        log(f"   （下探了 {containers} 个容器目录）")
+
+    def pool(self, need: int, *, log: LogFn | None = None,
+             skip_keys: set[str] | None = None) -> list[Resource]:
         from qqdrive.services.composer import resource_key
         from qqdrive.services.format_analysis import parse_title_slots
         from qqdrive.services.quark import QuarkDrive, QuarkError
@@ -275,23 +358,17 @@ class QuarkOwnSource(Source):
         quark = QuarkDrive(self._cfg.quark.cookie)
         out: list[Resource] = []
         seen: set[str] = set()
-        skipped = adult = failed = 0
+        skipped = adult = excluded = failed = 0
         try:
-            fid = "0"
-            if self._dir:
-                found = quark.find_existing(self._dir)
-                if not found:
-                    raise SourceError(f"夸克盘里找不到目录「{self._dir}」")
-                fid = found
-            kids = quark.list_dir(fid, size=200)
-            log(f"   我方夸克盘「{self._dir or '根'}」下 {len(kids)} 项")
-
-            for k in kids:
+            for k in self._iter_items(quark, log):
                 if len(out) >= need:
                     break
                 name = str(k.get("file_name") or "")
                 kid = str(k.get("fid") or "")
                 if not kid or not name:
+                    continue
+                if self._excluded(name):
+                    excluded += 1
                     continue
                 if not self._allow_adult and is_adult(name):
                     adult += 1
@@ -302,11 +379,17 @@ class QuarkOwnSource(Source):
                     skipped += 1
                     continue
                 slots = parse_title_slots(name)
+                # 根目录这层的名字很长（`…4K REMUX原盘 杜比视界 国英音轨 特效字幕`），
+                # 清洗后太短的说明取不出像样的标题，发了也没人知道是什么。
                 if len(slots.name) < 2 or slots.name in _SKIP_EXACT:
                     skipped += 1
                     continue
                 key = resource_key(slots.name)
                 if not key or key in seen:
+                    skipped += 1
+                    continue
+                if skip_keys and key in skip_keys:      # 这些目标已经发过了
+                    skipped += 1
                     continue
                 seen.add(key)
                 try:
@@ -325,6 +408,8 @@ class QuarkOwnSource(Source):
             log(f"   （跳过 {skipped} 个不像资源的条目）")
         if adult:
             log(f"   （跳过 {adult} 个含成人标记的；要发得加 --allow-adult）")
+        if excluded:
+            log(f"   （按排除名单跳过 {excluded} 个）")
         if failed:
             log(f"   （建链失败 {failed} 个）")
         return out
@@ -338,7 +423,8 @@ class XunleiSource(Source):
     def __init__(self, *, allow_adult: bool = False) -> None:
         self._allow_adult = allow_adult
 
-    def pool(self, need: int, *, log: LogFn | None = None) -> list[Resource]:
+    def pool(self, need: int, *, log: LogFn | None = None,
+             skip_keys: set[str] | None = None) -> list[Resource]:
         from qqdrive.services import xunlei as xl
         from qqdrive.services.composer import resource_key
         from qqdrive.services.format_analysis import parse_title_slots
@@ -371,6 +457,9 @@ class XunleiSource(Source):
                 continue
             key = resource_key(slots.name)
             if not key or key in seen:
+                continue
+            if skip_keys and key in skip_keys:          # 这些目标已经发过了
+                skipped += 1
                 continue
             # ⚠️ **目录名干净不代表内容干净**（实测踩过）：`最新漫剧分享（ai漫剧）`
             #    这名字人畜无害，里面却是 8 个分集、其中一个叫 `4.浮力汇总（🥩🚗）`；
@@ -425,7 +514,8 @@ SOURCES: tuple[str, ...] = ("quark-own", "quark", "xunlei")
 
 
 def make_source(pan: str, cfg: Any, store_path: str, *,
-                exclude_guild: str = "", allow_adult: bool = False) -> Source:
+                exclude_guild: str = "", allow_adult: bool = False,
+                own_dir: str = "", own_exclude: tuple[str, ...] = ()) -> Source:
     """按网盘类型建素材源。
 
     | `pan` | 类 | 需要空间 |
@@ -436,7 +526,8 @@ def make_source(pan: str, cfg: Any, store_path: str, *,
     """
     key = (pan or "").strip().lower()
     if key == "quark-own":
-        return QuarkOwnSource(cfg, allow_adult=allow_adult)
+        return QuarkOwnSource(cfg, dir_name=own_dir, allow_adult=allow_adult,
+                              exclude=own_exclude)
     if key == "quark":
         return QuarkSource(cfg, store_path, exclude_guild=exclude_guild)
     if key == "xunlei":
