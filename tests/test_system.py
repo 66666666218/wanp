@@ -672,6 +672,9 @@ async def test_publisher_skips_duplicate(tmp_path):
         assert r1.ok and r1.duplicated is False
         assert r2.ok is False and r2.duplicated is True
         assert fake.calls == 1, "第二次不该真的调用发布接口"
+        # ⚠️ 单号模式**没有号名**（空串），日志就不打 `[号名]` 前缀 ——
+        #    打出来既噪音，又容易让人误以为"多号已启用"。
+        assert r1.account == ""
     finally:
         store.close()
 

@@ -448,6 +448,7 @@ async def test_publish_retries_with_another_account_when_not_joined(tmp_path):
         assert fake.publish_calls == 2, "第一个号不行 → 换第二个号重试"
         assert r.blocked is False
         assert not store.is_blocked("G", "C")
+        assert r.account == labels[0], "要记下**实际是哪个号发出去的**"
     finally:
         store.close()
 

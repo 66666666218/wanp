@@ -82,6 +82,12 @@ class PublishResult:
     #:    补齐入群就能发。2026-10-16 实测：轮换把两个未入群的号推上来，
     #:    21:14–21:20 一轮**误拉黑 9 个好版块**，之后这些版块再也不会被选中。
     account_not_joined: bool = False
+    #: 这条**实际是哪个号发出去的**（多号轮换时才有意义）。
+    #:
+    #: ⚠️ 必须记下来：否则"轮换到底有没有生效"只能靠推断 ——
+    #: 2026-10-16 实测跑完一轮 6 条全绿，但要确认三号有没有真的被用到，
+    #: 只能去翻冷却时间戳倒推，很脆。
+    account: str = ""
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -89,7 +95,7 @@ class PublishResult:
     def as_dict(self) -> dict[str, Any]:
         return {"ok": self.ok, "guild_id": self.guild_id, "channel_id": self.channel_id,
                 "title": self.title, "feed_id": self.feed_id,
-                "post_share_url": self.share_url,
+                "post_share_url": self.share_url, "account": self.account,
                 "duplicated": self.duplicated, "blocked": self.blocked,
                 "account_not_joined": self.account_not_joined,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
@@ -194,14 +200,18 @@ class Publisher:
         self._notice = log
 
     def _current_account_name(self) -> str:
-        """当前发帖号的名字（单号模式返回"主号"占位）。"""
+        """当前发帖号的名字。
+
+        ⚠️ **单号模式返回空串**，不是"主号"之类的占位 —— 调用方据此决定要不要
+        打印 `[号名]` 前缀；单号时打出来只会是噪音（而且容易让人以为"多号已启用"）。
+        """
         pool = getattr(self._client, "account_pool", None)
         if pool is None:
-            return "当前号"
+            return ""
         try:
-            return str(getattr(pool.current(), "name", "") or "当前号")
+            return str(getattr(pool.current(), "name", "") or "")
         except Exception:  # noqa: BLE001
-            return "当前号"
+            return ""
 
     async def _account_out_of_guild(self, guild_id: str) -> bool:
         """当前发帖号是否**不在** ``guild_id`` 里。
@@ -297,6 +307,8 @@ class Publisher:
         for attempt in range(tries):
             if pool is not None:
                 pool.rotate()
+            # 记下这一发用的是哪个号 —— 成功与失败都要能回答"是谁发的/谁失败的"。
+            res.account = self._current_account_name()
             try:
                 data = await self._client.call("publish-feed", args)
                 published = True

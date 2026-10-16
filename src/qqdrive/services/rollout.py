@@ -148,7 +148,8 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 got += 1
                 stats.ok += 1
                 rate_hits = 0                # 成功了就说明限流过去了
-                log(f"   ✅ {draft.title[:26]}  → {res.feed_id or '-'}")
+                who = f"[{res.account}] " if res.account else ""
+                log(f"   ✅ {who}{draft.title[:26]}  → {res.feed_id or '-'}")
                 pi += 1
                 await asyncio.sleep(gap)
             elif res.duplicated:
