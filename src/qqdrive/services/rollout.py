@@ -59,6 +59,11 @@ class RolloutStats:
     rejected: int = 0
     #: **撞平台写限流的次数**。与 fail 分开：这个数一高就说明该降速了。
     rate_limited: int = 0
+    #: 「暂无权限」但**根因是发帖号不在频道里**的次数（账号问题，非版块问题）。
+    #:
+    #: ⚠️ 单列一项、且**不并入 blocked** —— 二者在日志里长得一模一样，
+    #: 混在一起就会把"该去补入群"误读成"版块不可发"（2026-10-16 实测误读）。
+    not_joined: int = 0
     fail: int = 0
     pool: int = 0
     targets: int = 0
@@ -66,6 +71,7 @@ class RolloutStats:
     def as_dict(self) -> dict[str, int]:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
                 "rejected": self.rejected, "rate_limited": self.rate_limited,
+                "not_joined": self.not_joined,
                 "fail": self.fail, "pool": self.pool, "targets": self.targets}
 
 
@@ -87,6 +93,13 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     stats = RolloutStats(targets=len(targets))
     if not targets:
         return stats
+
+    # ★ 把日志接到 Publisher 上 —— 否则「暂无权限但**不**拉黑」这个判断
+    #   在日志里完全看不见，跟版块级拒绝长得一模一样（2026-10-16 就是这样
+    #   误读了 21:00 那轮，把"账号没入群"当成"版块不可发"）。
+    pub = getattr(app, "publisher", None)
+    if pub is not None and hasattr(pub, "set_log"):
+        pub.set_log(log)
 
     # ⚠️ 备选池的余量是 **+5 条**而不是早期的 **×3**：
     #    现在每个名额都要付一次**真实的写操作**（夸克=转存、迅雷=建分享），
@@ -157,6 +170,12 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 log(f"   ⛔ {res.error[:60]}")
                 await asyncio.sleep(gap)     # blocked 是**平台**回的，占它的写配额
                 break                        # 整个目标不可发，换下一个目标
+            elif res.account_not_joined:
+                # ★ 发帖号不在这个频道里 —— 换素材重试是**纯浪费**（同一句话会回来）。
+                #   但**不记黑名单**：版块是好的，号补齐入群就能发。
+                stats.not_joined += 1
+                log(f"   🔑 {res.error[:100]}")
+                break                        # 换下一个目标
             elif res.rate_limited:
                 # ★ **平台在说"太频繁了" —— 必须真退避，而且不能一直撞。**
                 #   实测（2026-10-13 17:00 那轮）：30 秒的固定间隔已经不够了，

@@ -353,7 +353,7 @@ def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
             xt._batch_copy(h, todo, folder_id)      # noqa: SLF001
             return ""
 
-        return True, xt._with_captcha_retry(_once)   # noqa: SLF001
+        return True, xt._with_captcha_retry(_once, cred)   # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
@@ -400,7 +400,13 @@ def upload_file(local_path: str, *, parent_id: str, file_name: str | None = None
         r = requests.post(f"{xt._API}/drive/v1/files", headers=h, timeout=25, json={
             "name": name, "parent_id": parent_id, "size": size,
             "kind": "drive#file", "upload_type": 2})
-        j = r.json()
+        # ⚠️ **必须用 `xt._json(r)` 而不是 `r.json()`**：redian 的 `_json` 会把
+        #    `captcha_invalid` 转成 `_CaptchaExpired` 抛出来，`_with_captcha_retry`
+        #    才能接住、重铸 captcha、重跑一次。裸 `r.json()` 拿到的是一坨
+        #    `{'error': 'captcha_invalid'}` 的 dict，外层只看到"建文件失败"，
+        #    自愈**永远不会触发**（2026-10-16 实测：captcha 过期后上传一直失败，
+        #    表面上像是"迅雷上传废了"）。
+        j = xt._json(r)
         form = j.get("form") or {}
         mp = dict(form.get("multi_parts") or {})
         url = str(form.get("url") or "").rstrip("/")
@@ -413,8 +419,102 @@ def upload_file(local_path: str, *, parent_id: str, file_name: str | None = None
         return {"id": str(((j.get("file") or {}).get("id")) or ""), "name": name,
                 "size": size, "skipped": False}
 
-    result = xt._with_captcha_retry(_once)                   # noqa: SLF001
+    result = xt._with_captcha_retry(_once, cred)             # noqa: SLF001
     return dict(result or {})
+
+
+# --- 删除（回收站）---
+
+def _delete_with(h: dict, file_id: str, timeout: float = 30.0) -> None:
+    """用**已有 headers** 删一个文件（内部用，避免为每个 id 重复签发凭据）。"""
+    import requests
+    xt = _load()
+    r = requests.delete(f"{xt._API}/drive/v1/files/{file_id}", headers=h, timeout=timeout)
+    if r.status_code in (200, 204):
+        return
+    body = r.text[:200]
+    # ⚠️ 先过 `xt._json`：它把 `captcha_invalid` 转成 `_CaptchaExpired` 抛出来，
+    #    `_with_captcha_retry` 才能续签重试。**这里是捕获前的唯一机会** ——
+    #    少了这行，captcha 一过期删除就永久失败（2026-10-16 实测撞到）。
+    xt._json(r)                                              # noqa: SLF001
+    # ⚠️ 不存在**视作成功**：`_with_captcha_retry` 是把整个 `_once` 重跑一遍的，
+    #    上一轮已经删掉的 id 会被再删一次 —— 若这里抛错，重试就永远卡在
+    #    "已删掉的那个"上，明明成功也报失败。
+    if r.status_code == 404 or "file_not_found" in body:
+        return
+    raise XunleiError(f"删除失败 HTTP {r.status_code}: {body}")
+
+
+def delete_file(file_id: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    """把迅雷盘里的一个文件**移入回收站**（不是彻底删除）。
+
+    原语（2026-10-16 从 redian 的 `trash_files` 移植，本仓实测跑通）::
+
+        DELETE {_API}/drive/v1/files/{file_id}   → 成功回 ``{}``
+
+    ⚠️ 三个真的踩过的坑：
+
+      · **`/drive/v1/files/trash` 不是删除接口** —— `POST` 回 501、`DELETE` 回
+        ``file_not_found``；正解是**路径里带 id** 的 ``DELETE /drive/v1/files/{id}``。
+      · **没有批量接口** —— 只能逐个删，所以本函数只收一个 id（批量见 `delete_many`）。
+      · **必须包 `_with_captcha_retry`** —— 裸调必撞 ``captcha_invalid``（error_code=9）。
+        这曾经被误读成"迅雷没有可用的删除原语"，于是「去引流」长期降级为跳过 ——
+        真因只是没走 captcha 自愈。
+
+    ⚠️ 顺带记住：`upload_file` 是**幂等**的（同名直接 ``skipped``），所以
+    "换简介图"必须**先删后传** —— 不删的话新图根本进不去，而调用方以为传成功了。
+    """
+    xt = _load()
+    cred = _cred()
+
+    def _once() -> dict[str, Any]:
+        h = xt._drive_headers(xt._fresh_cred(cred))          # noqa: SLF001
+        _delete_with(h, file_id, timeout)
+        return {"id": file_id, "deleted": True}
+
+    return dict(xt._with_captcha_retry(_once, cred) or {})   # noqa: SLF001
+
+
+def delete_many(file_ids: list[str], *, gap: float = 0.0) -> dict[str, Any]:
+    """逐个删除（迅雷没有批量删除）。**不抛异常**，把失败列出来。
+
+    返回 ``{"deleted": [...], "failed": [{"id": ..., "error": ...}]}``。
+    """
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for i, fid in enumerate(file_ids):
+        try:
+            delete_file(fid)
+            deleted.append(fid)
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"id": fid, "error": f"{type(exc).__name__}: {exc}"})
+        if gap and i < len(file_ids) - 1:
+            time.sleep(gap)
+    return {"deleted": deleted, "failed": failed}
+
+
+def delete_by_name(name: str, *, parent_id: str) -> dict[str, Any]:
+    """删掉目录里**所有**叫 ``name`` 的文件（同一个凭据会话里先列后删）。
+
+    换简介图用这个最省事：目录里可能因为历史原因同时躺着新图和旧图
+    （百度那边就发生过"同名被自动改名"，一份变两份），一次清干净再传。
+    返回 ``{"name": ..., "deleted": [id, ...]}``。
+    """
+    xt = _load()
+    cred = _cred()
+    removed: list[str] = []
+
+    def _once() -> list[str]:
+        h = xt._drive_headers(xt._fresh_cred(cred))          # noqa: SLF001
+        ids = [str(f.get("id") or "") for f in _list_with(h, parent_id)
+               if str(f.get("name") or "") == name and f.get("id")]
+        for fid in ids:
+            _delete_with(h, fid)
+            removed.append(fid)
+        return ids
+
+    xt._with_captcha_retry(_once, cred)                      # noqa: SLF001
+    return {"name": name, "deleted": removed}
 
 
 def _list_with(h: dict, folder_id: str) -> list[dict[str, Any]]:
@@ -541,7 +641,7 @@ def _intro_ids() -> list[str]:
             h = xt._drive_headers(xt._fresh_cred(cred))    # noqa: SLF001
             return xt._intro_file_ids(h, intro_dir, "")    # noqa: SLF001
 
-        return xt._with_captcha_retry(_once)           # noqa: SLF001
+        return xt._with_captcha_retry(_once, cred)     # noqa: SLF001
     except Exception:  # noqa: BLE001
         return []
 

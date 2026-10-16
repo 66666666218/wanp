@@ -20,7 +20,7 @@ import json
 import pytest
 
 from qqdrive.channels.base import BaseChannelClient
-from qqdrive.core.errors import RateLimitError
+from qqdrive.core.errors import ChannelError, RateLimitError
 from qqdrive.channels.qq_accounts import (
     COOLDOWN_SECONDS, QQAccount, QQAccountPool, QQAccountsError,
     RotatingTokenProvider, _mask, _read_token_file, scan_qq_accounts,
@@ -386,3 +386,91 @@ async def test_success_after_switch_clears_cooldown(tmp_path):
     r2 = await pub.publish("G", "C2", compose("乙资源", "https://pan.quark.cn/s/2"))
     assert r2.ok is True
     assert not pool.is_cooling(pool.current()), "发成功的号不该还在冷却"
+
+
+# ---------------------------------------------------------------------------
+# 换号重试：当前号进不了这个频道 ⇒ 换下一个号，而不是整轮放弃目标
+# ---------------------------------------------------------------------------
+
+class _JoinedAwareClient(BaseChannelClient):
+    """按**当前号**决定它在不在频道里 —— 复刻真实约束。
+
+    ⚠️ 必须按号区分：这正是 2026-10-16 实测到的情形 ——
+    「频道成员人数已达上限」的频道里**只有老号在**，新号永远加不进去。
+    """
+
+    name = "joined-aware"
+
+    def __init__(self, pool, joined_by_label: dict[str, set[str]]) -> None:
+        self.account_pool = pool
+        self.joined = joined_by_label
+        self.publish_calls = 0
+        self.probes = 0
+
+    def _cur(self) -> set[str]:
+        return self.joined.get(self.account_pool.current().label, set())
+
+    async def call(self, action, arguments):
+        if action == "get-my-join-guild-info":
+            self.probes += 1
+            return {"msgRspSortGuilds": [{"uint64GuildId": g} for g in self._cur()]}
+        self.publish_calls += 1
+        if str(arguments.get("guild_id")) in self._cur():
+            return {"feed_id": f"F{self.publish_calls}", "share_url": "https://x"}
+        raise ChannelError("当前暂无权限")
+
+
+@pytest.mark.asyncio
+async def test_publish_retries_with_another_account_when_not_joined(tmp_path):
+    """★ 当前号没入群 ⇒ **换号重试**，不能整轮放弃这个目标。
+
+    实测（2026-10-16）：满员频道只有老号在里面，新号永远加不进 ——
+    不换号意味着"轮到新号时这个目标本轮必然发空"，而调用方会把它当成
+    "这个目标不可发"直接跳过。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    labels = [a.label for a in pool.accounts]
+    # ⚠️ 顺序有讲究：`publish()` 会先 `rotate()` 再发，而 `rotate()` 从 cursor=0
+    #    推进到 1 ⇒ **第一发用的是 accounts[1]**。所以把"不在群里"的那个放在 1 号位，
+    #    才能真的测到"换号"这一步。
+    fake = _JoinedAwareClient(pool, {labels[0]: {"G"}, labels[1]: set()})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is True, "换了号之后应该发成功"
+        assert fake.publish_calls == 2, "第一个号不行 → 换第二个号重试"
+        assert r.blocked is False
+        assert not store.is_blocked("G", "C")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_gives_up_without_blocking_when_no_account_joined(tmp_path):
+    """所有号都不在频道里 ⇒ 放弃这个目标，但**绝不拉黑版块**。"""
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    fake = _JoinedAwareClient(pool, {a.label: set() for a in pool.accounts})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is False
+        assert r.account_not_joined is True
+        assert r.blocked is False
+        assert fake.publish_calls == 2, "两个号各试一次"
+        assert not store.is_blocked("G", "C"), "★ 版块是好的，不能拉黑"
+    finally:
+        store.close()

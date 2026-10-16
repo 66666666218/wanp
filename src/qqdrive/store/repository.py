@@ -611,6 +611,22 @@ class Store:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM publish_blocklist ORDER BY blocked_at DESC")]
 
+    def unblock_target(self, guild_id: str, channel_id: str) -> bool:
+        """撤销一条黑名单。返回**是否真的删掉了**。
+
+        ⚠️ 为什么必须有撤销通道：黑名单是"撞一次记一辈子"的，
+        而**误拉黑是会发生的** —— 2026-10-16 实测：QQ 对"版块永久不可发"和
+        "你这个号没入群"回的是**同一句话**（`当前暂无权限`），于是轮换把两个
+        未入群的号推上来时，一次误拉黑 9 个好版块。没有撤销通道 ⇒ 那些版块
+        **永远**不会再被选中，且没人知道为什么变少了。
+        """
+        with self.tx() as c:
+            cur = c.execute(
+                "DELETE FROM publish_blocklist WHERE guild_id=? AND channel_id=?",
+                (guild_id, channel_id))
+            deleted = cur.rowcount > 0
+        return deleted
+
     # --- publish_target（可发版块台账）---
 
     def mark_target_ok(self, guild_id: str, channel_id: str, *,

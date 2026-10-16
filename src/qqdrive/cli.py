@@ -398,7 +398,7 @@ def _links(status: str, guild_id: str, limit: int) -> int:
     return 0
 
 
-def _qq_accounts() -> int:
+def _qq_accounts(check_joins: bool = False) -> int:
     """发帖 QQ 号池：列出（**只显示脱敏凭据**）。
 
     为什么单独一个命令：QQ 号与网盘号是**两套完全不同的凭据**（一个是发帖身份，
@@ -426,11 +426,14 @@ def _qq_accounts() -> int:
         try:
             _usable, phantom = scan_qq_accounts(cfg.channel.qq_accounts_file)
         except Exception:  # noqa: BLE001
-            phantom = []
+            _usable, phantom = [], []
         for acc in phantom:
             print(f"  ⚠️ 「{acc.name}」的 token 取不到"
                   f"（{acc.token_file or '未填 token_file'}）—— 先导出再重启轮换")
         print("  单号时系统行为与加这个功能之前完全一致 —— 这是设计如此，不是故障。")
+        if check_joins and _usable:
+            print()
+            _print_join_coverage(_SimpleAccounts(_usable), cfg)
         print()
         print("要启用：")
         print("  1) 复制 config/qq_accounts.example.json → config/qq_accounts.json")
@@ -455,7 +458,104 @@ def _qq_accounts() -> int:
             state += f"  {r['why'][:30]}"
         print(f"{r['label']:<14}{r['token']:<26}{state}")
     print(f"\n共 {len(pool)} 个号，当前可用 {len(pool.available())} 个")
+
+    if check_joins:
+        _print_join_coverage(pool, cfg)
+    else:
+        print("  加 `--joins` 可检查各号对投放池的**入群覆盖度**"
+              "（token 有效 ≠ 能发帖：号不在频道里发出去也是「当前暂无权限」）")
     return 0
+
+
+class _SimpleAccounts:
+    """给 `_print_join_coverage` 用的小适配器（单号模式下没有 `QQAccountPool`）。"""
+
+    def __init__(self, accounts) -> None:
+        self.accounts = accounts
+
+
+def _print_join_coverage(pool, cfg) -> None:
+    """逐号探测「已加入多少投放池频道」。
+
+    ⚠️ 为什么必须单独查：token 有效**不等于**能发帖。2026-10-16 实测踩过 ——
+    轮换把一个没加入目标频道的号推上去，连发 8 条全是
+    `ChannelError: 当前暂无权限`，整轮 `ok=0`。而 `qq-accounts` 只看 token，
+    显示"3 个号全可用"，**完全看不出这个问题**。
+    """
+    import asyncio
+
+    from qqdrive.channels.mcp_client import MCPClient
+    from qqdrive.channels.token import FileTokenProvider
+    from qqdrive.store.repository import Store
+
+    # 投放池 = 护栏 allowed 并集，与 `app.py` / `pick_targets` 保持一致
+    pool_ids: set[str] = set(cfg.publish.allowed_set)
+    try:
+        store = Store(cfg.store.db_path)
+        try:
+            pool_ids |= set(store.allowed_guild_ids())
+            if cfg.publish.trust_joined:
+                pool_ids |= set(store.joined_guild_ids())
+        finally:
+            store.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"\n⚠️ 取投放池失败（{type(exc).__name__}: {exc}），只报原始已加入数")
+
+    async def _probe(acc) -> set[str]:
+        client = MCPClient(cfg.channel, FileTokenProvider(acc.token_file))
+        try:
+            d = await client.call("get-my-join-guild-info", {})
+            return {str(r.get("uint64GuildId"))
+                    for r in (d.get("msgRspSortGuilds") or []) if r.get("uint64GuildId")}
+        finally:
+            await client.aclose()
+
+    async def _all() -> list[tuple[str, set[str] | str]]:
+        out = []
+        for acc in pool.accounts:
+            try:
+                out.append((acc.name, await _probe(acc)))
+            except Exception as exc:  # noqa: BLE001
+                out.append((acc.name, f"{type(exc).__name__}: {str(exc)[:60]}"))
+        return out
+
+    try:
+        rows = asyncio.run(_all())
+    except Exception as exc:  # noqa: BLE001
+        print(f"\n⚠️ 入群检查失败: {type(exc).__name__}: {exc}")
+        return
+
+    print(f"\n入群覆盖度（投放池共 {len(pool_ids)} 个频道）：")
+    bad: list[str] = []
+    minor: list[str] = []
+    for name, got in rows:
+        if isinstance(got, str):
+            print(f"  {name:<8} ❌ 探测失败: {got}")
+            bad.append(name)
+            continue
+        hit = len(pool_ids & got) if pool_ids else 0
+        gap = len(pool_ids) - hit if pool_ids else 0
+        if pool_ids and gap == 0:
+            mark = "✅"
+        elif pool_ids and gap <= 3:
+            # ⚠️ 少量缺口**多半是「频道成员人数已达上限」**（永久，全网谁都加不进）。
+            #    这种不会静默丢帖子：`publish()` 会**换号重试**，
+            #    落到在群里的号就发出去了。所以是提示，不是故障。
+            mark = "💡"
+            minor.append(f"{name}(缺 {gap})")
+        else:
+            mark = "🔥"
+            bad.append(name)
+        print(f"  {name:<8} {mark} 覆盖 {hit}/{len(pool_ids)}（共加入 {len(got)} 个频道）")
+    if bad:
+        print(f"\n  🔥 {('、'.join(bad))} 入群缺口较大 —— 轮换到它会有相当比例的目标"
+              f"「当前暂无权限」。")
+        print("     补齐：python tools/join_pool.py <该号的 token 文件>")
+    if minor:
+        print(f"\n  💡 {('、'.join(minor))} 有零星缺口（通常是满员频道，永久加不进）—— "
+              f"不会丢帖子：`publish()` 会换号重试，另一号在群里就发得出去。")
+    if not bad and not minor:
+        print("\n  ✅ 所有号对投放池全覆盖")
 
 
 def _accounts(action: str, platform: str, label: str, cookie: str) -> int:
@@ -769,6 +869,8 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("qq-accounts",
                        help="发帖 QQ 号池（config/qq_accounts.json）：列出号与冷却状态")
+    s.add_argument("--joins", dest="check_joins", action="store_true",
+                   help="逐个探测各号对投放池的入群覆盖度（token 有效 ≠ 能发帖）")
 
     s = sub.add_parser("accounts", help="网盘多账号（config/accounts.json）")
     s.add_argument("action", choices=("list", "add", "del"),
@@ -837,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "xunlei":
         return _xunlei(a.action, a.name, a.limit, a.no_intro)
     if a.cmd == "qq-accounts":
-        return _qq_accounts()
+        return _qq_accounts(getattr(a, "check_joins", False))
     if a.cmd == "accounts":
         return _accounts(a.action, a.platform, a.label, a.cookie)
     if a.cmd == "match":

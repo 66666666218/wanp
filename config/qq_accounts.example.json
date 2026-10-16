@@ -12,7 +12,15 @@
     "所以必须**逐个登录、逐个导出**）：",
     "  1) tencent-channel-cli login --json        # 用第 N 个号扫码",
     "  2) python tools/export_token.py --out C:/Users/<你>/.qqdrive/token-N",
-    "  3) 回到 1) 登录下一个号（会把凭据管理器里那条覆盖掉，但上一步已存成文件了）"
+    "  3) 回到 1) 登录下一个号（会把凭据管理器里那条覆盖掉，但上一步已存成文件了）",
+    "",
+    "🚨 **第三步别漏：补入群。token 有效 ≠ 能发帖。**",
+    "   系统只验证这个号拿不拿得到 token；「这个号在不在目标频道里」是 QQ 那边的",
+    "   另一回事。2026-10-16 实测：三个号 token 全有效，但只有主号加过频道 ⇒",
+    "   轮换到二号/三号时整轮 `ChannelError: 当前暂无权限`，`ok=0`。",
+    "   查：python -m qqdrive qq-accounts --joins",
+    "   补：python tools/join_pool.py <该号的 token 文件>",
+    "   （补的是**投放池**，不是这个文件里的白名单 —— 见 .env 的 PUBLISH_ALLOWED_GUILDS）"
   ],
   "accounts": [
     {

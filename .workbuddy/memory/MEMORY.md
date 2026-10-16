@@ -18,16 +18,38 @@
   PUT 完**必须**先做 OSS `CompleteMultipartUpload` 再 `finish`，否则报 `43001 complete file failed`。
 - ⚠️ 百度：分片上传在 **`d.pcs.baidu.com`**（不是 pan.baidu.com）；precreate/create 是 form 编码 + bdstoken；单分片上限 4MB。
 - ⚠️ 迅雷：`POST /drive/v1/files` 的 `upload_type` 必须是**整数 2**（UPLOAD_TYPE_FORM），字符串一律 `upload type error`；
-  拿到 OSS 表单凭证后 `POST {form.url}`（multipart）返回 204 即成功。撞 `captcha_invalid` 时
-  `_with_captcha_retry` 挡不住，要先 `xt._renew_captcha()` 再传。
+  拿到 OSS 表单凭证后 `POST {form.url}`（multipart）返回 204 即成功。
+- ⚠️ **`captcha_invalid` 的自愈靠 `xt._json()`，不是靠手动续签**（2026-10-16 修正上面那条旧结论）：
+  `upload_file` / `_delete_with` 原来用**裸 `r.json()`**，于是响应体里那坨
+  `{'error': 'captcha_invalid'}` 只是普通 dict，外层看不到"这是 captcha 过期"⇒
+  `_with_captcha_retry` **永远不触发**。改用 `xt._json(r)`（它转成 `_CaptchaExpired`）即可自动续签重试。
+  **症状**："迅雷上传/删除过一阵子就神秘失效"，容易被误读成"没有可用的删除原语"。
+  ⚠️ 另外 `_with_captcha_retry(_once, cred)` 的**第二参 `cred` 必须传** ——
+  续签要续**同一个号**的 captcha（redian 同日修过同款）。
+- ✅ 迅雷**删除**原语（2026-10-16 补）：`DELETE /drive/v1/files/{id}` →
+  `xunlei.delete_file / delete_many / delete_by_name`。
+  `/drive/v1/files/trash` **不是**删除接口（POST 501 / DELETE file_not_found）。
+  404/`file_not_found` 视作成功（否则 captcha 重试会卡在"已删掉的 id"上）。
+  ⚠️ 迅雷上传**幂等** ⇒ 换图必须**先删后传**（`tools/xunlei_replace_intro.py`），否则静默 `skipped`。
+  ⚠️ `clean_intro.XunleiCleanClient.delete_files` 仍**保持跳过** —— 原语有了，
+  但"该不该删"是单独的口径决策，别顺手开。
 
-## 夸克**下载**目前拿不到原图
+## 夸克**下载**拿不到原图（2026-10-16 彻底确认）
 
-- `POST /1/clouddrive/file/download` 返回的 `download_url` 一取就 **403**
-  `RequestDeniedByCallback / require login [auth expired]`（OSS callback 要登录态，cookie 不管用）；
-  `file/quick?fid=` 是 401。
-- 唯一能拿到的是响应里的 **`preview_url`**（webp，分辨率与原图一致，但被压过）。
-- 2026-10-15 补图就是拿它转 jpg 用的 —— 尺寸够但**画质有损**。要原图只能让用户发。
+- `file/download` 给的 `download_url` 一取就 **403 `RequestDeniedByCallback`**。
+  把 URL 里的 `callback` 参数解开看：`callbackStage=before-execute` +
+  `callbackUrl=https://drive-auth.quark.cn/outer/oss/checkplay` ——
+  **OSS 在传输前会回调校验 referer/cookie/ip/x-ulrp**，纯 HTTP 客户端过不去
+  （带 cookie、模拟浏览器全套头、加 `x-ulrp`、换 4 个域名，全试过）。
+- `thumbnail` / `quick` → 401；分享下载 `sharepage/download` → 404 不存在；
+  OSS `x-oss-process`（resize/quality/format，query 与 header 两种）→ **服务端直接忽略**；
+  `sp` 被签名锁死（改任何值 412）。
+- 唯一能拿到的是 **`preview_url`**：1000×1755 webp ≈ 120KB。
+- ⚠️ **要原图只能让用户发**。本机也没有副本（搜过 21313 张图）。
+- ✅ 好消息：这张 preview 的二维码 **zbar 一次就解出**（`qm.qq.com/q/...`，QQ 加好友码）。
+  ⚠️ **QQ 码用微信扫不出来**，必须用 QQ 扫 —— 排查"扫不出"先问这句。
+- ⚠️ OpenCV 的 `QRCodeDetector` 对**圆点式彩色码 + 中间 logo** 识别差，
+  解不出**不代表图糊**；判断可扫性要用 zbar。
 - 配置键：`PAN_INTRO_{QUARK,BAIDU,XUNLEI}_DIR`，口径是**盘内目录名，不是路径**。
 - ⚠️ **`PAN_INTRO_XUNLEI_DIR` 留空 = 迅雷整圈素材发不出去**：`_intro_ids()` 返回空 ⇒ `share_existing` 按口径拒绝建链，
   日志表现为一整片「建链失败: 简介取不到」。**表面像"没素材"，实际是静默瘫痪**，排查时要先看这里。
@@ -35,7 +57,13 @@
 
 ## 发布节奏（实测）
 
-- **白天是账号级风控窗口**：10-14 白天 5 轮 rate_limited 5~6、ok=0；10-13 21:00 rate_limited=7。
+- ⚠️ **`ok=0` 的排查顺序（2026-10-16 定案，别再按旧顺序）**：
+  ① **`not_joined` / 入群覆盖** —— 首要！`qq-accounts --joins` 一查就知道；
+  ② **建链失败**（按原因分组，我方配置标 🔥）；
+  ③ 才是 `rate_limited`。
+  教训：783 次"简介取不到"被当成限流、以及 10 条"暂无权限"被当成版块不可发，
+  都是**跳过①/②直接看③**造成的误判。
+- **白天是账号级风控窗口**（旧结论，已被上方修正过）：10-14 白天 5 轮 rate_limited 5~6、ok=0；10-13 21:00 rate_limited=7。
 - **夜里有量**：10-15 00:00 那轮 rate_limited=0、ok=5。出量只在夜间窗口，别跟白天较劲。
 - 每日 **8 轮**：北京 00/03/06/09/12/15/18/21 点（2026-10-16 从 6 轮/4h 调来），计划任务名 `qqqindao-daily`。
   任务定义备份在 `.backup_qqqindao-daily.xml`。
@@ -104,10 +132,45 @@
   不计数、不占轮换位；CLI `qq-accounts` 会把「配了但 token 取不到」的号连路径点出来（不静默）。
 - 撞限流立即冷却（MAX_FAILS=1，30 分钟），冷却期换号；单号时整套逻辑不介入（设计如此）。
 - 链路已端到端验证：轮换交替、provider 取号、get() 不推进、15:00 轮多账号循环 3 组合正常取材。
+- 🚨 **发帖的第三个前提：这个号得在目标频道里**（token 有效 ≠ 能发帖）。
+  2026-10-16 实测：只有主号加过频道（`Prospector` 走共享 client，token 是当前游标），
+  二号/三号从没加入 ⇒ 21:00 轮 `ok=0`。
+  **自查：`python -m qqdrive qq-accounts --joins`**（逐个探测对投放池的覆盖度，
+  单号模式也能用）。这个诊断上线当天就抓到**主号自己也只有 65/66**。
+  **补齐：`python tools/join_pool.py <token>`**（25s 间隔，可断点重跑）。
+- ⚠️ **投放池 ≠ config 白名单**。护栏 allowed = `config 30 ∪ 台账 state=ok 15 ∪ 已加入 65`
+  = **66 个**（`app.build_app` 里那条并集），而 `pick_targets` 从 `store.list_channels()`
+  挑 —— **只补 config 那 30 个不够**，剩下 36 个照样发不出去。
+- ⚠️ **满员频道是死结**：`频道成员人数已达上限` 是**永久**条件（全网谁都加不进），
+  实测满员频道里**只有老号在** ⇒ 这类目标对非主号不可达，只能靠换号重试兜。
+  判定复用 `prospector.is_permanent_join_error()`，别自己写关键词。
+- 🚨 **「当前暂无权限」有两种成因，QQ 给的是同一句话**：
+  ① 版块永久不可发（该拉黑）② **这个号没入群**（**绝不能拉黑**）。
+  2026-10-16 的因果链：主号撞一次限流 → `MAX_FAILS=1` 冷却 30 分钟 →
+  `available()` 只剩两个未入群的号 → 剩下 9 个目标全「暂无权限」→
+  **全被记黑名单**（21:14–21:20 共 10 条，其中 6 个当天还发成功过）→ `ok=0`。
+  **一次限流被放大成 10 个好版块的永久拉黑。**
+  现在用 `publisher._account_out_of_guild()` 判：按"当前号在不在该频道"区分；
+  新增 `PublishResult.account_not_joined`（**不并入 `blocked`**），rollout 单列 `not_joined`。
+  ⚠️ `{"msgRspSortGuilds": []}` **是可信答案**（= 这号一个频道都没加，三号就是这样），
+  **不是**"查不出来"；只有响应缺键/抛异常才退回原行为（拉黑）。
+- ⚠️ **黑名单必须有撤销通道**：`Store.unblock_target()` + `tools/unblock.py`（带 dry-run）。
+  已撤销 2026-10-16 那 10 条误判（41 → 31）。撤销安全 —— 修好的判定下一轮会重新评估。
+- ⚠️ **`publish()` 现在对每个号各试一次**（`tries = len(pool) or 1`；单号时行为逐字不变）。
+  号进不了这个频道不代表别的号不行 —— 不换号 = "轮到新号时这个目标本轮必然发空"。
+- ⚠️ **日志回调属性不能叫 `self._log`** —— `Publisher` 已有 `_log(res, draft)` 方法，
+  属性会盖掉它，实测报 `'NoneType' object is not callable`。用的是 `_notice`。
+- ⚠️ **计划任务不会并发**：`MultipleInstancesPolicy=IgnoreNew`（上一轮没完新的不启动）、
+  `ExecutionTimeLimit=PT2H`。轮内 30s/条、轮间 3 小时。**别为"并发"改频率。**
 
 ## 环境 / 约定
 
-- 测试：`C:/Python314/python.exe -m pytest -q`（**420 passed** @ 2026-10-16）。
+- 测试：`C:/Python314/python.exe -m pytest -q`（**440 passed** @ 2026-10-16）。
+- 常备诊断脚本（`data/` 下）：
+  `tools/join_pool.py <token> [间隔]`（按**完整投放池**补入群）、
+  `tools/unblock.py [--apply]`（撤销黑名单，默认 dry-run）、
+  `_xunlei_promo.py {list,put}`（迅雷简介目录换图，先删后传）。
+  只读预览：`tools/dryrun_clean.py {quark,baidu,xunlei} <目录名>`。
 - 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度 cookie 在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian` 的凭据。
 - 盘的容量：迅雷已 29.7/30.1 TB，基本别想转存，走 `find_existing` 存量直发。
 - 2026-10-16 已清理项目顶层 9 个误建空目录（`(GBK`/`OEM`/`UTF-8`/`codepage`/`here)`/`in`/`not`/`parses`/`the`），

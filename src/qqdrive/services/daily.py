@@ -104,6 +104,19 @@ class DailyReport:
             "",
             f"- `{self.rollout}`",
             "",
+        ]
+        # ⚠️ 「暂无权限」里最容易被误读的一类：**发帖号不在频道里**（账号问题，
+        #    不是版块问题）。单列出来并给出可执行动作 —— 否则只会被当成"版块不可发"，
+        #    而那些版块**并没有被拉黑**，下一轮还会再撞一次，无限循环。
+        if int((self.rollout or {}).get("not_joined") or 0) > 0:
+            lines += [
+                f"> 🔑 **发帖号未入群 {self.rollout['not_joined']} 次** —— "
+                "这些目标的版块是好的，只是当前 QQ 号没加入该频道（**未拉黑**）。",
+                "> 补齐：`python tools/join_pool.py <该号的 token 文件>`，"
+                "然后用 `python -m qqdrive qq-accounts --joins` 复核。",
+                "",
+            ]
+        lines += [
             "## 存活巡检",
             "",
             f"- `{self.alive}`",

@@ -713,9 +713,13 @@ async def test_publisher_blocks_permission_denied_target(tmp_path):
 
     class Denied(BaseChannelClient):
         name = "denied"
-        def __init__(self): self.calls = 0
+        def __init__(self): self.publish_calls = 0
         async def call(self, action, arguments):
-            self.calls += 1
+            # ⚠️ 必须**分开应答**：入群查询是 2026-10-16 加的"账号没入群"判别，
+            #    它成功返回"号在群里"才说明这是**版块级**拒绝（该拉黑）。
+            if action == "get-my-join-guild-info":
+                return {"msgRspSortGuilds": [{"uint64GuildId": "G"}]}
+            self.publish_calls += 1
             raise ChannelError("当前暂无权限")
 
     store = Store(str(tmp_path / "p.db"))
@@ -725,14 +729,79 @@ async def test_publisher_blocks_permission_denied_target(tmp_path):
         d = compose("某资源", "https://pan.quark.cn/s/1", style="minimal")
         r1 = await pub.publish("G", "C", d)
         assert r1.ok is False and r1.blocked is True
-        assert fake.calls == 1
+        assert fake.publish_calls == 1
         assert store.is_blocked("G", "C")
 
         # 第二次直接走黑名单，不该再发请求
         d2 = compose("另一个资源", "https://pan.quark.cn/s/2", style="minimal")
         r2 = await pub.publish("G", "C", d2)
         assert r2.blocked is True
-        assert fake.calls == 1, "记了黑名单后不该再发请求"
+        assert fake.publish_calls == 1, "记了黑名单后不该再发请求"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publisher_does_not_block_when_account_not_joined(tmp_path):
+    """★ 「暂无权限」但**发帖号不在频道里** ⇒ 绝不拉黑版块。
+
+    回归点（2026-10-16 实测）：QQ 对"版块永久不可发"和"你这个号没入群"回的是
+    **同一句话** `当前暂无权限`。多号轮换把两个未入群的号推上来后，
+    21:14–21:20 一轮**误拉黑 9 个好版块** —— 之后这些版块再也不会被选中，
+    而版块本身是好的（补齐入群就能发）。
+    """
+    from qqdrive.channels.base import BaseChannelClient
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+
+    class NotJoined(BaseChannelClient):
+        name = "not-joined"
+        def __init__(self): self.publish_calls = 0
+        async def call(self, action, arguments):
+            if action == "get-my-join-guild-info":
+                return {"msgRspSortGuilds": [{"uint64GuildId": "OTHER"}]}
+            self.publish_calls += 1
+            raise ChannelError("当前暂无权限")
+
+    store = Store(str(tmp_path / "p.db"))
+    fake = NotJoined()
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        d = compose("某资源", "https://pan.quark.cn/s/1", style="minimal")
+        r1 = await pub.publish("G", "C", d)
+
+        assert r1.ok is False
+        assert r1.account_not_joined is True, "要标成账号问题，便于日志单列"
+        assert r1.blocked is False, "**不能**算版块不可发"
+        assert not store.is_blocked("G", "C"), "★ 版块是好，绝不能进黑名单"
+        assert "未入群" in r1.error or "不在该频道" in r1.error, "错误文案要能自解释"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publisher_blocks_when_join_info_unavailable(tmp_path):
+    """查不出来入群信息时 ⇒ **退回原行为（拉黑）**，宁可保守也别把功能弄哑。"""
+    from qqdrive.channels.base import BaseChannelClient
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+
+    class Broken(BaseChannelClient):
+        name = "broken"
+        async def call(self, action, arguments):
+            raise ChannelError("当前暂无权限")
+
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, Broken(),
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        d = compose("某资源", "https://pan.quark.cn/s/1", style="minimal")
+        r1 = await pub.publish("G", "C", d)
+        assert r1.blocked is True and r1.account_not_joined is False
+        assert store.is_blocked("G", "C")
     finally:
         store.close()
 

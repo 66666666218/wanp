@@ -322,14 +322,21 @@ class BaiduCleanClient:
 
 
 # --------------------------------------------------------------------------
-# 适配器：迅雷（只有复制原语；删除原语未验证，clean 部分降级为跳过）
+# 适配器：迅雷（复制 + 删除都有原语；删除默认仍保持关闭，见下）
 # --------------------------------------------------------------------------
 
 class XunleiCleanClient:
     """迅雷盘的 `PanCleanClient` 适配器。
 
-    ⚠️ 迅雷 redian 客户端**只有 `batchCopy`、没有验证过的删除原语**，
-    所以「删引流」这一步**降级为跳过并记录**（不静默假装做了）。
+    ⚠️ 2026-10-16 更正：迅雷**有**可用的删除原语 ——
+    `DELETE /drive/v1/files/{id}`（见 `xunlei.delete_file`，从 redian `trash_files`
+    移植并实测跑通）。此前"没有删除原语"的判断是错的：当时裸调撞 `captcha_invalid`
+    就误以为接口不存在，真因只是没走 captcha 自愈。
+
+    但**本适配器仍把「删引流」保持为跳过**（`delete_files` 返回 0）：
+    原语只是"能删"，而"该不该删"是需要单独评审的口径（误删代价不可逆）。
+    要启用时把 `delete_files` 接到 `xunlei.delete_many` 即可，**别顺手开**。
+
     简介复制复用 qqqindao 已有的 `xunlei._copy_into`（已按需求方口径实现）。
     """
 
@@ -371,7 +378,8 @@ class XunleiCleanClient:
                 for i in items]
 
     def delete_files(self, ids: list[str], *, dry_run: bool) -> int:
-        # 无验证过的删除原语 ⇒ 永远跳过（即便是 dry_run=False）。
+        # 原语已有（xunlei.delete_many），但"该不该删"是单独的口径决策 ⇒ 保持跳过。
+        # 启用方式：return len(xl.delete_many(list(ids))["deleted"]) —— 见类注释。
         return 0
 
     def copy_into(self, src_items: list[dict[str, Any]], dest: str, *,

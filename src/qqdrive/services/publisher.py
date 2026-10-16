@@ -76,6 +76,12 @@ class PublishResult:
     #: 编排层据此**跳过指数退避**：退避的意义是"等同一堵墙冷却"，
     #: 而换号之后墙已经不是那一堵了，再等 60→120→240 秒纯属浪费。
     account_switched: bool = False
+    #: True = 「暂无权限」**其实是这个发帖号不在频道里**（账号问题，不是版块问题）。
+    #:
+    #: ⚠️ 必须与 `blocked` 分开：这种失败**不该记黑名单** —— 版块是好的，
+    #:    补齐入群就能发。2026-10-16 实测：轮换把两个未入群的号推上来，
+    #:    21:14–21:20 一轮**误拉黑 9 个好版块**，之后这些版块再也不会被选中。
+    account_not_joined: bool = False
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -85,6 +91,7 @@ class PublishResult:
                 "title": self.title, "feed_id": self.feed_id,
                 "post_share_url": self.share_url,
                 "duplicated": self.duplicated, "blocked": self.blocked,
+                "account_not_joined": self.account_not_joined,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
 
 
@@ -166,13 +173,59 @@ class Publisher:
 
     def __init__(self, store: Store, client: BaseChannelClient,
                  guard: PublishGuard | None = None, *,
-                 max_attempts_per_target: int = 3) -> None:
+                 max_attempts_per_target: int = 3,
+                 log: Callable[[str], None] | None = None) -> None:
         self._store = store
         self._client = client
         self._guard = guard or PublishGuard()
         self._max_attempts = max(1, max_attempts_per_target)
         #: 每个目标的连续失败次数 —— 到上限就熔断本轮
         self._fails: dict[str, int] = {}
+        #: 可选日志回调（把"不拉黑是因为账号没入群"这类**判断**打出来，
+        #: 否则日志里只有一行 `当前暂无权限`，跟版块级拒绝长得一模一样）。
+        #: ⚠️ 名字**不能**叫 `_log` —— 本类已有一个 `_log(res, draft)` 方法
+        #:   （发布留痕），属性会把它盖掉，实测报 `'NoneType' object is not callable`。
+        self._notice = log
+
+    # ---------- 账号 / 入群判定 ----------
+
+    def set_log(self, log: Callable[[str], None] | None) -> None:
+        """注入日志回调（`rollout` 在开跑前调）—— 让"为什么不拉黑"能进日志。"""
+        self._notice = log
+
+    def _current_account_name(self) -> str:
+        """当前发帖号的名字（单号模式返回"主号"占位）。"""
+        pool = getattr(self._client, "account_pool", None)
+        if pool is None:
+            return "当前号"
+        try:
+            return str(getattr(pool.current(), "name", "") or "当前号")
+        except Exception:  # noqa: BLE001
+            return "当前号"
+
+    async def _account_out_of_guild(self, guild_id: str) -> bool:
+        """当前发帖号是否**不在** ``guild_id`` 里。
+
+        True  ⇒ 「暂无权限」是**账号**问题（没入群），**不能拉黑版块**；
+        False ⇒ 要么确实在群里（那就是版块级拒绝，该拉黑），
+                要么**查不出来**（接口失败 / 响应形状不对）—— 后者退回原行为，
+                宁可保守拉黑也不把黑名单功能整体弄哑。
+
+        ⚠️ **空列表是一个可信答案，不是"查不出来"**：`{"msgRspSortGuilds": []}`
+        表示"这个号一个频道都没加"（2026-10-16 的三号实测就是这样）。把它当成
+        "无法判断"会让"号没入群"这条最该拦住的路径**恰好漏掉**。
+        真正的"查不出来"是**响应里没有这个键**、或调用抛异常。
+        """
+        try:
+            d = await self._client.call("get-my-join-guild-info", {})
+        except Exception:  # noqa: BLE001 - 判定失败不该盖住原始发布错误
+            return False
+        if not isinstance(d, dict) or "msgRspSortGuilds" not in d:
+            return False        # 形状不对 ⇒ 不做判断，退回原行为
+        joined = {str(r.get("uint64GuildId"))
+                  for r in (d.get("msgRspSortGuilds") or [])
+                  if r.get("uint64GuildId")}
+        return str(guild_id) not in joined
 
     def tripped(self, guild_id: str, channel_id: str) -> bool:
         """该目标本轮是否已熔断。"""
@@ -232,30 +285,68 @@ class Publisher:
         }
         # ★ 多 QQ 号：发帖前换一个号。限流是**账号维度**的（2026-10-14 实测：
         #   换今天没发过的频道照样被限），所以轮着用能把配额叠加起来。
-        #   单号时 `account_pool` 是 None，下面三处全部跳过 —— 行为与以前一致。
+        #   单号时 `account_pool` 是 None，下面这些逻辑全部跳过 —— 行为与以前一致。
         pool = getattr(self._client, "account_pool", None)
-        if pool is not None:
-            pool.rotate()
-        try:
-            data = await self._client.call("publish-feed", args)
-        except RateLimitError as exc:
-            res.error = f"触发限流: {exc}"
-            res.rate_limited = True
-            # ★ 撞限流 = 这个号的额度用完了。退避等待是下策（每撞一次都会把
-            #   恢复时间推远），换号才是上策 —— 所以这里立刻冷却并切换。
+        # ★ 多号时给**每个号各一次机会**：某个号进不了这个频道（没入群 /
+        #   频道满员）不代表别的号也不行。实测（2026-10-16）：「频道成员人数已达上限」
+        #   的频道里**只有老号在**，新号永远加不进去 —— 不换号就是"这个目标本轮
+        #   必然发空"，而调用方会当成"这个目标不可发"整轮跳过。
+        #   次数 = 号的个数（单号时恰好 1 次，与加多号之前逐字一致）。
+        tries = len(pool) if pool is not None else 1
+        published = False
+        for attempt in range(tries):
             if pool is not None:
-                pool.mark_limited(str(exc)[:80])
-                res.account_switched = True
-            self._bump(guild_id, channel_id)
-            return res
-        except QQDriveError as exc:
-            msg = str(exc)
-            res.error = f"{type(exc).__name__}: {msg}"
-            if is_permission_error(msg):
-                # 记黑名单，避免反复撞同一个墙
+                pool.rotate()
+            try:
+                data = await self._client.call("publish-feed", args)
+                published = True
+                break
+            except RateLimitError as exc:
+                res.error = f"触发限流: {exc}"
+                res.rate_limited = True
+                # ★ 撞限流 = 这个号的额度用完了。退避等待是下策（每撞一次都会把
+                #   恢复时间推远），换号才是上策 —— 所以这里立刻冷却并切换。
+                if pool is not None:
+                    pool.mark_limited(str(exc)[:80])
+                    res.account_switched = True
+                self._bump(guild_id, channel_id)
+                return res
+            except QQDriveError as exc:
+                msg = str(exc)
+                res.error = f"{type(exc).__name__}: {msg}"
+                if not is_permission_error(msg):
+                    self._bump(guild_id, channel_id)
+                    return res
+                # ⚠️ 「暂无权限」有两种完全不同的成因，QQ 给的是**同一句话**：
+                #    ① 版块本身永久不可发（聚合视图/官方限制）→ 该拉黑；
+                #    ② **这个发帖号不在频道里** → 版块是好的，拉黑就是永久废掉它。
+                # 用"当前号是否在该频道"来区分。② 在多号轮换下高频发生：
+                # 轮到一个没入群的号，整轮的好版块会被成片拉黑（实测一次 9 个）。
+                if await self._account_out_of_guild(guild_id):
+                    who = self._current_account_name()
+                    if attempt + 1 < tries:
+                        if self._notice:
+                            self._notice(f"   🔁 发帖号「{who}」不在 {guild_id} 内，"
+                                         f"换下一个号重试")
+                        continue
+                    # 所有号都不在里面 —— 换素材重试也是白费，但**不拉黑**
+                    res.account_not_joined = True
+                    res.error += (f"（⚠️ 全部 {tries} 个号都不在该频道内 ⇒ 未拉黑；"
+                                  f"补齐入群：python tools/join_pool.py <该号 token>）")
+                    if self._notice:
+                        self._notice(f"   🔑 {guild_id} 「暂无权限」实为发帖号未入群 "
+                                     f"—— **不拉黑**（版块是好的）")
+                    self._bump(guild_id, channel_id)
+                    return res
+                # 号确实在群里 ⇒ 是**版块级**拒绝，记黑名单避免反复撞墙
                 self._store.block_target(guild_id, channel_id, msg)
                 res.blocked = True
-            self._bump(guild_id, channel_id)
+                self._bump(guild_id, channel_id)
+                return res
+
+        if not published:
+            # 理论上到不了（每条分支都有 return/break），留个兜底别让它静默成功
+            res.error = res.error or "发布未产生结果"
             return res
 
         self._guard.record(guild_id, channel_id)

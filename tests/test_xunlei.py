@@ -35,7 +35,9 @@ class _FakeXT:
     def _fresh_cred(self, cred: dict) -> dict:
         return cred
 
-    def _with_captcha_retry(self, fn):
+    def _with_captcha_retry(self, fn, cred=None):
+        # ⚠️ `cred` 是真实签名的一部分（续签要续**同一个号**的 captcha），
+        #    fake 必须跟上，否则测的是错的形状。
         return fn()
 
     def _batch_copy(self, h: dict, ids: list[str], to_parent: str) -> None:
@@ -204,3 +206,407 @@ def test_intro_ids_reads_env(monkeypatch) -> None:
     ids = xl._intro_ids()
     assert ids == ["INTRO1", "INTRO2"]
     assert captured["dir"] == "我的简介目录"
+
+
+# ---------------------------------------------------------------------------
+# 删除原语（2026-10-16 新增：从 redian `trash_files` 移植）
+#
+# 这组测试钉住三件事：① 走的是**路径带 id** 的 DELETE，不是 `/files/trash`；
+# ② 包了 captcha 自愈；③ 重试语义下"已删掉的 id"不能把整次重试卡死。
+# ---------------------------------------------------------------------------
+
+class _Resp:
+    def __init__(self, status: int, body=None) -> None:
+        self.status_code = status
+        if isinstance(body, dict):
+            self._payload = body
+            self.text = str(body)
+        else:
+            self._payload = None
+            self.text = body or ""
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+
+class _DeleteXT:
+    """只记录删除调用的假 redian 模块。"""
+
+    def __init__(self) -> None:
+        self._API = "https://api.xunlei.test"
+        self.deleted_urls: list[str] = []
+        self.captcha_retries = 0
+        self.renews = 0
+
+    def _credentials(self) -> dict:
+        return {"access_token": "x"}
+
+    def _drive_headers(self, cred: dict) -> dict:
+        return {"h": "1"}
+
+    def _fresh_cred(self, cred: dict) -> dict:
+        return cred
+
+    def _json(self, resp) -> dict:
+        """复刻 redian 语义：captcha_invalid → 抛 `_CaptchaExpiredStub`。"""
+        try:
+            d = resp.json()
+        except ValueError:
+            return {}
+        if isinstance(d, dict) and d.get("error") == "captcha_invalid":
+            raise _CaptchaExpiredStub("验证码无效")
+        return d
+
+    def _with_captcha_retry(self, fn, cred=None):
+        # 复刻 redian 的真实语义：只重试一次，重试前续签（续签计数放 `renews`）。
+        self.captcha_retries += 1
+        for attempt in (0, 1):
+            try:
+                return fn()
+            except _CaptchaExpiredStub:
+                if attempt:
+                    raise
+                self.renews += 1
+        raise AssertionError("unreachable")
+
+
+def _fake_delete(xt: _DeleteXT, plan: dict[str, _Resp]):
+    """造一个假 requests.delete：按 url 最后一段查 plan，未命中回 200。"""
+
+    def _delete(url: str, headers=None, timeout=None):  # noqa: ANN001
+        xt.deleted_urls.append(url)
+        fid = url.rstrip("/").rsplit("/", 1)[-1]
+        return plan.get(fid, _Resp(200, "{}"))
+
+    return _delete
+
+
+def test_delete_file_uses_path_id_and_captcha_retry(monkeypatch) -> None:
+    """删除必须走 `DELETE /drive/v1/files/{id}`（不是 `/files/trash`）且包 captcha 自愈。"""
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {"access_token": "x"})
+    monkeypatch.setattr("requests.delete", _fake_delete(xt, {}))
+
+    out = xl.delete_file("FILE123")
+
+    assert out == {"id": "FILE123", "deleted": True}
+    assert xt.deleted_urls == ["https://api.xunlei.test/drive/v1/files/FILE123"]
+    assert "/trash" not in xt.deleted_urls[0], "/files/trash 不是删除接口"
+    assert xt.captcha_retries == 1, "裸调会撞 captcha_invalid，必须走自愈"
+
+
+def test_delete_file_raises_on_server_error(monkeypatch) -> None:
+    """真错误要抛出来，不能假装删成功了。"""
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr("requests.delete",
+                        _fake_delete(xt, {"F1": _Resp(500, "boom")}))
+
+    with pytest.raises(xl.XunleiError):
+        xl.delete_file("F1")
+
+
+def test_delete_with_tolerates_already_gone(monkeypatch) -> None:
+    """404 / `file_not_found` 视作成功 —— 否则 captcha 重试会卡在已删掉的 id 上。"""
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr("requests.delete",
+                        _fake_delete(xt, {"F1": _Resp(404, "file_not_found")}))
+
+    assert xl.delete_file("F1")["deleted"] is True
+
+
+def test_delete_file_self_heals_on_captcha_invalid(monkeypatch) -> None:
+    """删除撞 `captcha_invalid` 也要能自愈。
+
+    ★ 回归点：`_delete_with` 若直接抛 `XunleiError`，`_with_captcha_retry`
+      **接不住**（它只认 `_CaptchaExpired`）⇒ captcha 一过期删除就永久失败。
+      正确做法是先过 `xt._json(r)`。这正是 2026-10-16 实测"迅雷换图换不了"的根因。
+    """
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+
+    n = {"i": 0}
+
+    def _delete(url, headers=None, timeout=None):  # noqa: ANN001
+        xt.deleted_urls.append(url)
+        n["i"] += 1
+        if n["i"] == 1:                              # 第一次：captcha 过期
+            return _Resp(400, {"error": "captcha_invalid", "error_code": 9})
+        return _Resp(200, {})
+
+    monkeypatch.setattr("requests.delete", _delete)
+
+    out = xl.delete_file("F1")
+
+    assert out == {"id": "F1", "deleted": True}
+    assert xt.renews == 1, "必须续签过一次"
+    assert len(xt.deleted_urls) == 2, "过期 → 续签 → 重试一次"
+
+
+def test_delete_by_name_removes_all_matches(monkeypatch) -> None:
+    """同名的多个文件要**全删**（百度那边有"同名被自动改名"的先例）。"""
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr("requests.delete", _fake_delete(xt, {}))
+    monkeypatch.setattr(xl, "_list_with", lambda h, fid: [
+        {"id": "A", "name": "旧图.jpg"},
+        {"id": "B", "name": "别的.zip"},
+        {"id": "C", "name": "旧图.jpg"},
+    ])
+
+    out = xl.delete_by_name("旧图.jpg", parent_id="DIR1")
+
+    assert sorted(out["deleted"]) == ["A", "C"]
+    assert len(xt.deleted_urls) == 2
+    assert all("别的" not in u for u in xt.deleted_urls), "不该误删其它文件"
+
+
+def test_delete_many_reports_failures_without_raising(monkeypatch) -> None:
+    """批量删除不抛异常：一个失败不影响另一个，失败项如实列出。"""
+    xt = _DeleteXT()
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr("requests.delete",
+                        _fake_delete(xt, {"BAD": _Resp(403, "denied")}))
+
+    out = xl.delete_many(["OK1", "BAD", "OK2"])
+
+    assert out["deleted"] == ["OK1", "OK2"]
+    assert [f["id"] for f in out["failed"]] == ["BAD"]
+    assert "XunleiError" in out["failed"][0]["error"]
+
+
+# ---------------------------------------------------------------------------
+# captcha 自愈：`upload_file` 必须走 `xt._json`（2026-10-16 实测修）
+# ---------------------------------------------------------------------------
+
+class _CaptchaExpiredStub(RuntimeError):
+    """复刻 redian `_CaptchaExpired` 的语义占位。"""
+
+
+def test_upload_file_self_heals_on_captcha_invalid(tmp_path, monkeypatch) -> None:
+    """`captcha_invalid` 要能自动续签重试 —— 前提是走 `xt._json` 而非裸 `r.json()`。
+
+    ★ 回归点：裸 `r.json()` 时，错误只是响应体里的一个 dict，外层只看到
+      "建文件失败"，**根本不知道这是 captcha 过期** ⇒ 续签永远不触发 ⇒
+      症状是"迅雷上传过一阵子就神秘失效"。这正是 2026-10-16 实测撞到的。
+    """
+    src = tmp_path / "图.jpg"
+    src.write_bytes(b"x" * 32)
+
+    created: list[int] = []
+
+    class _R:
+        def __init__(self, payload=None, status: int = 200) -> None:
+            self._p = payload
+            self.status_code = status
+            self.text = ""
+
+        def json(self):
+            return self._p
+
+    class _XT:
+        _API = "https://api.xunlei.test"
+
+        def __init__(self) -> None:
+            self.renewed = 0
+
+        def _credentials(self) -> dict:
+            return {"access_token": "x"}
+
+        def _drive_headers(self, cred: dict) -> dict:
+            return {}
+
+        def _fresh_cred(self, cred: dict) -> dict:
+            return cred
+
+        def _json(self, resp) -> dict:
+            d = resp.json() or {}
+            if isinstance(d, dict) and d.get("error") == "captcha_invalid":
+                raise _CaptchaExpiredStub("验证码无效")
+            return d
+
+        def _with_captcha_retry(self, fn, cred=None):
+            for attempt in (0, 1):
+                try:
+                    return fn()
+                except _CaptchaExpiredStub:
+                    if attempt:
+                        raise
+                    self.renewed += 1          # 续签
+            raise AssertionError("unreachable")
+
+    xt = _XT()
+
+    def _post(url, **kw):
+        if "json" in kw:                        # ① 建文件
+            created.append(1)
+            if len(created) == 1:               # 第一次：captcha 过期
+                return _R({"error": "captcha_invalid", "error_code": 9})
+            return _R({"form": {"url": "https://oss.test/up",
+                                "multi_parts": {"Signature": "s"}},
+                       "file": {"id": "NEW1"}})
+        return _R(status=204)                   # ② OSS 表单上传
+
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {"access_token": "x"})
+    monkeypatch.setattr(xl, "_list_with", lambda h, fid: [])
+    monkeypatch.setattr("requests.post", _post)
+
+    out = xl.upload_file(str(src), parent_id="DIR1", file_name="图.jpg")
+
+    assert xt.renewed == 1, "必须触发过一次续签"
+    assert out["id"] == "NEW1" and out["skipped"] is False
+    assert len(created) == 2, "第一次 captcha 过期 → 续签 → 重试一次"
+
+
+def test_upload_file_still_reports_hard_failure(monkeypatch, tmp_path) -> None:
+    """非 captcha 的失败仍要如实抛出（别把真错误吞成"重试中"）。"""
+    src = tmp_path / "图.jpg"
+    src.write_bytes(b"x" * 8)
+
+    class _R:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"error": "some_other_error"}
+
+    class _XT:
+        _API = "https://api.xunlei.test"
+
+        def _credentials(self): return {}
+        def _drive_headers(self, cred): return {}
+        def _fresh_cred(self, cred): return cred
+        def _json(self, resp): return resp.json()
+        def _with_captcha_retry(self, fn, cred=None): return fn()
+
+    monkeypatch.setattr(xl, "_load", lambda: _XT())
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr(xl, "_list_with", lambda h, fid: [])
+    monkeypatch.setattr("requests.post", lambda url, **kw: _R())
+
+    with pytest.raises(xl.XunleiError, match="建文件失败"):
+        xl.upload_file(str(src), parent_id="DIR1", file_name="图.jpg")
+
+
+# ---------------------------------------------------------------------------
+# captcha 自愈：`upload_file` 必须走 `xt._json`（2026-10-16 实测修）
+# ---------------------------------------------------------------------------
+
+class _CaptchaExpiredStub(RuntimeError):
+    """复刻 redian `_CaptchaExpired` 的语义占位。"""
+
+
+def test_upload_file_self_heals_on_captcha_invalid(tmp_path, monkeypatch) -> None:
+    """`captcha_invalid` 要能自动续签重试 —— 前提是走 `xt._json` 而非裸 `r.json()`。
+
+    ★ 回归点：裸 `r.json()` 时，错误只是响应体里的一个 dict，外层只看到
+      "建文件失败"，**根本不知道这是 captcha 过期** ⇒ 续签永远不触发 ⇒
+      症状是"迅雷上传过一阵子就神秘失效"。这正是 2026-10-16 实测撞到的。
+    """
+    src = tmp_path / "图.jpg"
+    src.write_bytes(b"x" * 32)
+
+    created: list[int] = []
+
+    class _R:
+        def __init__(self, payload=None, status: int = 200) -> None:
+            self._p = payload
+            self.status_code = status
+            self.text = ""
+
+        def json(self):
+            return self._p
+
+    class _XT:
+        _API = "https://api.xunlei.test"
+
+        def __init__(self) -> None:
+            self.renewed = 0
+
+        def _credentials(self) -> dict:
+            return {"access_token": "x"}
+
+        def _drive_headers(self, cred: dict) -> dict:
+            return {}
+
+        def _fresh_cred(self, cred: dict) -> dict:
+            return cred
+
+        def _json(self, resp) -> dict:
+            d = resp.json() or {}
+            if isinstance(d, dict) and d.get("error") == "captcha_invalid":
+                raise _CaptchaExpiredStub("验证码无效")
+            return d
+
+        def _with_captcha_retry(self, fn, cred=None):
+            for attempt in (0, 1):
+                try:
+                    return fn()
+                except _CaptchaExpiredStub:
+                    if attempt:
+                        raise
+                    self.renewed += 1          # 续签
+            raise AssertionError("unreachable")
+
+    xt = _XT()
+
+    def _post(url, **kw):
+        if "json" in kw:                        # ① 建文件
+            created.append(1)
+            if len(created) == 1:               # 第一次：captcha 过期
+                return _R({"error": "captcha_invalid", "error_code": 9})
+            return _R({"form": {"url": "https://oss.test/up",
+                                "multi_parts": {"Signature": "s"}},
+                       "file": {"id": "NEW1"}})
+        return _R(status=204)                   # ② OSS 表单上传
+
+    monkeypatch.setattr(xl, "_load", lambda: xt)
+    monkeypatch.setattr(xl, "_cred", lambda: {"access_token": "x"})
+    monkeypatch.setattr(xl, "_list_with", lambda h, fid: [])
+    monkeypatch.setattr("requests.post", _post)
+
+    out = xl.upload_file(str(src), parent_id="DIR1", file_name="图.jpg")
+
+    assert xt.renewed == 1, "必须触发过一次续签"
+    assert out["id"] == "NEW1" and out["skipped"] is False
+    assert len(created) == 2, "第一次 captcha 过期 → 续签 → 重试一次"
+
+
+def test_upload_file_still_reports_hard_failure(monkeypatch, tmp_path) -> None:
+    """非 captcha 的失败仍要如实抛出（别把真错误吞成"重试中"）。"""
+    src = tmp_path / "图.jpg"
+    src.write_bytes(b"x" * 8)
+
+    class _R:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {"error": "some_other_error"}
+
+    class _XT:
+        _API = "https://api.xunlei.test"
+
+        def _credentials(self): return {}
+        def _drive_headers(self, cred): return {}
+        def _fresh_cred(self, cred): return cred
+        def _json(self, resp): return resp.json()
+        def _with_captcha_retry(self, fn, cred=None): return fn()
+
+    monkeypatch.setattr(xl, "_load", lambda: _XT())
+    monkeypatch.setattr(xl, "_cred", lambda: {})
+    monkeypatch.setattr(xl, "_list_with", lambda h, fid: [])
+    monkeypatch.setattr("requests.post", lambda url, **kw: _R())
+
+    with pytest.raises(xl.XunleiError, match="建文件失败"):
+        xl.upload_file(str(src), parent_id="DIR1", file_name="图.jpg")
