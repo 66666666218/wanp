@@ -113,7 +113,8 @@ KNOWN_PAN_HOSTS = (
 
 def compose(resource_name: str, share_url: str, passcode: str = "", *,
             style: str = "guide", specs: tuple[str, ...] = (),
-            category: str = "", status: str = "", extra_line: str = "") -> Draft:
+            category: str = "", status: str = "", extra_line: str = "",
+            intro: str = "") -> Draft:
     """生成一条帖子草稿。
 
     Args:
@@ -163,6 +164,10 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
     body_parts.append(link_line)
     if extra_line:
         body_parts.append(extra_line)
+    if intro:
+        # 我们的简介：与资源信息空行隔开、独立成段，绝不掺在链接行里
+        body_parts.append("")
+        body_parts.append(intro.strip())
 
     content = "\n".join(p for p in body_parts if p is not None).strip()
 
@@ -180,7 +185,7 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
                  share_url=share_url, passcode=passcode, notes=notes)
 
 
-def compose_from_link(link, *, style: str = "guide") -> Draft:
+def compose_from_link(link, *, style: str = "guide", intro: str = "") -> Draft:
     """从库里的 `ResourceLink` 直接拟稿。"""
     name = (link.display_text or "").strip()
-    return compose(name, link.share_url, style=style)
+    return compose(name, link.share_url, style=style, intro=intro)

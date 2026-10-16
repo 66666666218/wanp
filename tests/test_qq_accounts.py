@@ -1,0 +1,388 @@
+"""QQ 发帖账号池的回归测试。
+
+钉住五条纪律（每条都对应一个实测结论或一个真实踩过的坑）：
+
+1. **单号（或没配）时完全不启用** —— `load()` 返回 None。
+   这是最重要的一条：加了这个功能，老的单号部署必须**逐字保持原行为**。
+2. **轮换位置落盘** —— 计划任务每轮新起进程，不落盘就每轮都从一号开始，
+   多号等于没开。
+3. **撞限流立即冷却并换号**（不是"连续几次才冷却"）——
+   `操作过于频繁` 是平台明确的额度信号，继续用同一个号只会把恢复时间推远。
+4. **全在冷却时也要给出号**（最早恢复的那个）—— 返回 None 会让投放整个停摆，
+   而"等一会儿可能就好了"，停着是明确更差的选择。
+5. **凭证明文不进 repr**。
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from qqdrive.channels.base import BaseChannelClient
+from qqdrive.core.errors import RateLimitError
+from qqdrive.channels.qq_accounts import (
+    COOLDOWN_SECONDS, QQAccount, QQAccountPool, QQAccountsError,
+    RotatingTokenProvider, _mask, _read_token_file, scan_qq_accounts,
+)
+
+
+def _write_accounts(tmp_path, items: list[dict]) -> str:
+    p = tmp_path / "qq_accounts.json"
+    p.write_text(json.dumps({"accounts": items}, ensure_ascii=False), encoding="utf-8")
+    return str(p)
+
+
+def _two(tmp_path) -> tuple[str, str]:
+    """两个号 + 一个独立状态文件。"""
+    return (_write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token": "TOKEN-BBBBBBBBBBBB"},
+    ]), str(tmp_path / "qq.state.json"))
+
+
+# ---------- 纪律 1：单号不启用 ----------
+
+def test_no_file_means_single_account_mode(tmp_path):
+    """没配账号文件 ⇒ None ⇒ 上层保持单号行为。"""
+    assert QQAccountPool.load(str(tmp_path / "nope.json")) is None
+
+
+def test_one_account_does_not_enable_rotation(tmp_path):
+    """只有 1 个号时**不启用**轮换 —— 轮换/冷却对单号全是负担。"""
+    f = _write_accounts(tmp_path, [{"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"}])
+    assert QQAccountPool.load(f, str(tmp_path / "s.json")) is None
+
+
+def test_disabled_accounts_do_not_count(tmp_path):
+    """两个号但一个 disabled ⇒ 实际只有 1 个 ⇒ 仍不启用。"""
+    f = _write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token": "TOKEN-BBBBBBBBBBBB", "enabled": False},
+    ])
+    assert QQAccountPool.load(f, str(tmp_path / "s.json")) is None
+
+
+def test_broken_file_raises_instead_of_silently_degrading(tmp_path):
+    """凭据文件坏了要**喊出来**，不能静默当"没配" ——
+    那会让投放一条都发不出，日志上只看到"没有可用账号"。
+    """
+    p = tmp_path / "qq_accounts.json"
+    p.write_text("{不是合法 json", encoding="utf-8")
+    with pytest.raises(QQAccountsError):
+        QQAccountPool.load(str(p))
+
+
+# ---------- 纪律 1b：幽灵号不算号（2026-10-16 补） ----------
+# 原来只判 `token_file` 字段非空、不判文件在不在 ⇒ 配了二号但 token2 还没导出时，
+# 池子按 2 个号轮换，落到二号那一刻 get() 抛 AuthError，每隔一次发帖就失败。
+# 这比单号模式差得多，也正是本项目反复踩过的「留空 = 静默瘫痪」。
+
+def test_missing_token_file_does_not_count(tmp_path):
+    """token_file 指向不存在的文件 ⇒ 这个号不算数 ⇒ 回到单号模式。"""
+    f = _write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token_file": str(tmp_path / "token2-还没导出")},
+    ])
+    assert QQAccountPool.load(f, str(tmp_path / "s.json")) is None
+
+
+def test_existing_token_file_counts(tmp_path):
+    """文件真在 ⇒ 算数（与上一条互为对照，证明判据是"文件在不在"）。"""
+    tf = tmp_path / "token2"
+    tf.write_text("TOKEN=TOKEN-BBBBBBBBBBBB\n", encoding="utf-8")
+    f = _write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token_file": str(tf)},
+    ])
+    pool = QQAccountPool.load(f, str(tmp_path / "s.json"))
+    assert pool is not None and len(pool) == 2
+
+
+def test_scan_separates_usable_and_phantom(tmp_path):
+    """诊断函数要把"配了但取不到 token"的点出来，不能静默合并。"""
+    f = _write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token_file": str(tmp_path / "nope")},
+        {"label": "三号", "token": "TOKEN-CCCCCCCCCCCC", "enabled": False},
+    ])
+    usable, phantom = scan_qq_accounts(f)
+    assert [a.label for a in usable] == ["主号"]
+    assert [a.label for a in phantom] == ["二号"]
+
+
+def test_phantom_alongside_two_usable_still_rotates(tmp_path):
+    """3 个号里 1 个是幽灵 ⇒ 仍按 2 个号启用轮换，幽灵不占位。"""
+    tf = tmp_path / "token2"
+    tf.write_text("TOKEN=TOKEN-BBBBBBBBBBBB\n", encoding="utf-8")
+    f = _write_accounts(tmp_path, [
+        {"label": "主号", "token": "TOKEN-AAAAAAAAAAAA"},
+        {"label": "二号", "token_file": str(tf)},
+        {"label": "三号", "token_file": str(tmp_path / "token3-还没导出")},
+    ])
+    pool = QQAccountPool.load(f, str(tmp_path / "s.json"))
+    assert pool is not None
+    assert [a.label for a in pool.accounts] == ["主号", "二号"]
+    assert [a.label for a in pool.phantoms] == ["三号"]
+
+
+# ---------- 纪律 2：轮换落盘 ----------
+
+def test_rotation_continues_across_processes(tmp_path):
+    """换个进程重新 load，游标不从 0 开始。"""
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    assert pool is not None
+    first = pool.current().label
+    pool.rotate()
+    second = pool.current().label
+    assert first != second
+
+    again = QQAccountPool.load(f, s)          # 模拟计划任务新起的进程
+    assert again is not None
+    assert again.current().label == second    # 接着转，不是从头来
+
+
+def test_rotate_cycles_through_all(tmp_path):
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    assert len(pool) == 2
+    seen = {pool.current().label}
+    for _ in range(5):
+        seen.add(pool.rotate().label)
+    assert seen == {"主号", "二号"}
+
+
+# ---------- 纪律 3：撞限流立即冷却并换号 ----------
+
+def test_rate_limit_cools_current_and_switches(tmp_path):
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    victim = pool.current().label
+    pool.mark_limited("操作过于频繁")
+
+    assert pool.is_cooling(QQAccount(label=victim))
+    # 撞了以后**立刻**切到另一个号，而不是继续用撞了的那个
+    assert pool.current().label != victim
+
+
+def test_one_hit_is_enough_to_cool(tmp_path):
+    """`MAX_FAILS` 必须是 1 —— 网盘那边是"连续 3 次"，那边失败可能只是网络抖动；
+    这边 `操作过于频繁` 是平台明确的额度信号，撞一次就该换人。
+    """
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    pool.mark_limited("操作过于频繁")          # 只撞一次
+    assert pool.available() != pool.accounts
+
+
+def test_mark_ok_clears_the_account_that_just_succeeded(tmp_path):
+    """发成功 ⇒ 解除**当前号**（就是刚发帖那个号）的冷却。
+
+    ⚠️ 注意语义：撞限流的号会被 `mark_limited` 冷却**并切走**，
+    所以 `mark_ok` 解除的是"这轮实际发帖成功用的号"，不是上一个撞墙的号
+    —— 那个号确实该继续冷却。
+    """
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    pool.mark_limited("操作过于频繁")          # 主号冷却，切到二号
+    pool.mark_limited("操作过于频繁")          # 二号也冷却 ⇒ 全在冷却
+
+    cur = pool.current()                      # 全冷却时给最早恢复的那个
+    assert pool.is_cooling(cur)
+    pool.mark_ok()                            # 用它发成功了 ⇒ 解除
+    assert not pool.is_cooling(cur)
+
+
+def test_cooldown_expires(monkeypatch, tmp_path):
+    """冷却是**带到期时间的禁用**，不是永久拉黑。"""
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    pool.mark_limited("操作过于频繁")
+    assert pool.available() != pool.accounts
+
+    now = __import__("time").time()
+    monkeypatch.setattr("time.time", lambda: now + COOLDOWN_SECONDS + 1)
+    assert pool.available() == pool.accounts
+
+
+# ---------- 纪律 4：全冷却也要给号 ----------
+
+def test_all_cooling_still_returns_earliest(tmp_path):
+    """全在冷却时返回**最早恢复**的那个，绝不返回 None。
+
+    None 会让投放整个停摆；而"等一会可能就好了"，停着是明确更差的选择。
+    """
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    pool.mark_limited("操作过于频繁")
+    pool.mark_limited("操作过于频繁")          # 两个都进冷却
+    assert pool.available() == []
+    assert pool.current() is not None         # 仍然给得出号
+
+
+# ---------- 纪律 5：凭据脱敏 ----------
+
+def test_repr_masks_token():
+    acc = QQAccount(label="主号", token="TOKEN-AAAAAAAAAAAA")
+    assert "TOKEN-AAAAAAAAAAAA" not in repr(acc)
+    assert "主号" in repr(acc)
+
+
+def test_mask_hides_middle():
+    assert "SECRET" not in _mask("SECRET-MIDDLE-END")
+
+
+def test_status_never_leaks_plaintext(tmp_path):
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    blob = json.dumps(pool.status(), ensure_ascii=False)
+    assert "TOKEN-AAAAAAAAAAAA" not in blob
+    assert "TOKEN-BBBBBBBBBBBB" not in blob
+
+
+# ---------- token 读取 ----------
+
+def test_token_file_preferred_and_readable(tmp_path):
+    tf = tmp_path / "token1"
+    tf.write_text("# 注释\nTOKEN=abc123\n", encoding="utf-8")
+    assert _read_token_file(tf) == "abc123"
+    acc = QQAccount(label="主号", token_file=str(tf))
+    assert acc.secret() == "abc123"
+
+
+def test_missing_token_file_yields_empty(tmp_path):
+    assert _read_token_file(tmp_path / "none") == ""
+
+
+# ---------- TokenProvider ----------
+
+@pytest.mark.asyncio
+async def test_provider_returns_current_token(tmp_path):
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    prov = RotatingTokenProvider(pool)                    # type: ignore[arg-type]
+    tok = await prov.get()
+    assert tok == pool.current().secret()
+
+
+@pytest.mark.asyncio
+async def test_provider_get_does_not_rotate(tmp_path):
+    """`get()` 只取当前号，**不推进轮换**。
+
+    否则读操作（采集/巡检）每次 call 都会顺手换一个号，
+    发帖时到底用的哪个号就不可控了。
+    """
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    prov = RotatingTokenProvider(pool)                    # type: ignore[arg-type]
+    before = pool.current().label
+    await prov.get()
+    await prov.get()
+    assert pool.current().label == before
+
+
+@pytest.mark.asyncio
+async def test_invalidate_switches_account(tmp_path):
+    """token 失效 ⇒ 当作撞了一次，换号重试。"""
+    f, s = _two(tmp_path)
+    pool = QQAccountPool.load(f, s)
+    prov = RotatingTokenProvider(pool)                    # type: ignore[arg-type]
+    before = pool.current().label
+    await prov.invalidate()
+    assert pool.current().label != before
+
+
+# ---------- 发布器集成：撞限流必须换号 ----------
+
+def _two_account_pool(tmp_path):
+    f, s = _two(tmp_path)
+    return QQAccountPool.load(f, s)
+
+
+class _FakeClient(BaseChannelClient):
+    """会按脚本抛错/成功的假通道。"""
+
+    name = "fake"
+
+    def __init__(self, pool=None, fail_times: int = 0) -> None:
+        self.account_pool = pool
+        self.fail_times = fail_times
+        self.calls = 0
+
+    async def call(self, action, arguments):
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise RateLimitError("平台限流（写操作）：操作过于频繁，请稍候再试")
+        return {"feed_id": f"F{self.calls}", "share_url": "https://x"}
+
+
+@pytest.mark.asyncio
+async def test_publish_switches_account_on_rate_limit(tmp_path):
+    """撞限流 ⇒ `account_switched=True` 且**立刻换了号**。
+
+    这是整个功能的核心：退避等待是下策（每撞一次都把恢复时间推远），换号才是上策。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    before = pool.current().label
+    fake = _FakeClient(pool=pool, fail_times=1)
+    store = Store(str(tmp_path / "p.db"))
+    pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"},
+                                              daily_limit_per_target=99))
+    draft = compose("兰香如故", "https://pan.quark.cn/s/1", style="minimal")
+
+    r = await pub.publish("G", "C", draft)
+    assert r.rate_limited is True
+    assert r.account_switched is True, "多号时撞限流必须标记已换号"
+
+    cooling = [a for a in pool.accounts if pool.is_cooling(a)]
+    assert len(cooling) == 1, "撞墙的那个号要进冷却，且只冷却它一个"
+    # 下一次发帖 rotate 出来的必须是**没在冷却**的号
+    assert not pool.is_cooling(pool.rotate()), "换到的号必须是可用的"
+
+
+@pytest.mark.asyncio
+async def test_publish_without_pool_never_switches(tmp_path):
+    """**单号时行为必须逐字不变** —— 不换号、不冷却、不标记。
+
+    这是"加功能不能改坏老部署"的护栏：老部署没有 account_pool，
+    下面三行任何一条变了都是回归。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    fake = _FakeClient(pool=None, fail_times=1)     # account_pool = None
+    store = Store(str(tmp_path / "p.db"))
+    pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"},
+                                              daily_limit_per_target=99))
+    draft = compose("兰香如故", "https://pan.quark.cn/s/2", style="minimal")
+
+    r = await pub.publish("G", "C", draft)
+    assert r.rate_limited is True
+    assert r.account_switched is False, "单号时不该出现换号标记"
+
+
+@pytest.mark.asyncio
+async def test_success_after_switch_clears_cooldown(tmp_path):
+    """换号后发成功 ⇒ 那个号解除冷却（别白白压着一个能用的号）。"""
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    fake = _FakeClient(pool=pool, fail_times=1)
+    store = Store(str(tmp_path / "p.db"))
+    pub = Publisher(store, fake, PublishGuard(allowed_guilds={"G"},
+                                              daily_limit_per_target=99))
+
+    await pub.publish("G", "C", compose("甲资源", "https://pan.quark.cn/s/1"))
+    assert len(pool.available()) < len(pool)
+
+    r2 = await pub.publish("G", "C2", compose("乙资源", "https://pan.quark.cn/s/2"))
+    assert r2.ok is True
+    assert not pool.is_cooling(pool.current()), "发成功的号不该还在冷却"

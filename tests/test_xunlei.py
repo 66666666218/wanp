@@ -43,8 +43,12 @@ class _FakeXT:
             raise RuntimeError("batchCopy 挂了")
         self.copied.append((ids, to_parent))
 
-    def share_files(self, ids: list[str], expiration_days: str = "7") -> dict:
+    def share_files(self, ids: list[str], expiration_days: str = "7",
+                    cred: dict | None = None) -> dict:
+        # ⚠️ `cred` 是多账号后加的：redian 的 share_files 本来就收这个参数，
+        #    每个号用自己的凭据建链。fake 必须跟上真实签名，否则测的是错的形状。
         self.shared.append(list(ids))
+        self.last_cred = cred
         return {"status": "ok", "share_url": "https://pan.xunlei.com/s/FAKE",
                 "code": "abcd"}
 
@@ -176,3 +180,27 @@ def test_find_existing_rejects_too_short(monkeypatch) -> None:
     monkeypatch.setattr(xl, "search_pool",
                         lambda force=False: pytest.fail("不该去搜"))
     assert xl.find_existing("a") is None
+
+
+def test_intro_dir_name_reads_env(monkeypatch) -> None:
+    """简介目录名必须读环境变量（原实现读不存在的 config.settings，静默失效）。"""
+    monkeypatch.setenv("PAN_INTRO_XUNLEI_DIR", "我的简介目录")
+    assert xl._intro_dir_name() == "我的简介目录"
+
+
+def test_intro_ids_reads_env(monkeypatch) -> None:
+    """_intro_ids 必须读环境变量决定简介目录（不再依赖 config.settings）。"""
+    monkeypatch.setenv("PAN_INTRO_XUNLEI_DIR", "我的简介目录")
+
+    captured: dict = {}
+
+    class _FakeXT2(_FakeXT):
+        def _intro_file_ids(self, h, intro_dir, parent=""):
+            captured["dir"] = intro_dir
+            return ["INTRO1", "INTRO2"]
+
+    monkeypatch.setattr(xl, "_load", lambda: _FakeXT2())
+
+    ids = xl._intro_ids()
+    assert ids == ["INTRO1", "INTRO2"]
+    assert captured["dir"] == "我的简介目录"

@@ -44,6 +44,9 @@ redian 原来的做法是**把简介文件 id 并进 `file_ids`**（分享清单
 from __future__ import annotations
 
 import sys
+from contextlib import contextmanager
+
+from qqdrive.core.config import _env_str
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,14 +124,57 @@ def _load() -> Any:
     return xt
 
 
+#: 当前生效的账号凭据（多账号时由 `using_account` 临时设置）
+_active_cred: dict | None = None
+
+
+def _cred() -> dict:
+    """取当前账号的凭据：优先用 `using_account` 指定的，否则退回 redian 那一份。"""
+    if _active_cred:
+        return _active_cred
+    return _load()._credentials()           # noqa: SLF001 —— 复用它的凭据读取
+
+
+@contextmanager
+def using_account(cred: dict | None, *, on_rotate: Any = None):
+    """在块内让所有迅雷调用都走**这个账号**的凭据。
+
+    ⚠️ 为什么必须接管写回：迅雷的 token 端点**会轮换 `refresh_token`**，
+    redian 的 `_save_credentials()` 把它写回库里**第一个启用用户** ——
+    多账号时会把 B 号的新 token 写到 A 号头上（**A 号从此失效**）。
+    所以这里临时换成我们自己的写回（落到对应账号），出块即恢复。
+    """
+    global _active_cred
+    if not cred:
+        yield
+        return
+    xt = _load()
+    orig_save = xt._save_credentials        # noqa: SLF001
+    orig_cred = _active_cred
+    def _save(patch: dict) -> None:
+        if on_rotate:
+            on_rotate(patch)
+        # 内存里的当前凭据也要跟着更新，否则本次进程后续请求还在用旧 token
+        for k, v in (patch or {}).items():
+            if v:
+                cred[k] = v
+    xt._save_credentials = _save             # noqa: SLF001
+    _active_cred = cred
+    try:
+        yield
+    finally:
+        xt._save_credentials = orig_save     # noqa: SLF001
+        _active_cred = orig_cred
+
+
 def available() -> tuple[bool, str]:
     """迅雷渠道是否可用。返回 (可用, 原因)。"""
     try:
-        xt = _load()
+        _load()
     except XunleiUnavailable as exc:
         return False, str(exc)
     try:
-        if not xt._credentials():           # noqa: SLF001 —— 复用它的凭据读取
+        if not _cred():
             return False, "迅雷凭据未配置（需先扫码登录）"
     except Exception as exc:  # noqa: BLE001
         return False, f"读取凭据失败: {exc}"
@@ -157,7 +203,7 @@ def list_all(force: bool = False) -> list[dict[str, Any]]:
         return data
     xt = _load()
     try:
-        items = xt.list_all_files("") or []
+        items = xt.list_all_files("", cred=_cred()) or []
     except Exception as exc:  # noqa: BLE001
         raise XunleiError(f"列盘失败: {type(exc).__name__}: {exc}") from exc
     _cache = (time.time(), items)
@@ -241,7 +287,7 @@ def list_dir(parent_id: str = "") -> list[dict[str, Any]]:
     """
     xt = _load()
     try:
-        return xt.list_all_files(parent_id or "") or []
+        return xt.list_all_files(parent_id or "", cred=_cred()) or []
     except Exception as exc:  # noqa: BLE001
         raise XunleiError(f"列目录失败: {type(exc).__name__}: {exc}") from exc
 
@@ -293,7 +339,7 @@ def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
     """
     xt = _load()
     try:
-        cred = xt._credentials()                    # noqa: SLF001
+        cred = _cred()
 
         def _once() -> str:
             h = xt._drive_headers(xt._fresh_cred(cred))   # noqa: SLF001
@@ -310,6 +356,65 @@ def _copy_into(intro_ids: list[str], folder_id: str) -> tuple[bool, str]:
         return True, xt._with_captcha_retry(_once)   # noqa: SLF001
     except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def upload_file(local_path: str, *, parent_id: str, file_name: str | None = None,
+                timeout: float = 120.0) -> dict[str, Any]:
+    """上传本地文件到迅雷盘指定目录（**幂等**：同名已在目录里就跳过）。
+
+    流程（2026-10-15 逆向 + 实测跑通）::
+
+        1) ``POST /drive/v1/files`` body 带 ``upload_type: 2``（=UPLOAD_TYPE_FORM）
+           → 返回 OSS 表单凭证 ``form.multi_parts`` + 新文件资源 ``file.id``
+        2) ``POST {form.url}``（multipart/form-data：字段就是 multi_parts，外加 ``file``）→ 204
+
+    ⚠️ 两个必须记住的点：
+      · ``upload_type`` 必须是**整数** ``2``。传字符串一律报 ``upload type error``；
+        ``1`` 是"按 URL 建"（会追着要 ``url``）、``4``/``5`` 直接 invalid。
+      · 第二步**不要**带 drive 的鉴权头（``_drive_headers`` 那套），
+        OSS 只认表单里的 ``Signature`` / ``policy``；带错了反而签名不匹配。
+      · 与其它写操作一样包在 ``_with_captcha_retry`` 里 —— 裸调 drive headers
+        过一会儿会撞 `验证码无效`。
+    """
+    import mimetypes
+
+    import requests
+
+    p = Path(local_path)
+    if not p.is_file():
+        raise XunleiError(f"要上传的文件不存在: {p}")
+    data = p.read_bytes()
+    size = len(data)
+    name = file_name or p.name
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+    xt = _load()
+    cred = _cred()
+
+    def _once() -> dict[str, Any]:
+        h = xt._drive_headers(xt._fresh_cred(cred))          # noqa: SLF001
+        for f in _list_with(h, parent_id):                   # 幂等：同名不重传
+            if str(f.get("name") or "") == name:
+                return {"id": str(f.get("id") or ""), "name": name,
+                        "size": size, "skipped": True}
+        r = requests.post(f"{xt._API}/drive/v1/files", headers=h, timeout=25, json={
+            "name": name, "parent_id": parent_id, "size": size,
+            "kind": "drive#file", "upload_type": 2})
+        j = r.json()
+        form = j.get("form") or {}
+        mp = dict(form.get("multi_parts") or {})
+        url = str(form.get("url") or "").rstrip("/")
+        if not url or not mp:
+            raise XunleiError(f"建文件失败: {str(j)[:160]}")
+        up = requests.post(url, data=mp, files={"file": (name, data, mime)},
+                           timeout=timeout)
+        if up.status_code not in (200, 201, 204):
+            raise XunleiError(f"表单上传失败 HTTP {up.status_code}: {up.text[:120]}")
+        return {"id": str(((j.get("file") or {}).get("id")) or ""), "name": name,
+                "size": size, "skipped": False}
+
+    result = xt._with_captcha_retry(_once)                   # noqa: SLF001
+    return dict(result or {})
 
 
 def _list_with(h: dict, folder_id: str) -> list[dict[str, Any]]:
@@ -345,10 +450,14 @@ def _intro_dir(h: dict) -> str:
 
 
 def _intro_dir_name() -> str:
-    """配置里的简介目录名（读不到返回空）。"""
+    """配置里的简介目录名（读不到返回空）。
+
+    ⚠️ 原实现读 `config.settings.get_settings()` —— 但 qqqindao 仓库**没有**这个模块
+    （没有 `config/settings.py`），导致简介功能**静默失效**（永远返回空 → 不带简介）。
+    改为读环境变量 `PAN_INTRO_XUNLEI_DIR`，与其他盘的口径一致。
+    """
     try:
-        from config.settings import get_settings  # type: ignore
-        return str(getattr(get_settings(), "pan_intro_xunlei_dir", "") or "").strip()
+        return _env_str("PAN_INTRO_XUNLEI_DIR", "").strip()
     except Exception:  # noqa: BLE001
         return ""
 
@@ -400,7 +509,7 @@ def share_existing(file_ids: list[str], *, with_intro: bool = True,
     if not ids:
         return {"status": "failed", "message": "没有可分享的条目", "share_url": ""}
     try:
-        out = xt.share_files(ids, expiration_days=expire_days)
+        out = xt.share_files(ids, expiration_days=expire_days, cred=_cred())
     except Exception as exc:  # noqa: BLE001
         return {"status": "failed",
                 "message": f"{type(exc).__name__}: {exc}", "share_url": ""}
@@ -420,14 +529,13 @@ def _intro_ids() -> list[str]:
     """
     xt = _load()
     try:
-        from config.settings import get_settings  # type: ignore
-        intro_dir = getattr(get_settings(), "pan_intro_xunlei_dir", "") or ""
+        intro_dir = _env_str("PAN_INTRO_XUNLEI_DIR", "").strip()
     except Exception:  # noqa: BLE001
         intro_dir = ""
     if not intro_dir:
         return []
     try:
-        cred = xt._credentials()                       # noqa: SLF001
+        cred = _cred()
 
         def _once() -> list[str]:
             h = xt._drive_headers(xt._fresh_cred(cred))    # noqa: SLF001

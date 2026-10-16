@@ -112,6 +112,17 @@ class ChannelConfig:
 
     http_timeout_s: float = field(default_factory=lambda: _env_float("HTTP_TIMEOUT_S", 30.0))
 
+    #: **多个发帖 QQ 号**（可选）。留空 = 单号模式，行为与以前完全一致。
+    #:
+    #: 2026-10-14 实测：写限流是**账号维度**（换今天没发过的频道照样被限），
+    #: 所以多号能把配额直接叠加。文件不存在时**不启用**轮换逻辑。
+    qq_accounts_file: Path = field(
+        default_factory=lambda: Path(
+            _env_str("QQ_ACCOUNTS_FILE", "config/qq_accounts.json")))
+    qq_accounts_state: Path = field(
+        default_factory=lambda: Path(
+            _env_str("QQ_ACCOUNTS_STATE", "config/qq_accounts.state.json")))
+
     #: Token 来源：env | file | none（none 表示交给 CLI 自己管理鉴权）
     token_source: str = field(default_factory=lambda: _env_str("TOKEN_SOURCE", "file"))
     token_env_var: str = field(default_factory=lambda: _env_str("TOKEN_ENV_VAR", "QQDRIVE_TOKEN"))
@@ -184,6 +195,40 @@ class PublishConfig:
     #: 修的是实测暴露的 bug：一次限流会把备选池全部耗尽。
     max_attempts_per_target: int = field(
         default_factory=lambda: _env_int("PUBLISH_MAX_ATTEMPTS_PER_TARGET", 3))
+    #: 本轮**连续**撞几次写限流就结束本轮（`PUBLISH_MAX_RATE_HITS`）。
+    #:
+    #: ⚠️ 这是"撞几次就认输"，不是"撞几次就成功"。实测（2026-10-14 白天三轮：
+    #: 12/14/16 点）每一轮都是**从头撞到尾、一次没成**，说明白天这个时段整体
+    #: 在风控窗口里 —— 那种情况下把这个数从 5 调到 6 只是**多等一轮退避**
+    #: （退避是翻倍的，第 6 次要再等 `RATE_BACKOFF_MAX`=600s，本轮凭空多 10 分钟）
+    #: 而成功率不变。它真正有用的场景是**偶发**限流（凌晨/夜间基本不限流，
+    #: 偶尔撞一次），那时多给一次机会确实能多发几条。
+    #:
+    #: ⚠️ 注意与 `PUBLISH_MAX_ATTEMPTS_PER_TARGET` 的区别：那个是"某个目标
+    #: 连续失败 3 次就换目标"，这个是"整轮连续撞 N 次就收工"。
+    max_rate_hits: int = field(
+        default_factory=lambda: _env_int("PUBLISH_MAX_RATE_HITS", 5))
+    #: 撞限流后的**首次**退避秒数，之后翻倍，上限 `rate_backoff_max`。
+    rate_backoff: float = field(
+        default_factory=lambda: _env_float("PUBLISH_RATE_BACKOFF", 60.0))
+    rate_backoff_max: float = field(
+        default_factory=lambda: _env_float("PUBLISH_RATE_BACKOFF_MAX", 600.0))
+    #: 发帖正文末尾追加的「我们的简介」推广块。
+    #:
+    #: 需求方口径（2026-10-14）：发出去的帖子要**去除别人引流、加上我们的简介**。
+    #: 这一字段是 Layer 1（发帖正文层）：每条帖子正文尾部都带上这段，
+    #: 与资源链接隔开、独立成段。空 = 不加（保持现状）。
+    #:
+    #: ⚠️ 这是**正文层**的简介；网盘资源**文件层**的「清别人引流 + 写我们简介」
+    #: 由 `services/promo.py` + 各盘 `clean_and_intro` 在建链前处理（见差异分析文档）。
+    intro: str = field(default_factory=lambda: _env_str("PUBLISH_INTRO", ""))
+    #: Layer 2（网盘文件层）清理守卫：True（默认）= **只记录、不执行**任何删除/复制。
+    #:
+    #: 需求方口径（2026-10-14）：发出去的资源要**清掉别人留在里面的引流文件**、
+    #: **写进我们的简介**。这一步会动盘上文件，所以默认 dry-run：
+    #: 先出清单、人工核对无误，再把 `PUBLISH_CLEAN_DRYRUN=false` 真正执行。
+    clean_dry_run: bool = field(
+        default_factory=lambda: _env_bool("PUBLISH_CLEAN_DRYRUN", True))
 
     @property
     def allowed_set(self) -> set[str]:
@@ -290,7 +335,15 @@ class DailyConfig:
     #: 为什么默认它：转存要空间，而我们的夸克盘 86 TB 已满（2026-10-13 实测只剩 29 MB），
     #: `quark` 那条路每次都报 `32003 capacity limit`。
     #: 建分享链**不占空间** —— 盘里已有的东西开个链就能发。
+    #: 素材源，**可以写多个**（逗号分隔）走多账号循环：
+    #: `DAILY_PAN=quark-own,baidu-own,xunlei` —— 每个源再按 `config/accounts.json`
+    #: 里该网盘的账号逐个轮转（网盘间轮转 × 网盘内账号轮转，两层都是轮转）。
+    #: ⚠️ 单个值时行为与以前完全一致（不会突然变成多源）。
     pan: str = field(default_factory=lambda: _env_str("DAILY_PAN", "quark-own"))
+
+    @property
+    def pans(self) -> tuple[str, ...]:
+        return tuple(p.strip() for p in (self.pan or "").split(",") if p.strip())
     #: `quark-own` 的取材目录。**留空 = 整个盘**（根目录非容器项 + 各容器下一层）。
     #: 指定目录名则只看那一个目录。
     own_dir: str = field(default_factory=lambda: _env_str("DAILY_OWN_DIR", ""))

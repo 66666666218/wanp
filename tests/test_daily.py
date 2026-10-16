@@ -700,7 +700,7 @@ def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> N
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
 
     class _Src:
-        def pool(self, need, log=None, skip_keys=None):
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
@@ -738,7 +738,7 @@ def test_rollout_backs_off_and_aborts_on_sustained_rate_limit(
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(30)]
 
     class _Src:
-        def pool(self, need, log=None, skip_keys=None):
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
@@ -775,7 +775,7 @@ def test_rollout_resets_rate_counter_after_a_success(store: Store, monkeypatch) 
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(30)]
 
     class _Src:
-        def pool(self, need, log=None, skip_keys=None):
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
@@ -813,7 +813,7 @@ def test_duplicated_does_not_wait(store: Store, monkeypatch) -> None:
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(50)]
 
     class _Src:
-        def pool(self, need, log=None, skip_keys=None):
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
@@ -848,7 +848,7 @@ def test_rollout_treats_plain_failure_as_retry_with_next_resource(
     pool = [Resource(name=f"资源{i}", share_url="u") for i in range(5)]
 
     class _Src:
-        def pool(self, need, log=None, skip_keys=None):
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
             return pool
 
     monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())

@@ -15,6 +15,15 @@ class BaseChannelClient(ABC):
     #: 通道名，用于日志与健康检查
     name: str = "base"
 
+    #: QQ 发帖账号池（**可选**）。
+    #:
+    #: 为 None 表示**单号模式** —— 投放层据此跳过一切轮换/冷却逻辑，
+    #: 行为与加多账号之前逐字一致。多号时才由 `build_client` 装配。
+    #:
+    #: ⚠️ 类型是 `Any` 而不是 `QQAccountPool | None`：这里 import 它会让
+    #: `channels` 包出现循环依赖，而本字段只是给上层透传用的。
+    account_pool: Any = None
+
     @abstractmethod
     async def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """调用一个频道能力。

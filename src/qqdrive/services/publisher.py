@@ -22,6 +22,7 @@ from typing import Any, Callable
 from qqdrive.channels.base import BaseChannelClient
 from qqdrive.core.errors import QQDriveError, RateLimitError
 from qqdrive.services.composer import Draft, resource_key
+from qqdrive.services.dedupe import dedupe_key
 from qqdrive.store.repository import Store
 
 
@@ -70,6 +71,11 @@ class PublishResult:
     #: 与 blocked 的区别：这不是平台拒绝，是本地策略拒绝 ——
     #: 但**调用方同样必须停止对这个目标的尝试**（见 rollout 里的说明）。
     rejected: bool = False
+    #: True = 这次限流**已经换到了另一个 QQ 号**（多号模式才有）。
+    #:
+    #: 编排层据此**跳过指数退避**：退避的意义是"等同一堵墙冷却"，
+    #: 而换号之后墙已经不是那一堵了，再等 60→120→240 秒纯属浪费。
+    account_switched: bool = False
     share_url: str = ""          # 帖子分享短链
     error: str = ""
     elapsed_ms: int = 0
@@ -224,11 +230,22 @@ class Publisher:
             "content": draft.content,
             "feed_type": draft.feed_type,
         }
+        # ★ 多 QQ 号：发帖前换一个号。限流是**账号维度**的（2026-10-14 实测：
+        #   换今天没发过的频道照样被限），所以轮着用能把配额叠加起来。
+        #   单号时 `account_pool` 是 None，下面三处全部跳过 —— 行为与以前一致。
+        pool = getattr(self._client, "account_pool", None)
+        if pool is not None:
+            pool.rotate()
         try:
             data = await self._client.call("publish-feed", args)
         except RateLimitError as exc:
             res.error = f"触发限流: {exc}"
             res.rate_limited = True
+            # ★ 撞限流 = 这个号的额度用完了。退避等待是下策（每撞一次都会把
+            #   恢复时间推远），换号才是上策 —— 所以这里立刻冷却并切换。
+            if pool is not None:
+                pool.mark_limited(str(exc)[:80])
+                res.account_switched = True
             self._bump(guild_id, channel_id)
             return res
         except QQDriveError as exc:
@@ -243,6 +260,10 @@ class Publisher:
 
         self._guard.record(guild_id, channel_id)
         self._fails[f"{guild_id}:{channel_id}"] = 0        # 成功即清零
+        # ★ 发成功 = 这个号是好的：清零它的失败计数并解除冷却。
+        #   不解除的话，冷却期内被证明可用的号会被白白压着不用。
+        if pool is not None:
+            pool.mark_ok()
         res.ok = True
         # ⚠️ 实测 publish_feed **会**返回 feed_id 与分享短链
         #（官方文档说"不返回 feed_id"，与实测不符）。
@@ -251,9 +272,12 @@ class Publisher:
         res.feed_id = _dig(data, ("feedId", "feed_id", "id")) or ""
         res.share_url = _dig(data, ("shareUrl", "share_url", "url")) or ""
         # 落去重记录 —— 只有成功才记，失败的不占位
+        # ⚠️ `dedupe_key` 要一起落库：它是「同名异写」那一层判重的依据，
+        #    不在库里就没有跨轮效力（下一轮是新进程，`seen` 早没了）。
         self._store.record_publish(
             guild_id, channel_id, key,
-            resource_name=draft.title, feed_id=res.feed_id, share_url=res.share_url)
+            resource_name=draft.title, feed_id=res.feed_id, share_url=res.share_url,
+            dedupe_key=dedupe_key(draft.title))
         # ★ 登记"这个版块发成功过" —— 台账是"每天发新的频道"的入口：
         #   下一轮的发布白名单会自动包含它（见 app.build_app）。
         self._store.mark_target_ok(guild_id, channel_id)

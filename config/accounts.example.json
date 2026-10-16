@@ -1,0 +1,18 @@
+{
+  "_说明": "网盘多账号凭据。复制为 accounts.json 后填入真实值（accounts.json 已 gitignore，严禁提交）。",
+  "_填写方式": {
+    "quark": "浏览器登录 pan.quark.cn → F12 → Network → 任一请求 → Request Headers → cookie 整串",
+    "baidu": "浏览器登录 pan.baidu.com → F12 → 复制 cookie，必须含 BDUSS（有 STOKEN 更稳）",
+    "xunlei": "cookie 留空，把 refresh_token / client_id / device_id 填进 extra（三者与 captcha 绑定，缺一不可）"
+  },
+  "quark": [
+    { "label": "主号", "cookie": "", "enabled": true },
+    { "label": "二号", "cookie": "", "enabled": true }
+  ],
+  "baidu": [
+    { "label": "百度一号", "cookie": "BDUSS=...;STOKEN=...", "enabled": true }
+  ],
+  "xunlei": [
+    { "label": "迅雷一号", "cookie": "", "refresh_token": "", "client_id": "", "device_id": "", "enabled": true }
+  ]
+}

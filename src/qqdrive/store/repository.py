@@ -189,6 +189,9 @@ class Store:
         ("channel", "join_error", "TEXT NOT NULL DEFAULT ''"),
         #: 加入时刻 —— 「每天最多加几个」的唯一依据（见 joined_today）
         ("channel", "joined_at", "INTEGER NOT NULL DEFAULT 0"),
+        #: 「同名异写」判重键 —— 同一个资源换了个前缀（编号/日期/版本）就是另一个
+        #: `resource_key`，只按它判会**各发一次**。见 services/dedupe.py。
+        ("publish_record", "dedupe_key", "TEXT NOT NULL DEFAULT ''"),
     )
 
     def _migrate(self) -> None:
@@ -340,6 +343,47 @@ class Store:
             out |= {str(r[0]) for r in rows}
         return out
 
+    def published_dedupe_keys_for(self, targets: list[tuple[str, str]]) -> set[str]:
+        """这些目标已经发过的 `dedupe_key`（**同名异写**那一层）。
+
+        与 `published_keys_for` 成对使用：只判 `resource_key` 的话，
+        `高性价比人生指南` 与 `高性价比人生指南（最新版）` 是两个键、
+        会被各发一次。
+        """
+        out: set[str] = set()
+        for gid, cid in targets:
+            rows = self._conn.execute(
+                "SELECT dedupe_key FROM publish_record WHERE guild_id=? AND channel_id=?",
+                (gid, cid)).fetchall()
+            out |= {str(r[0]) for r in rows if r[0]}
+        return out
+
+    def backfill_dedupe_keys(self, *, only_missing: bool = False) -> int:
+        """给发布记录补 `dedupe_key`。
+
+        ⚠️ 不补的后果：已发的那些记录的"另一种写法"仍会被判成新资源再发一次。
+        `publish_record` 有 `resource_name`，所以能就地算出来，不用重新采集。
+
+        ⚠️ 默认**重算全部**（`only_missing=False`）而不是只补空缺：
+        `dedupe_key` 的算法是会改的（2026-10-14 就从"剥数字"改成"保留数字"
+        以拆开分集），只补空缺的话老记录会一直留着**旧口径**的值，
+        跟新算法对不上 —— 那等于去重只对老记录失效。
+        每次启动重算 100 多行是微不足道的开销，换来的是口径永远一致。
+        """
+        from qqdrive.services.dedupe import dedupe_key
+
+        sql = "SELECT id, resource_name FROM publish_record WHERE resource_name<>''"
+        if only_missing:
+            sql += " AND dedupe_key=''"
+        rows = self._conn.execute(sql).fetchall()
+        if not rows:
+            return 0
+        with self.tx() as c:
+            for rid, name in rows:
+                c.execute("UPDATE publish_record SET dedupe_key=? WHERE id=?",
+                          (dedupe_key(str(name or "")), int(rid)))
+        return len(rows)
+
     def published_today(self, guild_id: str, channel_id: str,
                         ts: int | None = None) -> int:
         """该目标**今天**已发成功几条。
@@ -471,17 +515,20 @@ class Store:
 
     def record_publish(self, guild_id: str, channel_id: str, resource_key: str,
                        *, resource_name: str = "", feed_id: str = "",
-                       share_url: str = "", at: int | None = None) -> None:
+                       share_url: str = "", dedupe_key: str = "",
+                       at: int | None = None) -> None:
         with self.tx() as c:
             c.execute(
                 """INSERT INTO publish_record
-                     (guild_id,channel_id,resource_key,resource_name,feed_id,share_url,published_at)
-                   VALUES (?,?,?,?,?,?,?)
+                     (guild_id,channel_id,resource_key,resource_name,feed_id,share_url,
+                      dedupe_key,published_at)
+                   VALUES (?,?,?,?,?,?,?,?)
                    ON CONFLICT(guild_id,channel_id,resource_key) DO UPDATE SET
                      resource_name=excluded.resource_name, feed_id=excluded.feed_id,
-                     share_url=excluded.share_url, published_at=excluded.published_at""",
+                     share_url=excluded.share_url, dedupe_key=excluded.dedupe_key,
+                     published_at=excluded.published_at""",
                 (guild_id, channel_id, resource_key, resource_name, feed_id,
-                 share_url, at or int(time.time())))
+                 share_url, dedupe_key, at or int(time.time())))
 
     def list_published(self, *, guild_id: str | None = None,
                        channel_id: str | None = None, limit: int = 100) -> list[dict]:

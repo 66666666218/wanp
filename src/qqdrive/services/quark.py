@@ -24,9 +24,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import mimetypes
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -199,8 +204,10 @@ class QuarkDrive:
             raise QuarkAuthError(f"Cookie 失效: HTTP {r.status_code} code={code} {msg}",
                                  code=code)
 
-        # 66010 = 间歇性限流，重试
-        if code == 66010 and _retry < 2:
+        # 66010 = 间歇性限流，重试。
+        # ⚠️ 15022 是它的**包装形态**：`query fail [66010]` —— 翻页列目录时
+        #    高频遇到（实测连翻 50 页必撞），不重试的话整个清单重建直接失败。
+        if code in (66010, 15022) and _retry < 2:
             time.sleep(2 * (_retry + 1))
             return self._call(method, host, path, params, body, _retry=_retry + 1)
 
@@ -210,11 +217,48 @@ class QuarkDrive:
 
     # --- 文件操作（drive-h）---
 
-    def list_dir(self, fid: str = "0", *, size: int = 200) -> list[dict[str, Any]]:
+    def list_dir(self, fid: str = "0", *, size: int = 200,
+                 page: int = 1) -> list[dict[str, Any]]:
+        """列**一页**（默认第 1 页，最多 `size` 条）。
+
+        ⚠️ 只看第 1 页会**漏掉绝大部分内容**：实测（2026-10-14）根目录有
+        **10000+ 条**，而 `size=200` 的第 1 页只有 200 条 ——
+        在此之前取材一直在那 200 条里打转。要全量请用 `list_dir_all()`。
+        """
         d = self._get(FILE_HOST, "/1/clouddrive/file/sort",
-                      {"pr": "ucpro", "fr": "pc", "pdir_fid": fid, "_page": "1",
-                       "_size": str(size), "_sort": "file_type:asc,updated_at:desc"})
+                      {"pr": "ucpro", "fr": "pc", "pdir_fid": fid,
+                       "_page": str(page), "_size": str(size),
+                       "_sort": "file_type:asc,updated_at:desc"})
         return d.get("list") or []
+
+    def list_dir_all(self, fid: str = "0", *, size: int = 200,
+                     max_pages: int = 50, pause: float = 0.8) -> list[dict[str, Any]]:
+        """翻页列出**全部**条目（到空页/不满页为止）。
+
+        ⚠️ 实测核实过翻页有效：第 1/2/10/20/25 页之间 **fid 零重叠**，
+        不是"大页码返回同一页"那种假分页。
+
+        ⚠️ 节奏：翻页是密集读，实测 `0.15s` 间隔会撞 `code=15022/66010`
+        间歇性限流，`0.5s` 稳。根目录 10000 条约 50 页 ≈ 40 秒 ——
+        所以调用方（`QuarkOwnSource`）必须**落盘缓存**，不能每轮重翻。
+        """
+        out: list[dict[str, Any]] = []
+        for p in range(1, max_pages + 1):
+            try:
+                chunk = self.list_dir(fid, size=size, page=p)
+            except QuarkError as exc:
+                # ⚠️ `15020 query fail [61004]` = **深分页越界**：接口页码有上限
+                #   （实测约 50 页 / 10000 条），再往后翻就报这个。
+                #   它不是故障 —— 当成"翻到底了"，别让整个清单重建失败。
+                if exc.code == 15020:
+                    break
+                raise
+            out.extend(chunk)
+            if len(chunk) < size:
+                break
+            if pause:
+                time.sleep(pause)
+        return out
 
     def search(self, keyword: str, *, size: int = 50) -> list[dict[str, Any]]:
         """按名字搜索。
@@ -389,6 +433,232 @@ class QuarkDrive:
         self._post(SHARE_HOST, "/1/clouddrive/share/delete",
                    {"pr": "ucpro", "fr": "pc"}, {"share_id_list": share_ids})
         return True
+
+    def delete_files(self, fids: list[str], *, to_recycle: bool = True) -> int:
+        """把若干 fid 删进**回收站**（默认）或彻底删除。返回成功条数。
+
+        ⚠️⚠️ **这是本项目唯一的破坏性能力，调用方必须先出清单并经人工确认。**
+
+        ⚠️ `action_type` 的取值口径来自 redian 的 `QuarkTransfer.delete_files`，
+        而 redian 自己在 docstring 里写了**「没在真数据上试过」**。
+        2026-10-14 用 `tools/probe_quark_delete.py` **自建临时目录再删它**实测
+        （不拿真资源当小白鼠），结论：
+
+        | action_type | 实测结果 |
+        | --- | --- |
+        | **2**（`to_recycle=True`，默认） | ✅ 调用成功、条目从原位消失、**出现在回收站列表里** |
+        | 1（`to_recycle=False`） | ✅ 也能删，但是**彻底删** |
+
+        核验手段也有坑：`list_dir(parent)` 只取第一页（200 条），新建的目录
+        压根不在那一页里 —— 第一次跑得到「删前就搜不到」的**假阴性**，
+        看起来像"删掉了"其实只是没列到。必须用 `search()` 按名字查 fid。
+
+        ⚠️ 默认 `to_recycle=True`：盘商的回收站是现成的后悔药，
+        "彻底删"省下的那点空间不值得赌上不可逆。删完可以用
+        `list_recycle()` **程序化自检**（别只信返回值）。
+        """
+        ids = [str(f) for f in (fids or []) if str(f).strip()]
+        if not ids:
+            return 0
+        self._post(FILE_HOST, "/1/clouddrive/file/delete",
+                   {"pr": "ucpro", "fr": "pc"},
+                   {"action_type": 2 if to_recycle else 1,
+                    "filelist": ids, "exclude_fids": []})
+        return len(ids)
+
+    def copy_into(self, src_items: list[dict[str, Any]], target_fid: str,
+                  *, timeout: float = 25.0) -> list[str]:
+        """把**自己盘里**的条目复制进 `target_fid` → 返回落地（或复用）的 fid 列表。
+
+        ★ 用途：把**我们的宣传简介**放进资源目录（Layer 2）。
+
+        ⚠️ 为什么走「复制」而不是「转存自己的分享」：夸克对**自己的分享**一律回
+        `41017 用户禁止转存自己的分享`；简介本来就在我们盘里 ⇒ 复制比转存更直接。
+
+        ⚠️ 复制是**异步任务**（只回 task_id），落地判据必须是「**名字+大小都在**」，
+        不是「收到 200」—— 后者是本仓最贵的假成功（实测会静默放不进简介）。
+
+        ⚠️ 撞名处理：目标目录里已有同名但**不同大小**的文件时，夸克会把它改名成
+        `名字(1).ext` 而**不覆盖**；落地判据用 `_collision_re`（兼容 `(N)` 后缀）认名字、
+        **大小一侧不放宽**，天然排除旧条目。
+        """
+        def _collision_re(name: str) -> "re.Pattern[str]":
+            stem, dot, ext = str(name).rpartition(".")
+            if not dot:
+                stem, ext = str(name), ""
+            tail = re.escape(f".{ext}") if ext else ""
+            return re.compile(rf"^{re.escape(stem)}(?:\(\d+\))?{tail}$")
+
+        existing = self.list_dir(target_fid)
+        fresh: list[dict[str, Any]] = []
+        matched_ids: list[str] = []
+        for it in src_items:
+            pat = _collision_re(str(it.get("file_name") or ""))
+            cands = [e for e in existing
+                     if e.get("file_name") and pat.match(str(e["file_name"]))
+                     and it.get("size") is not None and e.get("size") == it.get("size")]
+            if cands:
+                matched_ids.append(str(cands[0].get("fid")))
+            else:
+                fresh.append(it)
+
+        if not fresh:
+            return matched_ids
+
+        self._post(FILE_HOST, "/1/clouddrive/file/copy",
+                   {"pr": "ucpro", "fr": "pc"},
+                   {"filelist": [str(f["fid"]) for f in fresh],
+                    "to_pdir_fid": target_fid, "exclude_fids": []})
+
+        want = [( _collision_re(str(f.get("file_name") or "")), f.get("size"))
+                for f in fresh]
+        landed: list[str] = []
+        deadline = time.time() + timeout
+        while True:
+            landed = [str(e["fid"]) for e in self.list_dir(target_fid)
+                      if any(e.get("size") == size
+                             and pat.match(str(e.get("file_name") or ""))
+                             for pat, size in want)]
+            if landed or time.time() >= deadline:
+                break
+            time.sleep(1.5)
+        if not landed:
+            names = sorted({str(f.get("file_name") or "") for f in fresh})
+            raise QuarkError(f"夸克复制任务未在 {timeout:.0f} 秒内落地: {names}")
+        return landed + matched_ids
+
+    #: 上传 OSS 时的 `x-oss-user-agent`（必须与 auth_meta 里写的**一字不差**）
+    _OSS_AGENT = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit"
+
+    def upload_file(self, local_path: str | Path, *, parent_fid: str = "0",
+                    file_name: str | None = None,
+                    timeout: float = 180.0) -> dict[str, Any]:
+        """把本地文件上传到夸克盘指定目录（单分片路径，适合 ≤5MB 的小文件）。
+
+        流程（逆向夸克网页版 + 2026-10-15 实测跑通）::
+
+            pre → update/hash（秒传检测）→ auth(PUT) → PUT 分片
+                → auth(POST) → CompleteMultipartUpload → finish
+
+        ⚠️ 三个必须记住的坑（全部实测踩过）：
+          1. **真实上传 host 是 `{bucket}.pds.quark.cn`**，不是 `pre` 返回的
+             `upload_url`（那个是 `http://pds.quark.cn`，**根本没有 DNS 记录**，
+             直接 PUT 必 `ConnectError / 502`）。要拼
+             `https://{bucket}.{upload_url[7:]}/{obj_key}`。
+          2. **PUT 完不能直接 `finish`** —— 会报 `43001 complete file failed`。
+             必须先拿一次 POST 授权，去 OSS 发 `CompleteMultipartUpload`
+             把分片合并掉，`finish` 才会返回 `finish: true`。
+          3. `auth_meta` 是 OSS 规范化请求串（**换行**分隔），里面写的
+             `x-oss-date` 必须与随后真实请求带的 `x-oss-date` **完全一致**。
+
+        Returns:
+            ``{"fid", "file_name", "size", "instant"}``；`instant=True` 表示命中秒传。
+        """
+        p = Path(local_path)
+        if not p.is_file():
+            raise QuarkError(f"要上传的文件不存在: {p}")
+        data = p.read_bytes()
+        name = file_name or p.name
+        size = len(data)
+        ext = (p.suffix.lstrip(".") or "dat").lower()
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        md5 = hashlib.md5(data).hexdigest()
+        sha1 = hashlib.sha1(data).hexdigest()
+        q = {"pr": "ucpro", "fr": "pc"}
+
+        pre = self._post(FILE_HOST, "/1/clouddrive/file/upload/pre", q, {
+            "file_name": name, "size": size, "format_type": ext,
+            "pdir_fid": parent_fid, "md5": md5, "sha1": sha1,
+            "mode": "NEW", "direction": 1, "source": ""})
+        bucket = str(pre.get("bucket") or "")
+        obj = str(pre.get("obj_key") or "")
+        uid = str(pre.get("upload_id") or "")
+        tid = str(pre.get("task_id") or "")
+        auth_info = str(pre.get("auth_info") or "")
+        if not (bucket and obj and uid and tid and auth_info):
+            raise QuarkError(f"上传 pre 返回不完整: {sorted(pre.keys())}")
+
+        # --- 0) 秒传检测：云端已有同样内容就直接引用，不传分片 ---
+        try:
+            h = self._post(FILE_HOST, "/1/clouddrive/file/update/hash", q,
+                           {"md5": md5, "sha1": sha1, "task_id": tid})
+            if h.get("finish"):
+                fid = str(h.get("fid") or "")
+                if not fid:                      # 秒传不回报 fid 时按名字去找
+                    for f in self.list_dir(parent_fid):
+                        if f.get("file_name") == name and f.get("file_type") != 0:
+                            fid = str(f.get("fid") or "")
+                            break
+                return {"fid": fid, "file_name": name, "size": size, "instant": True}
+        except QuarkError:
+            pass                                  # hash 接口失败不致命，继续走真上传
+
+        oss_url = f"https://{bucket}.pds.quark.cn/{obj}"
+        agent = self._OSS_AGENT
+
+        # --- 1) 分片 PUT：先取授权，再 PUT 文件内容 ---
+        now = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+        meta_put = (f"PUT\n\n{mime}\n{now}\nx-oss-date:{now}\nx-oss-user-agent:{agent}\n"
+                    f"/{bucket}/{obj}?partNumber=1&uploadId={uid}")
+        a1 = self._post(FILE_HOST, "/1/clouddrive/file/upload/auth", q,
+                        {"auth_info": auth_info, "auth_meta": meta_put, "task_id": tid})
+        key1 = str(a1.get("auth_key") or "")
+        if not key1:
+            raise QuarkError("上传授权失败（分片 PUT）")
+        r1 = self._client.put(oss_url, params={"partNumber": "1", "uploadId": uid},
+                              content=data, timeout=timeout,
+                              headers={"Authorization": key1, "Content-Type": mime,
+                                       "x-oss-date": now, "x-oss-user-agent": agent})
+        if r1.status_code != 200:
+            raise QuarkError(f"分片上传失败 HTTP {r1.status_code}: {r1.text[:120]}")
+        etag = r1.headers.get("ETag") or ""
+        if not etag:
+            raise QuarkError("分片上传未返回 ETag")
+
+        # --- 2) 合并分片（缺这步 finish 必报 43001）---
+        body = ('<CompleteMultipartUpload>'
+                f'<Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part>'
+                '</CompleteMultipartUpload>').encode()
+        cm5 = base64.b64encode(hashlib.md5(body).digest()).decode()
+        cb64 = base64.b64encode(
+            json.dumps(pre.get("callback") or {}, separators=(",", ":")).encode()).decode()
+        now2 = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+        meta_post = (f"POST\n{cm5}\napplication/xml\n{now2}\nx-oss-callback:{cb64}\n"
+                     f"x-oss-date:{now2}\nx-oss-user-agent:{agent}\n"
+                     f"/{bucket}/{obj}?uploadId={uid}")
+        a2 = self._post(FILE_HOST, "/1/clouddrive/file/upload/auth", q,
+                        {"auth_info": auth_info, "auth_meta": meta_post, "task_id": tid})
+        key2 = str(a2.get("auth_key") or "")
+        if not key2:
+            raise QuarkError("上传授权失败（合并分片）")
+        r2 = self._client.post(oss_url, params={"uploadId": uid}, content=body,
+                               timeout=timeout,
+                               headers={"Authorization": key2, "Content-MD5": cm5,
+                                        "Content-Type": "application/xml",
+                                        "x-oss-callback": cb64, "x-oss-date": now2,
+                                        "x-oss-user-agent": agent})
+        if r2.status_code != 200:
+            raise QuarkError(f"合并分片失败 HTTP {r2.status_code}: {r2.text[:160]}")
+
+        # --- 3) finish：让夸克把这条落成盘里的文件 ---
+        fin = self._post(FILE_HOST, "/1/clouddrive/file/upload/finish", q,
+                         {"obj_key": obj, "task_id": tid})
+        return {"fid": str(fin.get("fid") or ""),
+                "file_name": str(fin.get("file_name") or name),
+                "size": int(fin.get("size") or size), "instant": False}
+
+    def list_recycle(self, *, size: int = 50) -> list[dict[str, Any]]:
+        """列回收站（**删除后自检用**）。
+
+        ⚠️ 端点实测：`/1/clouddrive/file/recycle/list`，**必须**带 `_page` / `_size`
+        （不带就报 `code=14001 Bad Parameter: _page is not present`）。
+        有了它才能在删完之后**自己核对**"东西是不是真的进了回收站"，
+        而不是只信接口返回的 ok。
+        """
+        d = self._get(FILE_HOST, "/1/clouddrive/file/recycle/list",
+                      {"pr": "ucpro", "fr": "pc",
+                       "_page": "1", "_size": str(size)})
+        return d.get("list") or []
 
     # --- 复合流程 ---
 

@@ -76,6 +76,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   rate_backoff: float = RATE_BACKOFF,
                   rate_backoff_max: float = RATE_BACKOFF_MAX,
                   max_rate_hits: int = MAX_RATE_HITS,
+                  source: Any = None, intro: str = "",
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
 
@@ -91,16 +92,27 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     #    现在每个名额都要付一次**真实的写操作**（夸克=转存、迅雷=建分享），
     #    ×3 等于为用不上的素材白白转存/建链一堆。
     want = per * len(targets) + 5
-    log(f"[准备] {len(targets)} 个目标 × {per} 条；源={pan}，备选池上限 {want}")
-    src = make_source(pan, app.config, app.store.path, allow_adult=allow_adult,
-                      own_dir=own_dir, own_exclude=own_exclude)
+    label = getattr(source, "pan", pan)
+    if source is not None and label == "multi":
+        label = "多账号(" + ",".join(sorted({c.pan for c in source.combos})) + ")"
+    log(f"[准备] {len(targets)} 个目标 × {per} 条；源={label}，备选池上限 {want}")
+    # ⚠️ 传进来的 `source` 优先（多账号聚合源由调用方装配好），
+    #    否则按单个 `pan` 建 —— 两种路径对下游完全一样（都是 `Source`）。
+    src = source if source is not None else make_source(
+        pan, app.config, app.store.path, allow_adult=allow_adult,
+        own_dir=own_dir, own_exclude=own_exclude)
     # ★ 选材时**跳过这些目标已经发过的**。
     #   不跳的话 `pool()` 每轮从头顺序取，第二轮取到的还是同样那几条、
     #   全被判重复，走到池子尽头就没了 —— 于是"扩大取材范围"根本不产生新材料。
-    skip = app.store.published_keys_for([(t.guild_id, t.channel_id) for t in targets])
+    keys_of = [(t.guild_id, t.channel_id) for t in targets]
+    skip = app.store.published_keys_for(keys_of)
+    # ★ 第二层：`同名异写`（编号/日期/版本前缀不同）也是"已经发过" ——
+    #   `61.宝可梦…` 与 `B 宝可梦…` 的 resource_key 不同，但读者看到的是同一个东西。
+    skip_d = app.store.published_dedupe_keys_for(keys_of)
     if skip:
-        log(f"   目标已发过 {len(skip)} 个资源，选材跳过")
-    pool = src.pool(want, log=log, skip_keys=skip)
+        log(f"   目标已发过 {len(skip)} 个资源，选材跳过"
+            + (f"（含 {len(skip_d)} 个同名异写键）" if skip_d else ""))
+    pool = src.pool(want, log=log, skip_keys=skip, skip_dedupe=skip_d)
     stats.pool = len(pool)
     log(f"[准备] 备选池 {len(pool)} 条")
     if not pool:
@@ -116,7 +128,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         while got < per and pi < len(pool):
             r = pool[pi]
             draft = compose(r.name, r.share_url, r.passcode, style=style,
-                            specs=r.specs, status=r.status)
+                            specs=r.specs, status=r.status, intro=intro)
             res = await app.publisher.publish(t.guild_id, t.channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:
@@ -156,9 +168,19 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                     log(f"   ⛔ 连续 {rate_hits} 次限流 —— 平台在压我们，"
                         f"本轮就此打住（剩下的留到下一轮）")
                     return stats
-                wait = min(rate_backoff * (2 ** (rate_hits - 1)), rate_backoff_max)
-                log(f"   ⏳ 撞限流，退避 {wait:.0f}s（第 {rate_hits} 次）")
-                await asyncio.sleep(wait)
+                if res.account_switched:
+                    # ★ 多 QQ 号：已经换到另一个号了 —— **不再指数退避**。
+                    #   退避是"等同一堵墙冷却"，换号后墙已经换了一堵，
+                    #   再等 60→120→240 秒纯属浪费。用普通间隔立刻重试。
+                    #   ⚠️ `rate_hits` **照样累加**：号再多也不能无限试，
+                    #   上面那个熔断上限是所有号的兜底。
+                    log(f"   🔁 撞限流，已切换 QQ 号（第 {rate_hits} 次），"
+                        f"等 {gap:.0f}s 后换号重试")
+                    await asyncio.sleep(gap)
+                else:
+                    wait = min(rate_backoff * (2 ** (rate_hits - 1)), rate_backoff_max)
+                    log(f"   ⏳ 撞限流，退避 {wait:.0f}s（第 {rate_hits} 次）")
+                    await asyncio.sleep(wait)
                 continue                     # ⚠️ 不推进 pi：这条资源还没发出去
             else:
                 stats.fail += 1

@@ -398,6 +398,130 @@ def _links(status: str, guild_id: str, limit: int) -> int:
     return 0
 
 
+def _qq_accounts() -> int:
+    """发帖 QQ 号池：列出（**只显示脱敏凭据**）。
+
+    为什么单独一个命令：QQ 号与网盘号是**两套完全不同的凭据**（一个是发帖身份，
+    一个是取材身份），混在一个列表里会让人误以为"加个网盘号就能多发"。
+
+    单号时这里会明确说"未启用轮换" —— 那不是错误，是**设计如此**：
+    只有一个号时轮换/冷却全是负担，系统刻意不介入。
+    """
+    from qqdrive.channels.qq_accounts import QQAccountPool, scan_qq_accounts
+    from qqdrive.core.config import load_config
+
+    cfg = load_config()
+    try:
+        pool = QQAccountPool.load(cfg.channel.qq_accounts_file,
+                                  cfg.channel.qq_accounts_state)
+    except Exception as exc:  # noqa: BLE001 - 凭据文件坏了必须喊出来
+        print(f"QQ 账号池加载失败: {type(exc).__name__}: {exc}")
+        return 1
+
+    if pool is None:
+        print("未启用多号轮换（需要 2 个及以上 enabled 且拿得到 token 的 QQ 号）。")
+        print(f"  账号文件：{cfg.channel.qq_accounts_file}（不存在或不足 2 个）")
+        # 为什么没启用？把幽灵号（配了但 token 文件不存在）点出来 ——
+        # 静默跳过的话，用户会以为开了多号，其实一直是单号在跑。
+        try:
+            _usable, phantom = scan_qq_accounts(cfg.channel.qq_accounts_file)
+        except Exception:  # noqa: BLE001
+            phantom = []
+        for acc in phantom:
+            print(f"  ⚠️ 「{acc.name}」的 token 取不到"
+                  f"（{acc.token_file or '未填 token_file'}）—— 先导出再重启轮换")
+        print("  单号时系统行为与加这个功能之前完全一致 —— 这是设计如此，不是故障。")
+        print()
+        print("要启用：")
+        print("  1) 复制 config/qq_accounts.example.json → config/qq_accounts.json")
+        print("  2) 每个号执行一次：tencent-channel-cli login --json")
+        print("     + python tools/export_token.py --out <各自的 token 文件>")
+        print("     ⚠️ 凭据管理器是**单条目** qq-cli:token，登录新号会覆盖旧的，")
+        print("        所以必须**逐个登录、逐个导出**")
+        return 0
+
+    if pool.phantoms:
+        for acc in pool.phantoms:
+            print(f"⚠️ 「{acc.name}」token 取不到（{acc.token_file}），未参与轮换")
+        print()
+
+    print(f"{'别名':<14}{'凭据':<26}{'状态'}")
+    print("-" * 60)
+    for r in pool.status():
+        state = (f"冷却中（{r['cooldown_left']}s）" if r["cooling"] else "可用")
+        if r["fails"] and not r["cooling"]:
+            state += f" 连续失败 {r['fails']} 次"
+        if r["why"]:
+            state += f"  {r['why'][:30]}"
+        print(f"{r['label']:<14}{r['token']:<26}{state}")
+    print(f"\n共 {len(pool)} 个号，当前可用 {len(pool.available())} 个")
+    return 0
+
+
+def _accounts(action: str, platform: str, label: str, cookie: str) -> int:
+    """网盘多账号：列出 / 添加 / 删除。
+
+    ⚠️ 列出时**只显示脱敏后的凭据**（`ck-ab…yz (2424字符)`）——
+    明文 cookie 进终端就等于交出账号，也会被 shell 历史记住。
+    """
+    from qqdrive.services.accounts import AccountRegistry, AccountRotator
+
+    if action == "list":
+        try:
+            reg = AccountRegistry.load()
+        except Exception as exc:  # noqa: BLE001
+            print(f"账号池加载失败: {type(exc).__name__}: {exc}")
+            return 1
+        rot = AccountRotator.load(reg)
+        rows = rot.status()
+        if not rows:
+            print("没有配置任何网盘账号。")
+            print("  1) 复制 config/accounts.example.json → config/accounts.json")
+            print("  2) 填入 cookie 后重跑本命令")
+            print("  （夸克/百度：浏览器 F12 复制 cookie 整串；迅雷：refresh_token 三件套）")
+            return 0
+        print(f"{'网盘':<8}{'别名':<14}{'凭据':<26}{'状态'}")
+        print("-" * 66)
+        for r in rows:
+            state = "禁用" if not r["enabled"] else (
+                f"冷却中（{r['cooldown_left']}s）" if r["cooling"] else "可用")
+            if r["fails"] and not r["cooling"]:
+                state += f" 连续失败 {r['fails']} 次"
+            print(f"{r['platform']:<8}{r['label']:<14}{r['cookie']:<26}{state}")
+            if r["why"] and r["cooling"]:
+                print(f"{'':<8}└ {r['why'][:56]}")
+        return 0
+
+    if not platform:
+        print("add/del 需要 --platform（quark / baidu / xunlei）")
+        return 1
+    if not label:
+        print("add/del 需要 --label（账号别名）")
+        return 1
+    try:
+        reg = AccountRegistry.load(env_fallback=False)
+    except Exception as exc:  # noqa: BLE001
+        print(f"账号池加载失败: {type(exc).__name__}: {exc}")
+        return 1
+
+    if action == "add":
+        if not cookie:
+            print("add 需要 --cookie（浏览器 F12 复制的整串）")
+            return 1
+        acc = reg.add(platform, cookie, label=label)
+        reg.save()
+        print(f"已保存 {acc.platform}/{acc.label}（{len(cookie)} 字符）→ {reg.path}")
+        print("⚠️ 该文件已 gitignore，不要提交、不要外传。")
+        return 0
+
+    # del
+    before = reg.count(platform)
+    reg._data[platform] = [a for a in reg.accounts(platform) if a.label != label]
+    reg.save()
+    print(f"已删除 {platform}/{label}（{before} → {reg.count(platform)}）")
+    return 0
+
+
 def _xunlei(action: str, name: str, limit: int, no_intro: bool) -> int:
     """迅雷渠道：verify / list / share。
 
@@ -643,6 +767,18 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--limit", type=int, default=40, help="list 时最多列几条")
     s.add_argument("--no-intro", action="store_true", help="本次不带简介")
 
+    s = sub.add_parser("qq-accounts",
+                       help="发帖 QQ 号池（config/qq_accounts.json）：列出号与冷却状态")
+
+    s = sub.add_parser("accounts", help="网盘多账号（config/accounts.json）")
+    s.add_argument("action", choices=("list", "add", "del"),
+                   help="list=列出账号与冷却状态；add=添加/更新一个账号；del=删除一个账号")
+    s.add_argument("--platform", default="", choices=("", "quark", "baidu", "xunlei"),
+                   help="网盘类型（add/del 时必填）")
+    s.add_argument("--label", default="", help="账号别名（add/del 时必填）")
+    s.add_argument("--cookie", default="",
+                   help="cookie 整串（quark/baidu）；add 时必填")
+
     s = sub.add_parser("match", help="频道匹配：哪些频道适合发什么")
     s.add_argument("resource", nargs="?", default="", help="资源标题；留空则输出全部频道定位")
 
@@ -700,6 +836,10 @@ def main(argv: list[str] | None = None) -> int:
                                   a.targets, a.per))
     if a.cmd == "xunlei":
         return _xunlei(a.action, a.name, a.limit, a.no_intro)
+    if a.cmd == "qq-accounts":
+        return _qq_accounts()
+    if a.cmd == "accounts":
+        return _accounts(a.action, a.platform, a.label, a.cookie)
     if a.cmd == "match":
         return _match(a.resource)
     if a.cmd == "analyze":

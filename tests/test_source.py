@@ -305,7 +305,9 @@ def test_quark_own_creates_links_without_transferring(monkeypatch) -> None:
     made = _fake_quark(monkeypatch, _OWN_ITEMS)
     out = source.QuarkOwnSource(_QuarkCfg()).pool(5)
 
-    assert [r.name for r in out] == ["沧元图", "一轮复习训练"]
+    # ⚠️ 期望的是**完整盘名**而不是槽位切出来的残段：
+    #    `2027版 一轮复习训练（高质量）` 旧实现会切成 `一轮复习训练`（丢了版本与质量）。
+    assert [r.name for r in out] == ["沧元图", "2027版 一轮复习训练（高质量）"]
     assert all(r.share_url == "https://pan.quark.cn/s/fake" for r in out)
     assert all(r.passcode == "abcd" for r in out)
     assert [m[0] for m in made] == [["F1"], ["F2"]], "只用盘里已有的 fid 建链"
@@ -365,7 +367,7 @@ def test_quark_own_survives_share_failure(monkeypatch) -> None:
 
     monkeypatch.setattr(Q, "QuarkDrive", _Boom)
     out = source.QuarkOwnSource(_QuarkCfg()).pool(5)
-    assert [r.name for r in out] == ["一轮复习训练"], "一个失败不该毁掉整批"
+    assert [r.name for r in out] == ["2027版 一轮复习训练（高质量）"], "一个失败不该毁掉整批"
 
 
 def test_make_source_quark_own() -> None:
@@ -387,7 +389,7 @@ def test_quark_own_skips_already_published_keys(monkeypatch) -> None:
     out = source.QuarkOwnSource(_QuarkCfg()).pool(
         5, skip_keys={resource_key("沧元图")})
 
-    assert [r.name for r in out] == ["一轮复习训练"], "已发过的不该再进池子"
+    assert [r.name for r in out] == ["2027版 一轮复习训练（高质量）"], "已发过的不该再进池子"
     assert [m[0] for m in made] == [["F2"]], "也不该为它再建一次链"
 
 
@@ -549,3 +551,84 @@ def test_quark_source_requires_cookie() -> None:
 
     with pytest.raises(source.SourceError, match="QUARK_COOKIE"):
         source.QuarkSource(_Cfg(), "x.sqlite").pool(1)
+
+
+# --- 盘名 → 发帖标题（2026-10-13 实测：槽位解析器会把盘名切成残段）---
+
+def test_drive_display_name_keeps_full_name() -> None:
+    """盘名只**清洗**不**切分** —— 槽位解析器会把它们全切残。"""
+    assert source.drive_display_name("中秋、国庆手抄报合集") == "中秋、国庆手抄报合集"
+    assert source.drive_display_name("1-6年级上册语文生字组词课课贴") == \
+        "1-6年级上册语文生字组词课课贴"
+    assert source.drive_display_name("2026年浙江省考岗位表（附历年进面分数）") == \
+        "2026年浙江省考岗位表（附历年进面分数）"
+
+
+def test_drive_display_name_strips_operational_suffix() -> None:
+    """「（保存后使用）」这类是对读者说的操作，不是资源名。"""
+    assert source.drive_display_name("花少2七人格测试（保存后使用）") == "花少2七人格测试"
+    assert source.drive_display_name("夸克1T空间领取（先转存再查看）") == "夸克1T空间领取"
+
+
+def test_drive_display_name_strips_copy_marks_and_ext() -> None:
+    """盘里一堆重名副本（`xxx(1)`），留着会让人以为是第 2 季。"""
+    assert source.drive_display_name("pushclock闹钟(1)") == "pushclock闹钟"
+    assert source.drive_display_name("字体.rar") == "字体"
+
+
+def test_drive_display_name_unwraps_genre_prefix() -> None:
+    """下划线既是题材前缀、也是插在片名中间规避过滤的记号。"""
+    assert source.drive_display_name("爱情_剧情_阿_甘正_传") == "阿甘正传"
+
+
+def test_is_noise_name_blocks_nav_and_bare_genre() -> None:
+    for bad in ("点这里", "一下这里", "点击一下这里，自取", "目录", "手机版",
+                "视频", "英剧", "国剧", "那****", "获取链接"):
+        assert source.is_noise_name(bad), bad
+
+
+def test_is_noise_name_keeps_real_names() -> None:
+    for good in ("阿甘正传", "中秋、国庆手抄报合集", "2027版 一轮复习训练（高质量）",
+                 "1-6年级上册语文生字组词课课贴"):
+        assert not source.is_noise_name(good), good
+
+
+def test_specs_of_picks_quality_marks() -> None:
+    assert source._specs_of("XXX 4K REMUX原盘 杜比视界") == ("4K", "REMUX", "原盘", "杜比视界")
+
+
+# --- 多账号：每个号必须是各自的客户端 ---
+
+def test_quark_own_uses_given_cookie_over_cfg(monkeypatch) -> None:
+    """传入的 cookie 优先 —— 否则"多账号"只是同一个号跑 N 遍。"""
+    seen: list[str] = []
+
+    class _FakeQuark:
+        def __init__(self, cookie: str, **_kw) -> None:
+            seen.append(cookie)
+
+        def list_dir(self, fid="0", *, size=200):
+            return [] if fid != "0" else _OWN_ITEMS[:1]
+
+        def create_share(self, fids, title, **_kw):
+            return "S1"
+
+        def share_password(self, sid):
+            return ("https://pan.quark.cn/s/fake", "abcd")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("qqdrive.services.quark.QuarkDrive", _FakeQuark)
+    source.QuarkOwnSource(_QuarkCfg(), cookie="ck-account-2").pool(1)
+    assert seen == ["ck-account-2"], "应当用传入账号的 cookie，不是 cfg 里那一个"
+
+
+def test_quark_own_requires_cookie() -> None:
+    class _Empty:
+        class quark:  # noqa: N801
+            cookie = ""
+            enabled = False
+
+    with pytest.raises(source.SourceError, match="夸克 cookie"):
+        source.QuarkOwnSource(_Empty()).pool(1)

@@ -51,6 +51,12 @@ def build_app(config: AppConfig | None = None, *,
     """
     cfg = config or load_config()
     store = Store(cfg.store.db_path)
+    # 给加这一列**之前**的发布记录补 `dedupe_key`（幂等，第二次起是空跑）。
+    # 不补的话那批记录的"另一种写法"仍会被判成新资源再发一遍。
+    try:
+        store.backfill_dedupe_keys()
+    except Exception:  # noqa: BLE001 - 回填失败不该让应用起不来
+        pass
     client = build_client(cfg.channel)
 
     signer = None

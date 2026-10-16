@@ -1,3 +1,149 @@
+- [2026-10-16 20:45] 多号到位: **三个 QQ 号全部真实可用，轮换池正式三班倒。**
+  · 逐个扫码导出：主号(token) / 二号(token2) / 三号(token3)。凭据管理器是**单条目**
+    `qq-cli:token`，登录新号会覆盖旧号 ⇒ 只能"登一个导一个"，三个号分三次扫码完成。
+  · 三份 token **指纹两两不同**（sha8 `006378d7` / `29f95c50` / `2188eec0`）⇒
+    扫的确实是三个独立账号，不是同一号重复导出。
+  · 三重验证全部通过：
+    ① `qq-accounts` → 「共 3 个号，当前可用 3 个」，幽灵号 0；
+    ② 轮换序列 → `主号 → 二号 → 三号 → 主号 → 二号 → 三号`，游标已归零；
+    ③ **真实鉴权探测**：三个 token 各独立调一次 `get-my-join-guild-info`，3/3 鉴权通过
+       （文件存在 ≠ token 有效，这一步才证明号真的能用）。
+  · 428 测试全通过。
+  (Files: config/qq_accounts.json, config/qq_accounts.state.json, CHANGELOG)
+
+- [2026-10-16 15:10] TOOL+验证: 新增一键加号工具；15:00 轮生产环境确认百度「简介并进分享」全链路生效。
+  · 新工具 `tools/add_qq_account.py <别名> <token名>`：把新号登记进轮换池（只写配置、不碰 token；
+    同名 label 是更新不是跳过；文件坏了大声失败不重建 —— 重建会静默丢号）。裸 token 名自动补
+    `~/.qqdrive/`，落盘统一正斜杠。已实机加「三号 → token3」占位（缺文件期间幽灵号机制保证
+    系统保持单号行为，导出后下一轮自动启用轮换）。
+  · **15:00 轮（修复后第一轮完整投放）实测**：百度 3 个目录全部「4 个简介已并进分享」、
+    夸克 3 个目录「已复制 2 个简介文件」（判重正常：4 个里 2 个上轮已在）、零建链失败、
+    零限流、无简介文件被当资源。Layer 2 三盘行为全部符合预期。
+  · 428 测试全通过（423 + 5 条加号工具回归）。
+  (Files: tools/add_qq_account.py, tests/test_add_qq_account.py, config/qq_accounts.json, CHANGELOG)
+
+- [2026-10-16 12:25] FIX（翻开关后立刻抓到）: 百度「加简介」其实一直是**静默不干活** —— 现在走「建链时并进分享」真通了。
+  · **背景**：`PUBLISH_CLEAN_DRYRUN` 翻 false 后的第一轮真执行（12:00）暴露：百度侧 3 个目录全是
+    「已复制 0 个简介文件」—— 看着像"没啥可复制"，实际是复制调用炸了被吞。
+  · **根因**：百度盘内复制这条路**本来就是死的** —— redian 2026-10-10 实测
+    `/api/filemanager?opera=copy` 路由不可用（6 种参数形态一律 `errno=2`，且同接口
+    `opera=list` 同样 `errno=2` ⇒ 路由问题非参数；自转存也被百度挡 `errno=2 文件已存在`）。
+    而 `BaiduCleanClient.copy_into` 把异常吞成 `return []`，dry-run 时代完全看不出来。
+  · **修 1（正解）**：`BaiduOwnSource.pool()` 建链时把简介路径并进 `share_paths` 的
+    `path_list`（redian `transfer_and_share` 同款纪律：分享是快照，建完再补补不进去）。
+    混合 path_list「资源目录 + 4 个简介文件」**实测通过**：建链 errno=0，
+    分享页元数据确认 5 项全在内；端到端又建了两条真链复核，均含资源 + 4 个简介。
+  · **修 2（不再静默）**：`BaiduCleanClient.copy_supported=False` + `copy_note`，
+    `clean_and_intro` 对不支持的盘跳过复制并写明原因（不再调注定失败的接口）；
+    百度/迅雷适配器的 `delete_files`/`copy_into` **不再吞异常** —— 失败必须抛，
+    静默的 0 在日志里是"已删除/已复制 0 个"，分不清是没干成还是本来就没有。
+    迅雷侧还原来丢 `_note`（失败原因）现在一并抛出。
+  · **修 3（潜伏 bug）**：三个盘的简介目录 `监控简介` 都能通过 `looks_like_resource` ——
+    夸克/迅雷会把它当候选资源、百度还会下探出里面的简介文件（测试里实测抓到
+    `简介.doc` 被选中建链）。之前没发生只是还没被轮到。现在三个源都跳过简介目录及其内容。
+  · 423 测试全通过（420 + 3 条新回归：简介进分享不进目录 / 删除失败要响 / 百度自报不支持复制）。
+  (Files: src/qqdrive/services/source.py, src/qqdrive/services/clean_intro.py,
+   tests/test_clean_intro.py, CHANGELOG)
+
+- [2026-10-16 11:10] FIX+预建: 修掉 QQ 多号轮换的「幽灵号」陷阱，并预建账号文件（二号待用户扫码导出）。
+  · **陷阱**：`QQAccountPool.load()` 原来只判 `token_file` 字段非空，**不判文件在不在**。
+    "配了二号、token2 还没导出"时池子按 2 个号轮换，而 `rotate()` 每次发帖前都推进 ——
+    落到二号那一刻 `RotatingTokenProvider.get()` 抛 AuthError，**每隔一次发帖就失败一次**，
+    比单号模式差得多。与迅雷「留空 = 静默瘫痪」同源的又一个静默瘫痪。
+  · 修 `load()`：`token_file` 取不到 token 的号判为幽灵号，不计数、不占轮换位；
+    新增 `scan_qq_accounts()` 诊断函数与 `pool.phantoms`，CLI `qq-accounts` 会把
+    「配了但 token 取不到」的号**点出来**（含具体路径），不再静默跳过。
+  · 预建 `config/qq_accounts.json`：主号(token) + 二号(token2，尚未导出)。
+    缺文件期间系统自动保持单号行为；用户导出 token2 后**下一轮自动启用轮换**，零改动。
+  · 端到端验证（临时副本法）：复制 token→token2 后 `account_pool` 挂载成功、
+    轮换序列 主号→二号→主号→二号、provider 取 token 与当前号一致、get() 不推进轮换；
+    验证后已删临时副本、游标归零，恢复待激活态。
+  · 420 测试全通过（416 + 4 条幽灵号回归）。
+  (Files: src/qqdrive/channels/qq_accounts.py, src/qqdrive/cli.py, config/qq_accounts.json,
+   tests/test_qq_accounts.py, CHANGELOG)
+
+- [2026-10-16 10:20] OPT+GUARD: PUBLISH_CLEAN_DRYRUN 翻 false —— Layer 2 开始真正执行「删引流 + 复制简介」。
+  · 翻之前的人工复核（2026-10-16）：每日投放自带 dry-run 连续 **7 轮**（10-15 12:00 → 10-16 09:00，
+    含白天/夜间）全是「无强模式引流文件 / 将复制 N 个简介」—— **0 删除**；全日志 27 处「将删除」
+    集中在 10-15 00:00 那一轮，删的全是我们自己的 `招兼职代发日入200-500.jpg`（promo 误伤，当夜已修），
+    此后 7 轮再未出现；tools/dryrun_clean.py 人工预览真实百度资源目录同样 0 删（只复制 4 个简介）。
+  · 修 tools/dryrun_clean.py：百度侧不传 --cookie 时直接 traceback（BaiduOwnClient 拒绝空 cookie），
+    改为自动从 config/accounts.json 取第一个百度账号（与每日投放同一份凭据，预览才可信）。
+  · 补 2 条回归测试（tests/test_clean_intro.py）：重点覆盖「简介目录取不到、只剩 PROTECT_NAMES
+    静态兜底」时也不能删 `招兼职代发日入200-500.jpg` —— 运行时现取名单那层保护在凭据故障时会消失。
+  · 416 测试全通过（414 + 2）。想回退预览模式把 .env 里 PUBLISH_CLEAN_DRYRUN 改回 true 即可。
+  (Files: .env, tools/dryrun_clean.py, tests/test_clean_intro.py, CHANGELOG)
+
+- [2026-10-15 11:35] FIX: 三盘简介目录全部打通 —— 迅雷「简介取不到」导致整圈素材发不出去的隐性故障修复。
+  · 根因：PAN_INTRO_XUNLEI_DIR 留空 ⇒ xunlei._intro_ids() 返回 [] ⇒ share_existing 按口径「不带简介不建链」**拒绝每一条** ⇒ 10-15 00:00 轮日志里一大串「⚠️ 建链失败 X: 简介取不到」。迅雷盘素材等于全废，而且表面看只是"没发出来"，不像故障。（教训：留空 = 静默瘫痪，不是"这盘不写简介"。）
+  · 实测三盘简介目录：百度 `/监控简介`→简介.doc(2.98MB)、迅雷 `监控简介`→简介.doc(2.98MB)、夸克**没有**监控简介，只有 `监听宣传`→热点监控第一时间获取.doc(3.28MB)+一张引流图。故 .env 三盘统一配 `监控简介`，并给夸克盘补建该目录（ensure_dir + copy_into，只增不删）。
+  · 修 BaiduCleanClient 静默丢简介：它把配置的目录**名**直接当路径传给 list_dir，而百度只认绝对路径 ⇒ list_dir("监控简介") 必失败 ⇒ 返回空 ⇒ 简介静默丢失（三盘里只有百度解析为空就是栽在这）。新增 _resolve_intro_path() 做「目录名→绝对路径」解析（已配绝对路径则原样用）。
+  · 修 tools/dryrun_clean.py 不装载 .env ⇒ 夸克报"未配置夸克 Cookie"（同样代码在每日任务里正常）。main() 补 load_config()。
+  · 验证：百度/夸克真实目录 dry-run 均输出「无强模式引流文件 / 将复制 1 个简介文件」；迅雷 _intro_ids() 取到 1 个 id。414 测试全通过。PUBLISH_CLEAN_DRYRUN 仍为 true（未翻开关）。
+  (Files: .env, src/qqdrive/services/clean_intro.py, tools/dryrun_clean.py, CHANGELOG)
+
+- [2026-10-16 00:45] FIX+OPT: 修掉"只看总数不看原因"的误判链路，并据此把频率调到最优。
+  · **根因复盘**：10-14 记的「白天账号级限流、恢复要小时级」是**误判**。日志当时只报
+    「建链失败 N 个」一个数字，不报原因 —— 那 783 次失败全是「简介取不到」（迅雷简介没配），
+    却因为出现在白天轮次被读成限流，据此把频率一改再改，真根因（一个空配置）一直没被发现。
+  · 修 1（`source.py`）：建链失败**按原因分组汇总**，并把「我方配置/凭据」与「平台侧」分开标
+    （🔥 / ·）；带 🔥 的额外提示"改配置就能好，别拿它去调频率"。同时同类失败明细最多打 5 条
+    （原来 783 行 ⚠️ 会把别的信息全淹掉）。夸克/百度/迅雷三个源都接上，迅雷侧原本**连汇总都没有**。
+  · 修 2（`clean_intro.py`）：`XunleiCleanClient` 的简介名原本是占位符 `简介(<id>)`，
+    而 `clean_and_intro` 按**名字**判重 ⇒ 永远判不中 ⇒ **每轮复制一份**。改为取真实文件名（`_name_map`）。
+  · 修 3（`promo.py`）：把强模式里整组「代发」词（招代发/代发兼职/代发助手/代发赚/代发日入）
+    **移除** —— 这些是我们自己的业务词。权衡：误删自己人的代价 >> 漏删别人一条引流。
+    （`PROTECT_NAMES` 继续当第二道保险。）
+  · 频率调优：既然限流是误报，真实约束只剩两条 —— `PUBLISH_DAILY_LIMIT=3`（每频道每天，真每日、跨进程）
+    和频道池 64 个。故放宽的是**每轮覆盖的频道数**，不动单频道压力（那个被日上限钉死）：
+    `DAILY_ROLLOUT_TARGETS` 5 → 10；计划任务 6 轮/4h → **8 轮/3h**（00/03/06/09/12/15/18/21，
+    已含昨天开的 WakeToRun）。⇒ 10 条/轮 × 8 = 80 条/天，仍 < 日上限（64×3=192）。
+    护栏 `PUBLISH_MAX_RATE_HITS=2` **保留**（真限流存不存在没有实锤，别再拿它当调频依据）。
+  · 414 测试全通过。任务定义已备份到 `.backup_qqqindao-daily.xml`。
+  (Files: src/qqdrive/services/{source,clean_intro,promo}.py, .env, CHANGELOG)
+
+- [2026-10-15 23:58] FEAT: 招代发图补齐到百度/迅雷 —— 三盘简介目录统一 4 件（doc + 3 图）。
+  · 该图原本只在夸克盘有。先递归扫描百度/迅雷盘确认**盘内没有**（否则可以直接 copy_into，不必上传）。
+  · ⚠️ 夸克**下载被网关挡住**：`download_url` 一取就 403 `RequestDeniedByCallback / require login [auth expired]`（OSS callback 要登录态，cookie 不管用），
+    `file/quick?fid=` 401。唯一能拿到的是 `preview_url`（webp **1000×1755** / 120KB），用 Pillow 转 jpg(q92) 后 373KB 上传。
+    ⇒ **百度/迅雷那张是压缩版**（夸克原图 1.18MB）：尺寸一致但画质有损，**二维码能否扫出未验证** —— 不行就把原图发我重传一次（走 upload_intro.py 覆盖）。
+  · ⚠️ 迅雷上传撞 `captcha_invalid`（验证码过期）：`_with_captcha_retry` 挡不住，要先 `xt._renew_captcha()` 再传才过。
+  · 结果：三盘简介目录统一为 4 件。仍待需求方拍板：`PUBLISH_CLEAN_DRYRUN` 翻 false、STRONG_PATTERNS 整组「代发」词是否移除。
+  (Files: CHANGELOG)
+
+- [2026-10-15 22:05] FEAT: 三盘「上传」能力从零打通 —— 两张宣传图入库简介目录。
+  · 需求：把两张宣传图（`招抖音代发小助手.jpg`、`网盘热点监控.jpg`）加进三盘的简介目录。**项目与 redian 都没有任何上传原语**，三个盘各逆向一条链路并实现。
+  · 夸克 `QuarkDrive.upload_file`：pre → update/hash（秒传检测）→ auth(PUT) → PUT 分片 → auth(POST) → CompleteMultipartUpload → finish。
+    ⚠️ 真实上传 host 是 **`{bucket}.pds.quark.cn`**；pre 返回的 `upload_url=http://pds.quark.cn` **没有 DNS 记录**，照抄必失败（ConnectError/502）。
+    ⚠️ PUT 完**不能直接 finish** —— 必报 `43001 complete file failed`，得先拿 POST 授权去 OSS 发 CompleteMultipartUpload 合并分片。
+  · 百度 `BaiduOwnClient.upload_file`：gettemplatevariable(bdstoken) → precreate → superfile2 → create。分片上传在**另一个域名 `d.pcs.baidu.com`**，precreate/create 用 form 编码 + bdstoken。
+  · 迅雷 `upload_file`：`POST /drive/v1/files` 带**整数 `upload_type=2`**（UPLOAD_TYPE_FORM）→ 拿 OSS 表单凭证 → `POST {form.url}`（multipart）→ 204。
+    ⚠️ `upload_type` 传字符串一律 `upload type error`；`1` 是"按 URL 建"、`4/5` 直接 invalid。包在 `_with_captcha_retry` 里，同名幂等跳过。
+  · 结果：**三盘简介目录均已入库** —— 夸克 4 件（2 新图 + 招代发图 + doc）、百度 3 件（2 新图 + doc）、迅雷 3 件（2 新图 + doc）。测试残留（probe 文件）已全部清理。
+  · 新增 `tools/upload_intro.py {quark,baidu,xunlei} <文件> [--name]` 供以后往简介目录加图。
+  · 复核：新图 `classify(...)=none`（不会被强模式当引流误删）。414 测试全通过。
+  (Files: src/qqdrive/services/{quark,baidu,xunlei}.py, tools/upload_intro.py, CHANGELOG)
+
+- [2026-10-15 11:45] FIX: 招代发图是我们自己的，别当成别人的引流删掉（需求方口径修正）。
+  · 纠正误判：`监听宣传/招兼职代发日入200-500.jpg` 是**我们的招代发图**，不是别人的引流（2026-10-15 需求方：「图片也需要加入进去，你不要乱改里面的」）。
+    故夸克 `监控简介` 补齐该图（ensure_dir+copy_into，只增不删；`监听宣传` 原样未动），简介 = doc + 图片 共 2 个文件。
+  · ⚠️ 顺带堵掉一个会误删自己人的漏洞：`promo.STRONG_PATTERNS` 里有 `代发日入`，会把它判成 strong。
+    原本只靠「从简介目录现取名单」保护 —— 一旦某轮凭据故障/目录取不到，intro_items 为空，这层保护凭空消失，
+    下一轮就把它当引流删了。现把 `热点监控第一时间获取.doc`、`招兼职代发日入200-500.jpg` 一并写进 `PROTECT_NAMES` 静态兜底。
+  · 验证：夸克 dry-run 由「复制 1 个」变「复制 2 个」；受保护后 classify(招代发图) 由 strong → none。414 测试全通过。
+  · 待需求方定：百度/迅雷的 `监控简介` 目前只有 `简介.doc`、**没有图片**，且跨盘无法复制 —— 是否也要带图需另外上传。
+    另：STRONG_PATTERNS 里整组「代发」词（招代发/代发兼职/代发助手/代发赚/代发日入）都是我们自己的业务词，可能整体需要移除。
+  (Files: src/qqdrive/services/promo.py, CHANGELOG)
+
+- [2026-10-14 23:30] FEAT: 两层「去除别人引流 + 加上我们的简介」（需求方口径）落地。
+  · Layer 1（发帖正文层）：PublishConfig.intro + composer.compose(intro=) + rollout/daily 接线，每条帖子正文末尾独立成段带我们的简介；PUBLISH_INTRO 空=不加。
+  · Layer 2（网盘文件层）：新增 services/promo.py（搬运 redian 强/弱模式词表，剥括号后再判，杜绝误删真资源/广告后缀）+ services/clean_intro.py（通用清理器 + 夸克/百度/迅雷适配器）。建链前对每个资源目录：删强模式引流文件、把我们的简介复制进去。
+  · 守卫：PUBLISH_CLEAN_DRYRUN 默认 true —— 只记录『会删谁/会拷谁』绝不真动盘；确认无误再翻 false 真正执行（删除走回收站可反悔）。各盘简介目录名走 PAN_INTRO_{QUARK,BAIDU,XUNLEI}_DIR 环境变量。
+  · 修复迅雷简介配置死路径：原实现读不存在的 config.settings.get_settings() 导致简介功能静默失效，改为读 PAN_INTRO_XUNLEI_DIR（其余两盘 xunlei share_existing 的复制原语已可用）。
+  · 现状边界：迅雷 redian 客户端无验证过的删除原语 ⇒ 迅雷 Layer 2 只做『加简介』（复用既有 batchCopy）、『去引流』暂降级为跳过并记录；夸克/百度为完整两层。新增 tools/dryrun_clean.py 只读预览某目录清理计划。
+  · 新增 QuarkDrive.copy_into（服务端复制原语，按 名字+大小 轮询落地，撞名(1)兼容）。测试 388→413（test_composer/test_promo/test_quark/test_clean_intro/test_xunlei 新增）。
+  (Files: src/qqdrive/core/config.py, src/qqdrive/services/{composer,rollout,promo,clean_intro,quark,baidu,xunlei}.py, src/qqdrive/services/source.py, tests/{test_composer,test_promo,test_quark,test_clean_intro,test_xunlei}.py, tools/dryrun_clean.py, .env, .env.example, CHANGELOG)
+
 # CHANGELOG
 
 所有对本项目的代码与文档变更均记录于此，最新记录置顶。
@@ -7,6 +153,34 @@
 Type 取值：`FEAT` 新功能 / `FIX` 修复 / `REFACTOR` 重构 / `DOCS` 文档 / `CHORE` 杂项
 
 ---
+
+- [2026-10-14 22:10] DOCS: **新增 `doc/内容处理流水线-差距分析.md` —— 把"参考工具的 6 步"与现有链路逐条对照** —— 需求方给了一张网盘资源处理工具的截图（「粘贴网盘链接，自动完成转存、下载…」），选了「先出差距分析文档，不动代码」。**结论：那是另一条路子** —— 参考工具是「内容精炼」（下载→改文件→重上传），我们是「链接中转」（转存→建我方链→发帖），**只在第①步重叠**。逐条对照：① 保存到网盘 ✅ 已有（`quark.bring_and_share` 先查后转）；② 下载到本地 ❌ 0 实现；③ 文件去重（改文件提曝光）❌（我们的 `dedupe.py` 是**选材判重**、不碰文件）；④ 清理广告 ⚠️ 只**按名过滤广告目录**、不清 TXT 正文；⑤ 插入引流 ❌（我方引流只在**帖子正文**，`composer.py`）；⑥ 上传到网盘 ❌ 0 实现。**关键实测**：全仓 grep `def *(download\|upload)` 于 `src/qqdrive` 与可复用的兄弟项目 `D:\code\redian\app` ⇒ **0 命中** —— 也就是说**两边都没实现过下载/上传协议**，②⑥ 是新地基，③④⑤ 都要踩在它上面。另发现一个**方向完全相反**的对照：redian 的 `quark_dup` / `pan_promo_sweep` 是用强弱模式**清除**别人塞的引流文件，而截图第⑤步是**插入**自己的引流 —— 词表可反向复用（当"要删哪些行"）。**合规边界单列一节**（③改文件降重=规避平台去重判定、不产生读者价值；⑤往别人作品塞自己的推广；⑥同名覆盖=静默改变已发出链接的内容），并对照 README 的合规声明给出建议推进顺序（先做 ②⑥ 中性地基 + ④ 利他低争议的清理，③ 建议长期不做）。文中含**待需求方决策表**（做不做/③⑤/先做哪个盘/范围）。(Files: doc/内容处理流水线-差距分析.md, CHANGELOG)
+
+- [2026-10-14 22:05] CHORE: **轮次从 12 轮/天改回 6 轮/天（每 4 小时一轮）—— 兑现"限流是账号级、恢复要小时级"的结论** —— 上一轮把轮次加密到 12 轮/天（每 2 小时）是把日产出从 44 条打到 20 条的**退步**：每轮都在账号还没恢复时去撞墙、从不静默。已重注册计划任务为 **00:00 / 04:00 / 08:00 / 12:00 / 16:00 / 20:00**（`install-daily-task.ps1 -Rounds 6 -Window "00:00-20:00"`，均匀铺开 = 4 小时间隔），验证 `State=Ready`（此前为做恢复探测被我 Disabled）。**为什么取 4 小时**：`tools/probe_recovery.py` 实测静默 0/31/62/93 分钟仍**全部限流** ⇒ 恢复是**小时级**，轮次间隔必须 ≥ 这个量级才有意义；2 小时间隔注定每轮都落在恢复窗口内。**6 轮的日产出不会被日上限削**：6 × `DAILY_ROLLOUT_TARGETS=5` × `DAILY_ROLLOUT_PER=1` = 30 次机会 < 日上限 ~51（17 个 ok 目标 × `PUBLISH_DAILY_LIMIT=3`），且单轮压力更小 ⇒ 撞限流概率更低（这正是"轮次多 ≠ 产出多"那条约束的正向用法）。同时更新 `.env` 里那段已过期的"12 轮/天"注释（"分母变了要重算"的说明改成 6 轮口径）。⚠️ 任务**首次生效在 00:00**，本轮**不手动跑** —— 手动跑只会白白消耗账号的恢复额度。 (Files: .env, CHANGELOG)
+
+- [2026-10-14 20:30] FEAT: **多 QQ 号轮换发帖 —— 撞限流换号而不是退避等待**（需求方：做成多账号管理模式 + 从 GitHub 找思路） —— **先拿到决定性证据：限流是账号维度**。探测连续两次挑**今天一条都没发过**的目标（排除自家 `PUBLISH_DAILY_LIMIT` 干扰），间隔 31 分钟，两次都是同一个 `操作过于频繁` ⇒ 换频道没用，额度挂在**账号**上 ⇒ **换号能直接叠加配额**。**GitHub 上找到的关键依据**（`laoma528/tg2qqpd` 的「QQ 频道已知限制」表）：`304045` = **发送频率限制、达到消息发送数量上限、需等待重置**（印证"是数量上限不是速度"）；`304022` = 00:00~06:00 禁止主动消息（**bot** 的限制；我们是 CLI 用户身份，凌晨实测能发，不受此限 —— 也说明"挪夜间"对不同身份结论相反，不能照抄）；`304003` = 外部 URL 禁止。多账号则是业界标准解法（`openclaw-china` 的 `accounts` 字典 + `defaultAccount` 分流）。**实现上有个意外利好**：`MCPClient` 的 token 本来就是**注入**的、每次调用才 `await get()`，所以**不需要多个 client 实例**，只加一个 `RotatingTokenProvider` 即可，业务代码几乎不动。**行为上最大的改变**：撞限流从"指数退避等同一堵墙冷却"改成"**立刻冷却该号 + 发帖前换号**"，且换号后**跳过指数退避**（退避是等墙冷却，换了号墙已经不是那一堵了）。**两条纪律用测试钉死**：(1) **单号（或不足 2 个号）时 `load()` 返回 None**，轮换/冷却**一行都不介入** —— 老部署必须逐字保持原行为（`test_publish_without_pool_never_switches`）；(2) `get()` **只取当前号、不推进轮换**（否则读操作每次 call 都顺手换号，发帖时用的哪个号就不可控了）。**测试抓到两个真 bug**：`mark_ok()` 解除的是**当前号**而不是上一个撞墙的号（语义其实对，但最初写错了断言）；`mark_limited()` 里也 `rotate()` 会和发帖前的 `rotate()` **叠加导致跳过号** —— 改成职责单一（只冷却，切换交给发帖前），冷却的号会被 `rotate()` 自然跳过。**坑**：Windows 凭据管理器是**单条目** `qq-cli:token`，登录新号会覆盖旧的 ⇒ 必须**逐个登录、逐个 `export_token.py --out <不同路径>`**。新增 `channels/qq_accounts.py` + CLI `qq-accounts`（单号时明确说"未启用轮换，这是设计如此"以免被当成故障）。测试 366→388 (Files: src/qqdrive/channels/{qq_accounts,__init__,base}.py, src/qqdrive/services/{publisher,rollout}.py, src/qqdrive/core/config.py, src/qqdrive/cli.py, config/qq_accounts.example.json, tests/test_qq_accounts.py, .env, .env.example, .gitignore, CHANGELOG)
+
+- [2026-10-14 19:10] FIX: **限流的真正原因不是"时段"而是"不停撞墙导致永不恢复" —— 推翻"把轮次挪到夜间"** —— 需求方要求「找出限流的原因」。**先做对照实验证伪了旧结论**：此前"凌晨 49 条零限流 ⇒ 只有凌晨宽松"是**无效证据** —— 那次探测发的是**自家频道** `29354441791695966/744028306`，而 `config.py` 里 2026-10-11 的实测注释早就写着「发到自己频道（频道主）10/30/60s 均不限流；发到别人频道（普通成员）3s 连发 2 条即『操作过于频繁』」—— **两个实验的变量混淆了**。**实测（2026-10-14 17:56，白天）**：自家频道 30s 间隔连发 5 条**零限流**，而同一时段发外部频道撞满 6 次、0 条 ⇒ 变量是**频道归属/权限**，**不是时段** ⇒ **挪夜间不成立**（夜里我们照样往外部频道发）。**那白天到底能不能发？历史数据说能**：成功发帖按小时分布 09时 34 / 13时 14 / **14时 39（最高）** / 21时 36 —— 今天 14:00 却是 0 条。**真正的变量是"撞击频率"**：10-13 那天 17:00 撞 17 次后**当天就停了**，静默 4 小时，21:00 又成 20 条；10-14 改成 12 轮/天后**每 2 小时撞一次、从不静默**，风控没机会恢复 —— 合计 **10-11: 48 / 10-12: 39 / 10-13: 44 / 10-14: 20**，**加密轮次把产出从 44 条/天打到 20 条/天，是我造成的退步**。**机制**：每次撞击都会把恢复时间推远，不停撞 = 永不恢复。**因此 `MAX_RATE_HITS` 调大是错的方向** —— 实测 5→6 后 `rate_limited 6 / ok 0`，本轮耗时从 15 分钟涨到 **38 分钟**（退避封顶 600s，第 6 次只是多等 10 分钟，成功率不变）。它只在**偶发**限流时有用。**顺带把这三个值从硬编码常量接到配置**（原先 `.env` 根本改不了）：`PUBLISH_MAX_RATE_HITS` / `PUBLISH_RATE_BACKOFF` / `PUBLISH_RATE_BACKOFF_MAX`。新增 `tools/probe_recovery.py` 实测恢复时间：**每 30 分钟往外部频道发 1 条、绝不连撞**（连撞会把恢复时间推远，测出来的是被自己拉长的假值），且**必须挑今天没发过的目标**（否则撞的是自家 `PUBLISH_DAILY_LIMIT` 而不是平台限流，结论作废）。⚠️ 探测期间**必须暂停计划任务** —— 否则 20:00/22:00 轮继续撞墙，测出来的恢复时间是被它推远的 (Files: src/qqdrive/core/config.py, src/qqdrive/services/daily.py, .env, .env.example, tools/probe_recovery.py, CHANGELOG)
+
+- [2026-10-14 15:55] FEAT: **素材池扩容：翻页全量 + 放宽分集（保留数字）+ 过滤纯编号 —— 700 → 1449 个不同资源** —— 需求方选定「翻页 + 放宽分集，并过滤纯编号」。**三处改动各自解决一个独立的低估**。**① 翻页**：`list_dir(size=200)` 只返回**第一页**，而根目录实测有 **10000+ 项** —— 也就是说过去**永远只看得到最前面 200 条**，第 201 条之后的东西从没进过池子（删重复那轮的"池子反而变大"就是这个的副作用）。新增 `list_dir_all()` 翻到短页为止（`max_pages=50` ≈ 10000 条）；⚠️ 两个错误码必须分开处理：`15020 [61004]` 是**翻页越界**（= 到底了，不是错误，直接收），`15022 [66010]` 是**间歇限流**（要重试），把 15022 加进 `_call` 重试集合并把翻页间隔提到 0.8s。**② 保留数字**：`dedupe_key()` 原本**剥掉所有数字**（沿自 `resource_key` 为台账主键设计的那套），于是 `高数基础01`…`高数基础06`、`1月`/`2月` 外刊全塌成一个键，6 条只发得出去 1 条。改为 `_normalize_keep_digits()`（只剥规格/题材词与标点）。⚠️ 这里**只能改 `dedupe_key`，绝不能改 `resource_key`** —— 后者是发布台账的联合主键，改了已发 151 条全部匹配不上（等于允许重发一遍）；也因此 `backfill_dedupe_keys()` 必须**重算全部行**而不是只补空的（`only_missing` 会把老行留在旧算法上）。⚠️ 实现顺序坑：`_PROGRESS_RE`（`更新至第12集`）原本排在词表剥离**之后**，而 `更新至` 在词表里 → 先被剥掉、正则永远匹配不上；已移到 `strip_variants` 循环的最前面。**③ 过滤纯编号**：放宽去重后必然放进来一批「名字里除了编号什么都没有」的条目（`2003年`、`0226(20)`、`Week03(42)`、`01.2(31).23`），单独发毫无意义。新增 `has_subject(title, min_len=2)`：剥掉数字与标点后要求**至少剩 2 个非数字字符**，`高数基础01`/`3DMAX 2024`/`Folia-major` 照常通过。三个过滤点全部加上。**清单缓存**：`data/quark_inventory_<md5[:8]>.json`，TTL 6h —— 全量翻页约 **40 秒**，计划任务每轮新起进程，不缓存就每轮白等 40 秒；⚠️ 缓存**只存 4 个字段**（`fid/file_name/size/file_type`，`_slim()`），第一版存整条原始 dict 是 **14 MB**，瘦身后 **1.2 MB**。⚠️ 测试用的假 client 没有 `list_dir_all` 属性 → 缺该属性时**回退单页且不写缓存**（否则 11 个测试全炸 `'_Fake' object has no attribute 'list_dir_all'`，也会把空结果缓存进去污染真数据）。**实测**：清单 **10934 项 → 过滤后 8919 → 去重后 1449 个不同资源**（原 700），按 ~51 条/天够发 **28–29 天**（此前 14 天）。另把 `tools/plan_dedupe_delete.py` 切到 `list_dir_all`，`apply_dedupe_delete.py` 删完**清缓存**（否则清单里还留着已删的 fid）。测试 362→366 (Files: src/qqdrive/services/{quark,source,dedupe}.py, src/qqdrive/store/repository.py, tools/{plan_dedupe_delete,apply_dedupe_delete}.py, tests/test_dedupe.py, CHANGELOG)
+
+- [2026-10-14 14:10] FEAT: **执行删重复 —— 760 条副本进回收站，剩余空间 66 MB → 10.6 TB，转存这条路重新打开** —— 需求方口径「开始删重复的，86T 里面所有重复的都可以删」，并选定「先试 50 条看配额动不动 + 来自：* 也算进去」。**执行前的三条硬约束写进代码而不是文档**：(1) 不传 `--apply` 就绝不调删除接口；(2) 待删 fid 与"保留 fid"集合有任何交集就中止（保证每组至少留一份 —— 「删重复」是**保留 1、删其余**，把整组删光等于资源没了）；(3) 默认进回收站，`--permanent` 还要再加 `--i-know-its-irreversible`。**关键实测结论：夸克「进回收站」会立刻释放配额** —— 试删 50 条后 `已用 -2991 GB`，剩余 66 MB → 2.99 TB，**推翻了"回收站仍占配额、腾不出空间"的担心**（这条疑问本来是要靠试删来回答的，也正因如此才先试 50 条而不是一把梭）。三轮收敛：609 → 93 → 58，累计 **760 条**，配额最终 **剩余 10.61 TB**。**一个反直觉的副作用：素材池反而变大了** —— 删除前统计 1207 条 → 594 个不同资源；删完变成 761 条 → **700 个不同资源**。原因是各容器列表**只取第一页 200 条**，容器里 >200 条的那些**一直被截断看不见**；删掉副本后，原本排在 201 名之后的条目浮进了第一页。⚠️ 反过来也说明**第一轮统计的 594 是被截断的低估值**，且**第 200 条之后大概率仍有重复**（本工具受同一个 200 条限制，抓不到）。保留策略：优先非 `来自：*` → 优先名字**没有** `(1)` `(2)` 副本后缀的（内容一样，但保留原名那份，事后看盘的人不会困惑）→ 再按遍历顺序（可复现）。删除明细留在 `data/dedupe_delete_log.csv`（760 行，含 fid/组名/容器/估算大小/模式/结果），回收站里可逐条核对。⚠️ **尚未做的两件事**：回收站没清空（清空才可能再释放一层，但那时就不可逆了，留给需求方决定）；`DAILY_PAN` 仍是 `quark-own,baidu-own,xunlei`（存量直发），**没切回 `quark` 转存型** —— 现在有 10.6 TB 空间，采集来的 2165 条链终于能进来了，但那是要改投放口径的决策，不擅自改 (Files: src/qqdrive/services/quark.py, tools/{probe_quark_delete,plan_dedupe_delete,apply_dedupe_delete}.py, data/dedupe_plan.csv, data/dedupe_delete_log.csv, CHANGELOG)
+
+- [2026-10-14 13:20] FEAT: **夸克删除能力 —— 端点先验证再谈删除**（需求方：开始删重复，86T 里所有重复都可以删） —— 本项目此前**没有任何**删文件的能力（`QuarkDrive` 只有 `delete_share` 删分享链接）。协议取自 redian 的 `QuarkTransfer.delete_files`，但 redian 自己标注「**没在真数据上试过**」，所以先用 `tools/probe_quark_delete.py` **自建临时目录再删它**实测（不拿真资源当小白鼠）：`action_type=2` ✅ 删除生效且**出现在回收站列表** `/1/clouddrive/file/recycle/list`；`action_type=1` 也能删但是**彻底删**；故 `to_recycle=True` 为默认。**两个实测坑**：(1) 回收站列表端点**必须**带 `_page`/`_size`，否则 `code=14001 Bad Parameter`；(2) **不能用 `list_dir(parent)` 判断"删掉没有"** —— 它只取第一页 200 条，新建的目录压根不在那一页，第一次跑得到「删前就搜不到」的**假阴性**，看起来像删掉了其实只是没列到；必须用 `search()` 按名字查 fid。新增 `QuarkDrive.delete_files()` / `list_recycle()`（后者供删后**程序化自检**，别只信接口返回的 ok）。**删除计划（只读，未执行）**：`tools/plan_dedupe_delete.py` → `data/dedupe_plan.csv`，1204 条可用 → **225 个重复组：保留 225 / 待删 558**，另跳过 51 份在「来自：*」（别人共享的，默认不删）。⚠️ 「删重复」的语义必须是**每组保留 1 份、删其余 N-1 份**，不是整组删光（`霸王茶姬自定义杯贴` 21 份全删 = 资源没了）。保留策略：优先保留非 `来自：*` 的、再按遍历顺序（可复现）。预计释放 **约 3.9 TB**（目录只列 3 层，属低估；抽样核验无重复计数 —— 目录自身 `size` 是 0，只累加文件）。抽样确认是真副本：`L 兰萫筎诂` 6 份编号副本 `(1)…(5)`，子项结构完全一致（13 项 / 6 目录）。⚠️ **尚未执行的关键疑点**：网盘回收站里的东西**通常仍占配额**，进回收站未必真的释放空间（要清空回收站才释放，而清空不可逆）—— 所以下一步应**先小批量试一批、看 `quota()` 动不动**再决定是否继续 (Files: src/qqdrive/services/quark.py, tools/probe_quark_delete.py, tools/plan_dedupe_delete.py, data/dedupe_plan.csv, CHANGELOG)
+
+- [2026-10-14 13:05] CHORE: **新增 `tools/check_dupes.py`（只读）—— 回答"去重掉的那些能不能删掉腾空间"** —— 需求方问「夸克去重后删除了吗」。**没有删，也删不了**：(1) 去重是**选材时跳过**，设计上就不碰盘上的东西；(2) `QuarkDrive` 里**没有删除文件的能力**，只有 `delete_share()`（删分享**链接**，不是删文件）。**但顺手查清了一个更有价值的事实**：那批副本**全是不同 `fid`** —— 215 组同名条目里「同 fid」**0 组**，即**不是"同一个文件被列了多次"，而是真存了 N 份**（`霸王茶姬自定义杯贴` 21 个不同 fid、`星火外卖骑手端` 13 个…）；按 `dedupe_key` 归并后 595 个不同资源占了 1204 个 fid，**609 个是多余副本**。**仍然不建议顺手删**，三条理由：盘不是我们独有的（86 TB 已用满，我们只占约 1%，副本散落在 `qqdrive`/`redian监听_*`/`来自：*` 里，**`来自：` 是别人共享过来的**，删它不释放我们的空间）；**目录的 `size` 字段是 0**，看不出真实占用，609 个目录删下去是"代价未知、收益未知"；删除不可逆。**真要清理的正确顺序**：挑确定属于我们自己的容器 → 递归算每个目录真实大小 → 出删除清单 → 需求方逐条确认 → 优先走**回收站**而非永久删除 (Files: tools/check_dupes.py, CHANGELOG)
+
+- [2026-10-14 12:05] FEAT: **「同名异写」判重（需求方：夸克去重，名字差几个字但是同一个资源）** —— 先跑探针摸清实际形态，结论推翻了两个直觉。**发现 1：池子虚报一倍** —— 夸克「可用 1206 条」里 `resource_key` 去重后只剩 **599**（`霸王茶姬自定义杯贴` ×21、`星火外卖骑手端` ×13、`高性价比人生指南` ×13…），副本来自"下探 25 个容器"时同一资源被重复列到。**发现 2：不能用模糊相似度** —— `difflib(ratio>=0.80)` 给出 18 组近似对，**14 组是不同资源**：`蜘蛛侠 英雄归来`/`英雄远征`（两部电影）、`浙江省考岗位表`/`重庆市市考岗位表`（两个省）、`通信工程`/`交通工程`（两个专业）、`test188创造力`/`test190专注力`（两份问卷）、`课件PPT`/`音标课件PPT`、`思维导图`/`英语思维导图`、`课程表（25套Word）`/`（85套Psd+Word）`。中文资源名普遍 6–12 字，**差 2 个字就是另一个东西**，阈值在这个长度上没有区分度；而**误并的代价是那个资源永远发不出去**，比多发一条重复严重得多。所以只做**规则化减法**，剩下的要求**完全相等**：剥**开头编号**（`61.`/`B `/`00、`，⚠️ 必须跟分隔符，`3DMAX 2024`、`D大-主-在` 才不被劈坏；**单字母才允许空格**，否则 `AI 绘画教程` 会跟 `绘画教程` 撞车）、**开头年月**（`2025年`/`10月`）、**结尾「链接」**（实测**已经发过** `朋友对我的印象问卷` 与 `…问卷链接` 这一对；只剥结尾，`磁力链接` 不动）、**版本/副本/动作词**（`最新版` 必须整词剥，先剥"最新"会留下"版"）。新增 `services/dedupe.py` 与 `Source.accept_for_publish()`（返回 `""`/`seen`/`published`/`variant`，通过则登记两个键）。**跨轮必须落库**：`publish_record` 加 `dedupe_key` 列（走 `_LATER_COLUMNS`）+ `published_dedupe_keys_for()` + `backfill_dedupe_keys()`（用已有的 `resource_name` 就地把历史 151 行补齐，幂等；不补的话老记录的"另一种写法"仍会被当新资源再发）。⚠️ **没有**去动 `resource_key` —— 它是发布台账的联合主键，换函数会让已发 136 条全部匹配不上（等于允许重发一遍）。`MultiSource` 跨盘去重也改走 `dedupe_key`。**实测三盘真实条数：夸克 1206→594 / 百度 56→51 / 迅雷 238→225 = 870 条**（去掉 630 条副本），**"还能发几天"从虚报的 25 天修正为约 14 天**。测试 332→362 (Files: src/qqdrive/services/{dedupe,source,multi,publisher,rollout}.py, src/qqdrive/store/repository.py, src/qqdrive/app.py, tests/test_dedupe.py, tests/test_{multi,daily}.py, tools/check_pools.py, CHANGELOG)
+
+- [2026-10-14 11:20] FIX: **三盘轮转里迅雷一条都轮不到 —— 「每份取多少」不能拍常数** —— 需求方口径「百度里的、迅雷里的也都发出去」，但把 `DAILY_PAN` 配成 `quark-own,baidu-own,xunlei` 后，迅雷**根本不会出素材**。根因在 `MultiSource.pool()` 的每份大小：`per_round = min(need, 3)` 是个**常数**，而当前每轮量 `need = 5`（`TARGETS=5 × PER=1`）—— 第一圈里夸克取 3、百度取 `min(3, 5-3)=2`，**已经凑满 5 条就 break 了，迅雷一次都没被问到**。这不是"少拿一点"，是**第三个盘等于没配**。改为 **按组合数摊**：`per_round = max(1, min(3, ceil(need / 组合数)))` —— 保证每个组合都先分到一份，才轮到有人拿第二份；上限 3 保留（账号多、需要量大时不会退化成"一个号取满"）。**同一个 bug 的第二层：游标从不推进、也不落盘** —— `cursor` 是 dataclass 字段默认 0 且没人改它，而计划任务每轮新起进程 ⇒ **每轮都从夸克打头**，排在后面的盘永远少拿一份。现在每转完一圈推进一格并**落盘**；⚠️ 存在**账号池那份 state** 里（`multi_cursor`，新增 `AccountRotator.get/set_marker`），**不能**另开文件 —— `AccountRotator._save()` 写的是**整份** state，两份文件会互相擦掉。另加一行「取材分布」日志（每个组合各出了几条），否则"某盘没出素材"在日志上只是"总条数够"，看不出来。新增两个测试钉死这两条：`test_multi_every_combo_gets_a_share`（3 组合 / need=5 时三个盘都得被问到）、`test_multi_cursor_persists_across_processes`（换进程后游标不从 0 开始）。另新增 `tools/check_pools.py`：默认**只读**数池子（⚠️ 迅雷侧不能走 `_collect` 来数，它内部会 `share_item()` 真建链，数一次 = 建几百条分享；只读路径走 `list_candidates` + `_content_clean`），`--draw N` 则实抽一轮并按域名统计分布，**有盘没出就直接报 ❌**。**实测**：三盘可用 **夸克 1206 / 百度 56 / 迅雷 238 = 1500 条**；`--draw 5` 分布 `quark 2 / baidu 2 / xunlei 1`，修之前是 `quark 3 / baidu 2 / xunlei 0`。按 12 轮/天 × 5 条 ≈ 60 条/天（再被 `3 × 17 ≈ 51` 削顶）⇒ **约 25–29 天见底**（此前只算夸克是 21–24 天）。测试 330→332 (Files: src/qqdrive/services/multi.py, src/qqdrive/services/accounts.py, tests/test_multi.py, tools/check_pools.py, CHANGELOG)
+
+- [2026-10-14 10:40] CHORE: **轮次加密到 12 轮/天（每 2 小时一轮），并同步把每轮投放量调小** —— 需求方口径「一天 2 小时一轮开跑」。计划任务已重注册为 **00:00 起每 2 小时（12 个触发点）**，验证 `State=Ready / LastResult=0 / NextRun=12:00`。**⚠️ 光加密轮次是不够的，必须同时调小每轮量**：日产出的**硬顶** = `可用 ok 目标数 × PUBLISH_DAILY_LIMIT` = **17 × 3 ≈ 51 条**，跟轮次无关。保持原来的 `15 目标 × 2 条` 的话，**前 2 轮（30 + 15 = 45 条）就把额度用完，后面 10 轮全空转**。故改为 `DAILY_ROLLOUT_TARGETS=5` / `DAILY_ROLLOUT_PER=1`：12 轮 ≈ 60 次机会、被日上限削到 ~51，且**单轮压力小 = 撞限流概率低**（2 轮时代每轮 20+ 条、撞 5–7 次；今天 09:00 轮 14 条也撞了 5 次）。轮次加密的**真实收益**是三点：产出在全天铺开（不再集中在两个时刻）、单轮写压力降到 1/4、**巡检频率提高 6 倍**（存活率反馈从每天 2 次变 12 次，退役判断更快）。**两个实现坑**：(1) `-Time 00:00,02:00,...` 在 `powershell -File` 模式下会被当成**单个字符串**传给 `[string[]]`，报「无法将值转换为 DateTime」—— 改用 `-Rounds 12 -Window "00:00-22:00"`（脚本会均匀铺出 12 个整点）；(2) PowerShell 工具不回传 `Write-Host` 的输出，注册结果要**写进文件再读**才看得见。**仍待观察**：18:00/20:00/22:00 三轮落在风控窗口（17:00–22:00）内，预计会有损耗，靠退避兜底；另需盯每轮耗时（今天 09 轮 43 分钟）—— 超过 2 小时就会跟下一轮重叠 (Files: .env, .env.example, CHANGELOG)
+
+- [2026-10-14 01:55] FEAT: **实测写限流边界 —— 结论推翻了"发太快才限流"的假设** —— 需求方要「测出边界、算出每轮最优」。新增 `tools/probe_rate_limit.py`（受控探测，**只发到自家频道** `29354441791695966/744028306`，测完 `del-feed` 清理；绕开我们的护栏，只测平台限流 —— 混进来测到的就不是平台的边界）。**四组对照实验，凌晨 00:30–01:50 真发 49 条，零限流**：单目标纯文本 15 条 @5s ✅、单目标**带网盘链** 12 条 @5s ✅、**跨 6 个老目标各 1 条** @5s ✅、单目标 16 条 @**3s** ✅。逐个排除了四个候选变量：**速率**（3s 都不限流，而 `PUBLISH_GAP_SECONDS=30`）、**内容形态**（带链接与纯文本无差别）、**跨频道广度**（6 个目标也不限流）、**累计量**（49 条内无阈值）。**剩下唯一吻合的是时段**：09:00 轮 20 条零限流 / **17:00 轮发 4 条后连撞 17 次** / **21:00 轮撞 7 次** / 凌晨 49 条零限流 ⇒ **17:00–22:00 是风控窗口**。所以 `PUBLISH_GAP_SECONDS` **不该加大**（30s 已有 6–10 倍余量，加大只拖长每轮耗时、不减少限流）；该动的是**轮次时间** —— 现在 09:00/21:00 里 21:00 正撞在窗口上，建议改 09:00/14:00，爬坡 4 轮则 09:00/12:00/15:00/23:00。退避机制（60→120→240→480，连 5 次打住）**保留**，它是高峰时段唯一有效的兜底。**实测踩到的两个坑**：(1) 自己 new 一个 `PublishGuard` 是**空白名单**（fail-closed 拒绝一切），第一次跑 6 个目标全被"发布白名单为空"挡回，**且会把"被自家护栏拒"误读成"没限流"** —— 必须用 `app.publisher`（已装配好白名单 ∪ 台账 ok ∪ 已加入）；(2) `del-feed` 的实参是**三层结构** `{"feed":{"id":...,"channelInfo":{"sign":{channelId,guildId}}}}`，不是扁平 `feed_id`（照 `publish_feed` 的形状推出来的，扁平写法报 `property "feed" is missing`）。**保留意见**：凌晨实测不能 100% 推广到白天，09:00 那轮 20 条零限流是白天的佐证；14:00 是否安全需再验一次（测试 330 不变）(Files: tools/probe_rate_limit.py, CHANGELOG)
+
+- [2026-10-13 23:55] FEAT: **多网盘 × 多账号循环（需求方口径：先发 86T 里的资料，开夸克/百度/迅雷多账号循环）** —— 三个盘**都满了**（实测：夸克 86/86 TB、迅雷 29.7/30.1 TB、**百度 505/505 GB 剩 0.03 GB**），所以多账号的价值是三层：**存量叠加**（N 个号 = N 份存量）、**写配额分摊**（建分享是写操作，密集建必撞限流，分摊后单号频率降到 1/N）、**新号有空间**（给了没装满的号才能重开 `quark` 转存那条路）。新增 `services/accounts.py`（账号池）：凭据放 `config/accounts.json`（已 gitignore），`Account.__repr__` 一律脱敏（明文 cookie 进日志 = 交出账号）；轮换位置与冷却**落盘** `config/accounts.state.json` —— ⚠️ 计划任务每轮是新进程，轮换状态只在内存的话每轮都从第一个号开始，多账号等于没开；失败是**冷却**（连续 3 次禁用 30 分钟，到点自动放回、成功即清零）而不是永久拉黑（可能只是限流）。新增 `services/multi.py`（`MultiSource`）：**网盘间轮转 × 网盘内账号轮转**，每个号先取一小份再转下一圈（不能"先用光一个号"，那正是单账号的病），一个号炸了换下一个而不是放弃整批，且**必须通知账号池**。对外就是普通 `Source`，`rollout` 加 `source=` 参数即可接，不改既有编排。`DAILY_PAN` 支持**逗号分隔多个源**，单源且单号时行为与以前完全一致（不启用聚合层）。新增 `services/baidu.py` + `BaiduOwnSource`：**复用 redian 的 `BaiduPanClient`**（协议已实测），继承补一个 `share_paths()`（只建链不转存，走 `/share/pset` + NetdiskUA）—— redian 只有 `transfer_and_share`（转存型）。**端到端实测**：多账号聚合从夸克取 3 条 + 百度取 1 条，百度链 `pan.baidu.com/s/... pwd=8888` 正常生成。迅雷侧：`using_account(cred)` 上下文接管凭据，⚠️ 关键是**接管 `_save_credentials`** —— 迅雷 token 端点会轮换 `refresh_token`，redian 写回的是库里**第一个启用用户**，多账号时会把 B 号的新 token 写到 A 号头上（A 号从此失效）。新增 CLI `accounts list/add/del`（列出只显示脱敏结果）。测试 299→330 (Files: src/qqdrive/services/{accounts,multi,baidu,xunlei,source,rollout,daily}.py, src/qqdrive/core/config.py, src/qqdrive/cli.py, config/accounts.example.json, tests/test_{accounts,multi,source,xunlei}.py, .env.example, .gitignore, CHANGELOG)
+
+- [2026-10-13 23:20] FIX: **发帖标题被切成残段 —— 盘名不该走 `parse_title_slots`** —— 审计发现 1290 条可用素材里 **178 条（13.8%）标题是噪声**，且更普遍的问题是**被截断**：`花少2七人格测试（保存后使用）`→**「花少」**、`中秋、国庆手抄报合集`→**「中秋」**、`2026年浙江省考岗位表（附历年进面分数）`→**「年浙江省考岗位表」**、`1-6年级上册…`→**「年级上册…」**。根因：`parse_title_slots` 是为**频道帖子标题**（【分类】资源名【规格】）设计的槽位解析器，它按标点把标题切成若干段、取**第一段**当资源名；2026-10-13 17:05 把它接到了**盘上目录名**上，语境完全不同。发于出去的是残缺标题 → 读者看不出是什么 → 直接压存活率。新增 `drive_display_name()`：**盘名只清洗不切分**（剥操作提示后缀「（保存后使用）」、副本尾巴 `(1)`、扩展名、盘主字母前缀 `F-`/`W-`/`C030-`、空壳括号、尾部孤立半边括号），其余整段保留；配套 `is_noise_name()` 挡清洗后才看得出的三类（整名就是一个题材词/媒介词 `视频` `英剧`、导航广告词 `点这里` `一下这里` `目录` `手机版`、被打码的 `那****`）。⚠️ 两个测试抓到的实现 bug：直接剥尾部右括号会把 `2027版 一轮复习训练（高质量）` 剥成 `…（高质量` —— 改为**按左右括号数量差**判孤立；emoji 抠掉后留下空壳 `秘密花园【】`。另加 `_specs_of()` 从盘名抠规格词（`4K`/`杜比视界`/`REMUX`…），补回不走槽位解析后丢掉的卖点。**实测效果**：可用 1290→1206（多挡 84 条噪声），噪声名 **178 → 23（13.8%→1.9%）**，**846 条（70%）标题被修正成完整名**。测试 299→320 (Files: src/qqdrive/services/source.py, tests/test_source.py, CHANGELOG)
 
 - [2026-10-13 18:10] FEAT: **两条运营策略按需求方决策改掉：退役按存活率、入群只加新发现的** —— 17:00 那轮真跑的结果逼出两个决策。**(1) 退役判据从「存活数 = 0」改成「存活率 < 30% 且样本 ≥3」（`DAILY_RETIRE_MAX_RATE`）**：实测有目标从 **2/2（100%）掉到 1/6（17%）** —— 那明显不该继续投，但旧规则**抓不到它**，它会一直被投下去。改完在同一份数据上干净地分成两类：`18632861781255459` 1/6(17%) 与 `57485121776571453` 0/6(0%) 退役，**其余 10 个目标全是 100%**，一个没误伤；已应用（退役 2 个，台账剩 9 个 ok）。**(2) `join` 只加「本轮搜索发现」的频道**：原先是从**所有**未加入频道里按人数排前 10，实测加进来 **9 个小说群** —— 采了 **212 条新帖，只解析出 9 条链接**（还全是非网盘链）。它们是真人社区但**不产网盘资源**，白占额度。搜索命中说明名字/简介贴着"网盘资源"，比"人多"靠谱得多。`join_new(only_guild_ids=...)` 支持这个限制，`DailyRunner._discover` 记下本轮发现、`_join` 只加这些（`None` = 不限制，手工 `--stages join` 时兜底）。**这轮同时验证了前几个修复都在生效**：入群额度正确算出「今日已加入 0/10」并加入 9 个、`skip_keys` 跳过 52 个已发资源、日上限真的按天算了（`🚫 该目标今日已达上限 3 条`）。测试 293→299 (Files: src/qqdrive/store/repository.py, src/qqdrive/services/{rollout,daily,prospector}.py, src/qqdrive/core/config.py, tests/test_daily.py, doc/API.md, doc/每日运营.md, .env.example, CHANGELOG)
 

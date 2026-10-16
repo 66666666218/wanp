@@ -136,6 +136,9 @@ class DailyRunner:
         self._target_limit = rollout_targets or self._cfg.rollout_targets
         self._per = rollout_per or self._cfg.rollout_per
         self.report = DailyReport()
+        #: 多账号池（按需加载；加载失败**不致命**，退回单账号）
+        self._registry: Any = None
+        self._rotator: Any = None
 
     # --- 阶段包装 ---
 
@@ -329,9 +332,50 @@ class DailyRunner:
         stats = await rollout(self._app, targets, per=self._per,
                               style=self._style, pan=self._pan,
                               dry_run=self._dry, log=self._log,
+                              intro=self._app.config.publish.intro,
                               own_dir=self._cfg.own_dir,
-                              own_exclude=self._cfg.own_exclude)
+                              own_exclude=self._cfg.own_exclude,
+                              max_rate_hits=self._app.config.publish.max_rate_hits,
+                              rate_backoff=self._app.config.publish.rate_backoff,
+                              rate_backoff_max=self._app.config.publish.rate_backoff_max,
+                              source=self._build_source())
         self.report.rollout = stats.as_dict()
+
+    def _build_source(self) -> Any:
+        """装配多账号聚合源；**用不上时返回 None**（退回单源，行为与以前一致）。
+
+        只在两种情况下启用：
+        · `DAILY_PAN` 写了多个源；
+        · 或账号池里**真的配了多个号**（配一个号时没必要绕一层）。
+        """
+        pans = list(self._cfg.pans)
+        if not pans:
+            return None
+        try:
+            from qqdrive.services.accounts import AccountRegistry, AccountRotator
+            from qqdrive.services.multi import MultiSource, build_combos
+
+            if self._registry is None:
+                self._registry = AccountRegistry.load()
+                self._rotator = AccountRotator.load(self._registry)
+        except Exception as exc:  # noqa: BLE001
+            # 账号池加载失败不该让今天一条都发不出 —— 退回单源并留痕
+            self._log(f"   ⚠️ 账号池加载失败，退回单源：{type(exc).__name__}: {exc}")
+            return None
+
+        total = self._registry.count()
+        if len(pans) == 1 and total <= 1:
+            return None
+        combos = build_combos(pans, self._registry, cfg=self._app.config)
+        if not combos:
+            return None
+        self._log(f"   多账号循环：{len(combos)} 个组合（{', '.join(c.name for c in combos[:6])}"
+                  + ("…" if len(combos) > 6 else "") + "）")
+        return MultiSource(cfg=self._app.config,
+                           store_path=self._app.store.path,
+                           combos=combos, rotator=self._rotator,
+                           allow_adult=False, own_dir=self._cfg.own_dir,
+                           own_exclude=self._cfg.own_exclude)
 
     async def _alive(self) -> None:
         stat = await check_alive(self._app, limit=self._cfg.alive_limit, log=self._log)

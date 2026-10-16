@@ -38,3 +38,10 @@ Thumbs.db
 # --- 本机凭据（防御性忽略）---
 .qqdrive/
 token
+
+# --- 网盘多账号凭据（cookie/refresh_token 等同账号权限，严禁提交）---
+config/accounts.json
+config/accounts.state.json
+# 发帖 QQ 号的凭据（token 等同账号权限，绝不能进仓库）
+config/qq_accounts.json
+config/qq_accounts.state.json
