@@ -1,0 +1,181 @@
+"""看板数据层（`qqdrive.webui.data`）的回归测试。
+
+重点钉两件**已经踩过**的事：
+  ① `rounds()` 必须按阶段切分 —— 采集阶段的 `✅ 频道名: 新帖 N` 和发帖成功
+     长得一样，按"含 ✅ 就算发帖"统计会把 8 条发帖数成 16 条。
+  ② 手动补跑的日报不能写进 `data/daily/YYYY-MM-DD.md` —— 那是计划任务
+     按天单文件写的，手动一跑就把当天正式日报覆盖了。
+"""
+
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+
+from qqdrive.models.entities import Channel
+from qqdrive.store.repository import JOIN_SOURCE_SYNC, Store
+from qqdrive.webui import data as D
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    """把 DB 与日报目录都指到 tmp，绝不碰真数据。"""
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setenv("DAILY_REPORT_DIR", str(tmp_path / "daily"))
+    (tmp_path / "daily").mkdir(parents=True, exist_ok=True)
+    return tmp_path
+
+
+LOG = """\
+=== WARN sign service not listening ===
+
+===== run at 2026-10-17 09:00:07 =====
+=== [退役] ===
+   [退役] G1/1  存活率 0%（0/11）
+   [退役] G2/2  存活率 0%（0/10）
+=== [采集] ===
+   ✅ 古诗词交流: 新帖 40
+   ✅ 奶酪单词: 新帖 40
+   ✅ 徐州工业职业技术学院闲置: 新帖 40
+=== [投放] ===
+   🔁 撞限流，已切换 QQ 号（第 1 次），等 30s 后换号重试
+   ✅ [二号] 10月13日漫剧上新  → B_c04d
+   ✅ [三号] 木偶王国  → B_df4d
+   ⛔ ChannelError: 当前暂无权限
+   ✅ [主号] 伪装直男  → B_4978
+   🔑 全部 3 个号都不在该频道内 ⇒ 未拉黑
+
+===== run at 2026-10-17 12:00:06 =====
+=== [退役] ===
+   [退役] G3/3  存活率 0%（0/9）
+=== [采集] ===
+   ✅ 某个频道: 新帖 12
+"""
+
+
+def _write_log(root: pathlib.Path, text: str) -> pathlib.Path:
+    p = root / "daily" / "run.log"
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_rounds_counts_only_publish_stage(env) -> None:
+    """采集阶段的 ✅ 不能被算成发帖（实测把 8 条数成 16 条）。"""
+    _write_log(env, LOG)
+
+    rs = D.rounds(10)
+
+    assert len(rs) == 2
+    latest, older = rs[0], rs[1]
+    assert latest["started_at"] == "2026-10-17 12:00:06"
+    assert latest["ok"] == 0, "12:00 那轮只跑到采集，不能有发帖数"
+    assert latest["retired"] == 1
+
+    assert older["ok"] == 3, "只有投放阶段的三条 ✅ 才算发帖"
+    assert older["by_account"] == {"二号": 1, "三号": 1, "主号": 1}
+    assert older["rate_limited"] == 1
+    assert older["blocked"] == 1
+    assert older["not_joined"] == 1
+    assert older["retired"] == 2
+
+
+def test_rounds_is_newest_first_and_limited(env) -> None:
+    _write_log(env, LOG)
+    assert [r["started_at"] for r in D.rounds(1)] == ["2026-10-17 12:00:06"]
+
+
+def test_rounds_without_log_is_empty(env) -> None:
+    assert D.rounds(5) == []
+
+
+def test_tail_log_is_incremental(env) -> None:
+    p = _write_log(env, "a\nb\n")
+
+    first = D.tail_log(-1)
+    assert "a" in first["text"] and "b" in first["text"]
+    assert first["next"] == p.stat().st_size, "next 必须等于真实字节位置"
+    assert "\r" not in first["text"], "CRLF 要归一化，否则页面会出现方块"
+
+    with p.open("a", encoding="utf-8") as f:
+        f.write("c\n")
+
+    second = D.tail_log(first["next"])
+    assert second["text"] == "c\n", "续读只该拿到新增部分"
+
+
+def test_tail_log_drops_half_written_line(env) -> None:
+    p = _write_log(env, "完整一行\n半")
+    out = D.tail_log(0)
+    assert "半" not in out["text"], "半行留到下次读，免得页面出现断句"
+    raw = p.read_bytes()
+    assert out["next"] == raw.rfind(b"\n") + 1, "消费到最后一个换行为止（含 \\r）"
+    assert out["next"] < len(raw), "半行那几个字节不能被吞掉"
+
+
+def test_report_separates_manual_from_auto(env) -> None:
+    (env / "daily" / "2026-10-17.md").write_text("# 自动轮\n", encoding="utf-8")
+    m = env / "daily" / "manual"
+    m.mkdir()
+    (m / "2026-10-17_123000.md").write_text("# 手动补跑\n", encoding="utf-8")
+
+    default = D.latest_report()
+    assert default["kind"] == "auto", "默认显示计划任务的日报"
+    assert "自动轮" in default["markdown"]
+    assert len(default["files"]) == 2
+
+    picked = D.latest_report("manual:2026-10-17_123000")
+    assert picked["kind"] == "manual"
+    assert "手动补跑" in picked["markdown"]
+
+
+def test_overview_survives_empty_db(env) -> None:
+    """库是空的也要返回结构完整的 JSON —— 看板打不开比数字难看严重得多。"""
+    d = D.overview()
+    for key in ("today", "all", "pool", "blocklist", "targets", "corpus"):
+        assert key in d
+    assert d["today"]["ok"] == 0
+    assert d["pool"]["publishable"] == 0
+
+
+def test_overview_scopes_to_today(env) -> None:
+    s = Store(str(env / "t.db"))
+    try:
+        now = int(__import__("time").time())
+        s.mark_target_ok("G1", "C1")
+        for ts, alive in ((now, 1), (now - 3 * 86400, 0)):
+            s._conn.execute(  # noqa: SLF001
+                "INSERT INTO publish_record (guild_id,channel_id,resource_key,"
+                "resource_name,feed_id,published_at,dedupe_key) VALUES (?,?,?,?,?,?,?)",
+                ("G1", "C1", f"k{ts}", "r", f"B_{ts}", ts, ""))
+            s._conn.execute(  # noqa: SLF001
+                "INSERT INTO publish_survival (guild_id,channel_id,resource_key,"
+                "feed_id,alive,checked_at) VALUES (?,?,?,?,?,?)",
+                ("G1", "C1", f"k{ts}", f"B_{ts}", alive, now))
+        s._conn.commit()
+    finally:
+        s.close()
+
+    d = D.overview()
+    assert d["today"]["ok"] == 1, "只数今天的"
+    assert d["today"]["total"] == 1
+    assert d["all"]["total"] == 2
+
+
+def test_set_source_moves_channel_out_of_pool(env) -> None:
+    s = Store(str(env / "t.db"))
+    try:
+        s.upsert_channel(Channel(guild_id="G1", name="相亲交友群", joined=True))
+    finally:
+        s.close()
+    assert D.overview()["pool"]["publishable"] == 1
+
+    assert D.set_source("G1", JOIN_SOURCE_SYNC) is True
+
+    assert D.overview()["pool"]["publishable"] == 0
+    assert D.overview()["pool"]["joined"] == 1, "仍算已加入，只是不投放"
+
+
+def test_set_source_rejects_garbage(env) -> None:
+    with pytest.raises(ValueError):
+        D.set_source("G1", "whatever")

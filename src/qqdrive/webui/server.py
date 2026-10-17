@@ -1,0 +1,319 @@
+"""本地 Web 控制台（标准库实现，零新增依赖）。
+
+为什么用 `http.server` 而不是 FastAPI/uvicorn：
+  打包成 exe 时，多一层 ASGI 栈就多一层隐藏导入和事件循环的坑。
+  本看板只服务 `127.0.0.1`、并发个位数，标准库完全够用，
+  而且 PyInstaller 对它零配置。
+
+安全口径：
+  · 只绑 `127.0.0.1`（不对外）；
+  · 所有写动作要求 `X-QQ-Token` 头 = 启动时随机生成的令牌
+    （页面里注入）—— 挡掉"随便一个网页往 localhost POST"的 CSRF；
+  · 再校一次 `Origin`/`Referer` 必须是本机。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import socket
+import sys
+import threading
+import traceback
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from qqdrive.webui import data as D
+from qqdrive.webui.runner import RoundRunner
+
+_TOKEN = secrets.token_urlsafe(18)
+_RUNNER = RoundRunner()
+_NOTES: list[str] = []          # 自举提示（首次运行时可能非空）
+
+
+# ---------- 工具 ----------
+
+def _say(msg: str) -> None:
+    """安全地往控制台打一行。
+
+    ⚠️ 打包后这是**必踩**的坑（2026-10-17 实测）：Windows 控制台默认 GBK，
+    `print("⚠️ ...")` 直接抛 `UnicodeEncodeError: 'gbk' codec can't encode
+    character '\\u26a0'`，而且异常发生在 `main()` 里 ⇒ 程序**还没开始服务就退出**，
+    双击 exe 的人只会看到窗口一闪。
+    两道保险：先把 stdio 强行切成 UTF-8（`_setup_stdio`），
+    再在 print 外面兜一层 —— 任何编码问题都不许挡住服务启动。
+    """
+    try:
+        print(msg, flush=True)
+    except Exception:  # noqa: BLE001
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _setup_stdio() -> None:
+    """把 stdout/stderr 切成 UTF-8，避免中文/emoji 在 GBK 控制台上炸掉。"""
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8")
+
+
+def _as_int(v: Any, default: int = 0) -> int:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "qqdrive-console"
+    protocol_version = "HTTP/1.1"
+
+    # --- 基础 ---
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+        """默认实现会把每条请求打到 stderr；打包后没人看，还会拖慢轮询。"""
+
+    def _send(self, body: bytes, status: int = 200, ctype: str = "application/json; charset=utf-8",
+              extra: dict[str, str] | None = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj: Any, status: int = 200) -> None:
+        self._send(_json_bytes(obj), status)
+
+    def _err(self, msg: str, status: int = 400) -> None:
+        self._json({"ok": False, "error": msg}, status)
+
+    def _body(self) -> dict:
+        n = _as_int(self.headers.get("Content-Length"), 0)
+        if n <= 0:
+            return {}
+        raw = self.rfile.read(n)
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            return obj if isinstance(obj, dict) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    # --- CSRF ---
+
+    def _local_origin(self) -> bool:
+        """Origin/Referer 必须是本机（浏览器跨站请求会带上别的站点）。"""
+        for h in ("Origin", "Referer"):
+            v = self.headers.get(h)
+            if not v:
+                continue
+            try:
+                host = urlparse(v).hostname or ""
+            except Exception:  # noqa: BLE001
+                return False
+            return host in ("127.0.0.1", "localhost", "::1")
+        return True          # 两个头都没有（curl / 自带页面）交给 token 把关
+
+    def _write_ok(self) -> bool:
+        if not self._local_origin():
+            self._err("拒绝：来源不是本机", 403)
+            return False
+        if self.headers.get("X-QQ-Token") != _TOKEN:
+            self._err("拒绝：缺少或错误的令牌（刷新页面重试）", 403)
+            return False
+        return True
+
+    # --- 路由 ---
+
+    def do_GET(self) -> None:  # noqa: N802
+        u = urlparse(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        try:
+            if u.path in ("/", "/index.html"):
+                return self._index()
+            if u.path == "/favicon.ico":
+                return self._send(b"", 204, "image/x-icon")
+            if u.path == "/api/health":
+                return self._json({"ok": True, "token_required": True,
+                                   "root": str(D.app_root()), "notes": _NOTES})
+            if u.path == "/api/overview":
+                return self._json({"ok": True, "data": D.overview()})
+            if u.path == "/api/rounds":
+                return self._json({"ok": True, "data": D.rounds(_as_int(q.get("n"), 12))})
+            if u.path == "/api/accounts":
+                return self._json({"ok": True, "data": D.accounts()})
+            if u.path == "/api/pool":
+                return self._json({"ok": True, "data": D.pool()})
+            if u.path == "/api/blocklist":
+                return self._json({"ok": True, "data": D.blocklist()})
+            if u.path == "/api/targets":
+                return self._json({"ok": True, "data": D.targets()})
+            if u.path == "/api/log":
+                return self._json({"ok": True,
+                                   "data": D.tail_log(_as_int(q.get("offset"), -1))})
+            if u.path == "/api/report":
+                return self._json({"ok": True,
+                                   "data": D.latest_report(q.get("name", ""))})
+            if u.path == "/api/run/status":
+                return self._json({"ok": True,
+                                   "data": _RUNNER.status(_as_int(q.get("since"), 0))})
+            return self._err("未知路径", 404)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._err(f"{type(exc).__name__}: {exc}", 500)
+
+    def do_POST(self) -> None:  # noqa: N802
+        u = urlparse(self.path)
+        if not self._write_ok():
+            return
+        body = self._body()
+        try:
+            if u.path == "/api/run":
+                stages = {s.strip() for s in str(body.get("stages") or "").split(",")
+                          if s.strip()} or None
+                ok, msg = _RUNNER.start(
+                    dry_run=bool(body.get("dry_run")),
+                    targets=_as_int(body.get("targets"), 0),
+                    stages=stages,
+                )
+                return self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+            if u.path == "/api/pool/source":
+                changed = D.set_source(str(body.get("guild_id") or ""),
+                                       str(body.get("source") or ""))
+                return self._json({"ok": changed,
+                                   "message": "已更新" if changed else "没有这个频道"})
+            if u.path == "/api/unblock":
+                changed = D.unblock(str(body.get("guild_id") or ""),
+                                    str(body.get("channel_id") or ""))
+                return self._json({"ok": changed,
+                                   "message": "已撤销" if changed else "黑名单里没这条"})
+            return self._err("未知路径", 404)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._err(f"{type(exc).__name__}: {exc}", 500)
+
+    # --- 页面 ---
+
+    def _index(self) -> None:
+        p = D.static_dir() / "index.html"
+        try:
+            html = p.read_text(encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return self._send(f"找不到前端页面：{p}（{exc}）".encode("utf-8"),
+                              500, "text/plain; charset=utf-8")
+        # 令牌注入：页面用它访问写接口
+        html = html.replace("__CSRF_TOKEN__", _TOKEN)
+        return self._send(html.encode("utf-8"), 200, "text/html; charset=utf-8")
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _pick_port(host: str, start: int) -> int:
+    """从 start 往上找第一个能绑的端口。"""
+    for port in range(start, start + 40):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind((host, port))
+                return port
+            finally:
+                s.close()
+        except OSError:
+            continue
+    raise SystemExit(f"端口 {start}~{start + 39} 全被占用")
+
+
+def serve(*, host: str = "127.0.0.1", port: int = 8765,
+          open_browser: bool = True) -> None:
+    port = _pick_port(host, port)
+    url = f"http://{host}:{port}/"
+    srv = _Server((host, port), Handler)
+
+    _say("=" * 56)
+    _say("  QQ频道网盘运营台")
+    _say(f"  数据目录：{D.app_root()}")
+    _say(f"  打开这个地址：{url}")
+    _say("  关掉这个窗口 = 停止服务")
+    _say("=" * 56)
+
+    if open_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        _say("\n已停止")
+    finally:
+        srv.server_close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    _setup_stdio()
+    ap = argparse.ArgumentParser(prog="qqdrive-gui", add_help=True)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("QQDRIVE_UI_PORT", 8765)))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--no-browser", action="store_true")
+    args = ap.parse_args(argv)
+
+    # ⚠️ 必须在 load_config 之前切到程序所在目录：
+    #    DB_PATH / DAILY_REPORT_DIR 默认都是**相对路径**（data/…），
+    #    打包后 cwd 可能是系统的任意位置，切晚了数据就写到别处去。
+    try:
+        os.chdir(D.app_root())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from qqdrive.core.config import load_dotenv
+        load_dotenv(".env")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 自举放在 load_dotenv 之后：先让已有的 .env 生效，缺了才生成模板
+    global _NOTES
+    try:
+        _NOTES = D.bootstrap()
+    except Exception as exc:  # noqa: BLE001
+        _NOTES = [f"自举失败：{exc}"]
+    for n in _NOTES:
+        _say(f"⚠️ {n}")
+
+    try:
+        serve(host=args.host, port=args.port, open_browser=not args.no_browser)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        _say(f"⛔ 启动失败：{type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        # 双击 exe 的人看不到崩溃后的窗口（会一闪而过），停一下让人读错误
+        if getattr(sys, "frozen", False):
+            try:
+                input("按回车退出…")
+            except Exception:  # noqa: BLE001
+                pass
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

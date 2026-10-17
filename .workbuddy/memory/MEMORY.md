@@ -188,6 +188,24 @@
   2026-10-17 那 2 条 `当前暂无权限` 黑名单（`84269661635401615`、`71059801639571581`）
   全是这么来的。工具：`python tools/pool_audit.py` / `--sync <gid…>` / `--restore <gid…>`（默认 dry-run）。
 
+## 本地运营台（图形界面，2026-10-17 从零封装）
+
+- 形态：**本地 Web 控制台 + 单文件 exe**（绿色版）。源码跑 `python -m qqdrive.webui`；
+  打 exe `python tools/build_app.py` → `dist/QQ频道运营台.exe`（10.8 MB, onefile --console）。
+  面板：概览 / 最近 8 轮（含按号）/ 三个号状态 / 投放池（移出·放回）/ 黑名单撤销 /
+  台账 / 增量日志 / 日报 / 一键跑一轮。测试 **464 passed**。
+- **数据根 = exe 所在目录**（`sys.executable` 的父目录），`main()` 先 `os.chdir` 再
+  `load_config()` —— `DB_PATH`/`DAILY_REPORT_DIR` 全是相对路径。
+  ⚠️ onefile 运行时 `__file__` 在 `%TEMP%` 解包目录，拿它当根会把数据写丢。
+- ⚠️ **打包后不许裸 `print` 带 emoji**：GBK 控制台抛 `UnicodeEncodeError`，且发生在
+  `main()` 里 ⇒ **服务还没起来就退出**，双击只看到窗口一闪。统一走 `server._say()`。
+- ⚠️ **`write_report()` 是按天单文件**（`data/daily/YYYY-MM-DD.md`）⇒ 手动补跑必须写
+  `data/daily/manual/`，否则覆盖计划任务那一轮的日报（已踩，09:00 那份被冲掉过）。
+- ⚠️ 日志增量读要在**字节**层切整行；按字符算偏移在 CRLF/UTF-8 下会错位（"隔几行掉一句"）。
+- ⚠️ `rounds()` 必须按 `=== [阶段] ===` 切：采集阶段的 `✅ 频道名: 新帖 N` 与发帖成功同形，
+  只看 ✅ 会把 9 条数成 18 条（已钉测试）。
+- 写接口 CSRF：`X-QQ-Token`（页面注入的随机令牌）+ Origin 校验；只绑 `127.0.0.1`。
+
 ## 环境 / 约定
 
 - 测试：`C:/Python314/python.exe -m pytest -q`（**454 passed** @ 2026-10-17）。

@@ -1,3 +1,30 @@
+- [2026-10-17 12:45] FEAT: **本地 Web 运营台 + 单文件 exe（10.8 MB）** —— 把 CLI 变成双击就能开的软件。
+  运行时不新增任何依赖（纯标准库 `http.server`）。
+  · 页面：六张概览卡（今日发帖/存活率/投放池/黑名单/可发版块/语料）、最近 8 轮成绩表
+    （成功·限流·拉黑·未入群·退役·**按号**分布）、三个号状态（sha8 指纹/冷却/当前号）、
+    投放池审计（来源/人数/存活率，一键移出·放回）、黑名单撤销、台账、增量日志、
+    日报（自动轮与手动补跑分开）、一键跑一轮（演练/真跑，阶段可挑）。
+  · 安全：只绑 `127.0.0.1`；写动作要 `X-QQ-Token`（页面注入的随机令牌）+ Origin 校验，
+    挡掉"随便一个网页往 localhost POST"的 CSRF；token 只出 sha8 指纹。
+  · 打包 `tools/build_app.py`（PyInstaller onefile `--console`）：**故意留控制台** ——
+    它是"关掉窗口 = 停止服务"唯一可靠的退出方式。**不打包** `.env`/`config/`/`data/`
+    （用户数据），只带 `.env.example`，首次运行由 `webui.data.bootstrap()` 生成并提示。
+  · 踩掉三个坑：
+    ① **打包后 `print("⚠️")` 在 GBK 控制台抛 UnicodeEncodeError**，异常在 `main()` 里
+       ⇒ 服务还没起来就退出，双击的人只看到窗口一闪。修：`_setup_stdio()` 强切 UTF-8
+       + `_say()` 兜底。这就是 daily.bat 注释里那条"编码问题"的 exe 版。
+    ② **手动跑会覆盖当天正式日报** —— `write_report()` 是按天单文件
+       （实测把 09:00 那轮的日报冲成了"只退役 9 个"）⇒ 手动写 `data/daily/manual/`。
+    ③ **日志按字符数算偏移会在 CRLF/UTF-8 下错位**（表现是"隔几行掉一句"）
+       ⇒ 改在**字节**层切整行。
+  · `rounds()` 必须按**阶段**切分：采集阶段的 `✅ 频道名: 新帖 N` 与发帖成功长得一样，
+    按"含 ✅ 就算发帖"统计会把 9 条数成 18 条（已钉回归测试）。
+  · 验证：空目录自举 ✓ / 放进项目根读真数据（87 已加入·84 可投放·3 个号）✓ /
+    exe 内跑一轮 `sync`（三号并集 87）✓。测试 454 → **464**（+`tests/test_webui.py` 10 项）。
+  (Files: src/qqdrive/webui/{__init__,__main__,server,data,runner}.py,
+   src/qqdrive/webui/static/index.html, tools/{app_entry,build_app,shot}.py,
+   tests/test_webui.py, README.md, .gitignore, doc/运营台-界面预览.png, CHANGELOG)
+
 - [2026-10-17 12:20] FIX: 多号把「已加入」拆坏了 — **`sync_joined()` 拿单号视角当全量真相，把投放池改成过山车。**
   · 病象：日志里 `云端报告已加入` 一路 `65 → 66 → 85 → 86` 往上跳。根因是
     `Prospector.sync_joined()` 走**共享 client**（= 当前轮换游标那个号），

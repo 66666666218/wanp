@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QQ频道网盘运营台</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161a21; --panel2:#1c212a; --line:#262d38;
+    --txt:#e6e9ef; --dim:#8b95a5; --dim2:#5f6a7a;
+    --acc:#4c8dff; --ok:#3ecf8e; --warn:#f2b544; --bad:#ff5f6d;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{background:var(--bg);color:var(--txt);font:13px/1.55 -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;}
+  a{color:var(--acc);text-decoration:none}
+  .wrap{max-width:1360px;margin:0 auto;padding:0 20px 60px}
+
+  header{position:sticky;top:0;z-index:20;background:rgba(14,17,22,.92);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+  .hd{max-width:1360px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:14px}
+  .logo{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,#4c8dff,#7a5cff);display:grid;place-items:center;font-weight:700;font-size:13px}
+  .hd h1{font-size:14.5px;margin:0;font-weight:600;letter-spacing:.2px}
+  .hd .sub{color:var(--dim2);font-size:11.5px}
+  .hd .right{margin-left:auto;display:flex;align-items:center;gap:10px;color:var(--dim2);font-size:11.5px}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(62,207,142,.15)}
+  .dot.off{background:var(--bad);box-shadow:0 0 0 3px rgba(255,95,109,.15)}
+
+  .cards{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin:18px 0 22px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:13px 14px}
+  .card .k{color:var(--dim);font-size:11.5px;margin-bottom:7px;display:flex;align-items:center;gap:5px}
+  .card .v{font-size:22px;font-weight:650;letter-spacing:.3px;font-variant-numeric:tabular-nums}
+  .card .m{color:var(--dim2);font-size:11px;margin-top:4px;font-variant-numeric:tabular-nums}
+
+  .grid2{display:grid;grid-template-columns:1.45fr 1fr;gap:14px;margin-bottom:14px}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+  .panel>.ph{display:flex;align-items:center;gap:9px;padding:11px 14px;border-bottom:1px solid var(--line);font-weight:600;font-size:12.5px}
+  .panel>.ph .tip{color:var(--dim2);font-weight:400;font-size:11px}
+  .panel>.pb{padding:12px 14px}
+
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  th{text-align:left;color:var(--dim2);font-weight:500;font-size:11px;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+  .panel thead th{position:sticky;top:0;background:var(--panel);z-index:2;box-shadow:inset 0 -1px 0 var(--line)}
+  td{padding:7px 8px;border-bottom:1px solid rgba(38,45,56,.6);font-size:12px;vertical-align:middle}
+  tr:last-child td{border-bottom:0}
+  tbody tr:hover{background:rgba(76,141,255,.05)}
+  .num{text-align:right;font-variant-numeric:tabular-nums}
+  .mono{font-family:ui-monospace,Consolas,"Cascadia Mono",monospace;font-size:11.5px}
+
+  .badge{display:inline-block;padding:1px 7px;border-radius:20px;font-size:10.5px;line-height:17px;border:1px solid transparent;white-space:nowrap}
+  .b-ok{background:rgba(62,207,142,.12);color:var(--ok);border-color:rgba(62,207,142,.28)}
+  .b-warn{background:rgba(242,181,68,.12);color:var(--warn);border-color:rgba(242,181,68,.28)}
+  .b-bad{background:rgba(255,95,109,.12);color:var(--bad);border-color:rgba(255,95,109,.28)}
+  .b-dim{background:rgba(139,149,165,.1);color:var(--dim);border-color:rgba(139,149,165,.22)}
+  .b-acc{background:rgba(76,141,255,.13);color:var(--acc);border-color:rgba(76,141,255,.3)}
+
+  button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid var(--line);background:var(--panel2);color:var(--txt);padding:6px 12px;transition:.15s}
+  button:hover{border-color:#3a4553;background:#222834}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button.primary{background:linear-gradient(180deg,#4c8dff,#3c78e6);border-color:#3c78e6;color:#fff;font-weight:600}
+  button.primary:hover{filter:brightness(1.08)}
+  button.danger{color:var(--bad);border-color:rgba(255,95,109,.3)}
+  button.sm{padding:3px 9px;font-size:11.5px;border-radius:6px}
+
+  .acct{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid rgba(38,45,56,.6)}
+  .acct:last-child{border-bottom:0}
+  .acct .nm{font-weight:600;min-width:42px}
+  .acct .fp{color:var(--dim2);font-size:11px}
+  .acct .rt{margin-left:auto;display:flex;gap:6px;align-items:center}
+
+  .runbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+  .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+  .seg button{border:0;border-radius:0;background:transparent;padding:6px 13px;color:var(--dim)}
+  .seg button.on{background:rgba(76,141,255,.16);color:var(--acc);font-weight:600}
+  input[type=number],input[type=text],select{background:#12161d;border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:6px 9px;font:inherit;outline:none}
+  input:focus,select:focus{border-color:var(--acc)}
+
+  pre{margin:0;padding:12px 14px;background:#0b0e13;font-family:ui-monospace,Consolas,"Cascadia Mono",monospace;font-size:11.5px;line-height:1.62;color:#c7cedb;white-space:pre-wrap;word-break:break-all}
+  .logbox{max-height:360px;overflow:auto}
+  .logbox.tall{max-height:560px}
+  .l-ok{color:var(--ok)} .l-bad{color:var(--bad)} .l-warn{color:var(--warn)} .l-acc{color:var(--acc)} .l-dim{color:var(--dim2)}
+
+  .tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:22px 0 0}
+  .tabs button{border:0;border-bottom:2px solid transparent;border-radius:0;background:transparent;color:var(--dim);padding:9px 14px;font-weight:500}
+  .tabs button.on{color:var(--txt);border-bottom-color:var(--acc)}
+  .tabpane{padding-top:14px}
+  .hide{display:none!important}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .sp{flex:1}
+  .empty{color:var(--dim2);padding:18px;text-align:center;font-size:12px}
+  .toast{position:fixed;right:20px;bottom:20px;z-index:50;display:flex;flex-direction:column;gap:8px}
+  .toast div{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:8px;padding:9px 14px;font-size:12.5px;box-shadow:0 8px 24px rgba(0,0,0,.45);animation:in .18s ease-out}
+  .toast div.bad{border-left-color:var(--bad)} .toast div.good{border-left-color:var(--ok)}
+  @keyframes in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+  .spin{width:12px;height:12px;border:2px solid rgba(255,255,255,.25);border-top-color:#fff;border-radius:50%;display:inline-block;animation:sp .8s linear infinite;vertical-align:-2px}
+  @keyframes sp{to{transform:rotate(360deg)}}
+  @media(max-width:1100px){.cards{grid-template-columns:repeat(3,1fr)}.grid2{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div class="hd">
+    <div class="logo">Q</div>
+    <div>
+      <h1>QQ频道网盘运营台</h1>
+      <div class="sub" id="root">—</div>
+    </div>
+    <div class="right">
+      <span id="live" class="dot"></span>
+      <span id="liveTxt">连接中…</span>
+      <span style="color:var(--dim2)">·</span>
+      <span id="clock">—</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div id="notes" class="hide" style="margin-top:16px;padding:11px 14px;border:1px solid rgba(242,181,68,.35);background:rgba(242,181,68,.08);border-radius:10px;color:var(--warn);font-size:12.5px;line-height:1.7"></div>
+  <div class="cards" id="cards"></div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="ph">最近轮次<span class="tip">每 3 小时一轮 · 8 轮/天</span>
+        <span class="sp"></span>
+        <span class="tip" id="roundsTip"></span>
+      </div>
+      <div class="pb" style="padding:0"><div id="rounds"><div class="empty">加载中…</div></div></div>
+    </div>
+    <div class="panel">
+      <div class="ph">发帖号<span class="tip">轮换 · 撞限流自动冷却</span></div>
+      <div class="pb" id="accts"><div class="empty">加载中…</div></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="ph">手动跑一轮<span class="tip">计划任务照常，这里只是补跑/演练</span></div>
+    <div class="pb">
+      <div class="runbar">
+        <div class="seg" id="mode">
+          <button data-dry="1" class="on">演练（不发帖）</button>
+          <button data-dry="0">真跑</button>
+        </div>
+        <label class="row" style="color:var(--dim);gap:6px">
+          目标数 <input type="number" id="targets" min="0" max="60" placeholder="默认" style="width:76px">
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">
+          阶段 <select id="stages">
+            <option value="">全部（退役→校正→纳新→入群→版块→采集→解析→投放→巡检）</option>
+            <option value="sync,rollout">只校正+投放（最快）</option>
+            <option value="alive">只巡检存活</option>
+            <option value="collect,resolve">只采集+解析</option>
+            <option value="retire">只做退役</option>
+          </select>
+        </label>
+        <button class="primary" id="runBtn">开始</button>
+        <span class="sp"></span>
+        <span id="runState" style="color:var(--dim2)"></span>
+      </div>
+      <div class="logbox" style="margin-top:12px;border:1px solid var(--line);border-radius:9px;overflow:auto">
+        <pre id="runLog">（点「开始」后这里会实时输出）</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="tabs" id="tabs">
+    <button data-tab="pool" class="on">投放池</button>
+    <button data-tab="block">黑名单</button>
+    <button data-tab="targets">台账</button>
+    <button data-tab="log">运行日志</button>
+    <button data-tab="report">日报</button>
+  </div>
+
+  <div class="tabpane" id="pane-pool">
+    <div class="row" style="margin-bottom:10px">
+      <input type="text" id="poolQ" placeholder="搜名称 / guild_id…" style="width:240px">
+      <select id="poolFilter">
+        <option value="all">全部已加入</option>
+        <option value="pool">仅投放中</option>
+        <option value="out">仅被排除</option>
+        <option value="dead">存活率 0%（发过≥3条）</option>
+      </select>
+      <span class="tip" id="poolTip" style="color:var(--dim2)"></span>
+    </div>
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="poolTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-block">
+    <div class="row" style="margin-bottom:10px">
+      <span style="color:var(--dim2)">撤销后下一轮会重新评估 —— 真不可发的会再被正确拉黑。</span>
+    </div>
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="blockTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-targets">
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="targetTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-log">
+    <div class="row" style="margin-bottom:10px">
+      <button class="sm" id="logPause">暂停</button>
+      <button class="sm" id="logBottom">跳到底部</button>
+      <span class="sp"></span>
+      <span class="tip" id="logMeta" style="color:var(--dim2)"></span>
+    </div>
+    <div class="panel"><pre id="fileLog" class="logbox tall">加载中…</pre></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-report">
+    <div class="row" style="margin-bottom:10px">
+      <select id="repPick"></select>
+      <span class="sp"></span>
+      <button class="sm" id="repCopy">复制</button>
+    </div>
+    <div class="panel"><pre id="reportMd" class="logbox tall">加载中…</pre></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const TOKEN = "__CSRF_TOKEN__";
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = n => (n === null || n === undefined || n === "") ? "—" : Number(n).toLocaleString("zh-CN");
+
+function toast(msg, kind="") {
+  const d = document.createElement("div");
+  d.className = kind; d.textContent = msg;
+  $("#toast").appendChild(d);
+  setTimeout(() => d.remove(), 3600);
+}
+
+async function api(path, opts={}) {
+  const o = Object.assign({headers:{}}, opts);
+  o.headers["X-QQ-Token"] = TOKEN;
+  if (o.body) { o.headers["Content-Type"] = "application/json"; o.body = JSON.stringify(o.body); }
+  const r = await fetch(path, o);
+  const j = await r.json().catch(() => ({ok:false, error:"响应不是 JSON"}));
+  if (!r.ok || j.ok === false) throw new Error(j.error || j.message || ("HTTP " + r.status));
+  return j.data !== undefined ? j.data : j;
+}
+
+/* ---------- 概览 ---------- */
+function card(k, v, m, color) {
+  return `<div class="card"><div class="k">${k}</div>
+    <div class="v" ${color?`style="color:${color}"`:""}>${v}</div>
+    <div class="m">${m||""}</div></div>`;
+}
+
+async function loadOverview() {
+  const d = await api("/api/overview");
+  $("#root").textContent = "数据目录：" + (window.__ROOT__ || "");
+  const rateColor = d.today.rate >= 60 ? "var(--ok)" : d.today.rate >= 30 ? "var(--warn)" : "var(--bad)";
+  $("#cards").innerHTML = [
+    card("今日发帖", fmt(d.today.ok), "已入库 · 截至 " + (d.generated_at||"").slice(11), "var(--acc)"),
+    card("今日存活率", d.today.total ? d.today.rate + "%" : "—", `${d.today.alive} / ${d.today.total} 还在`, rateColor),
+    card("投放池", fmt(d.pool.publishable), `已加入 ${d.pool.joined} · 排除 ${d.pool.sync_excluded}`, ""),
+    card("黑名单", fmt(d.blocklist.total), `今日新增 ${d.blocklist.today}`, d.blocklist.today > 0 ? "var(--warn)" : ""),
+    card("可发版块", fmt(d.targets.ok), `已退役 ${d.targets.retired}`, ""),
+    card("语料", fmt(d.corpus.feeds), `资源线索 ${fmt(d.corpus.links)}`, ""),
+  ].join("");
+}
+
+async function loadRounds() {
+  const rs = await api("/api/rounds?n=8");
+  const today = new Date().toLocaleDateString("sv-SE");   // YYYY-MM-DD（本地时区）
+  const n = rs.filter(r => r.date === today).length;
+  $("#roundsTip").textContent = n ? `今日已跑 ${n} 轮` : "";
+  if (!rs.length) { $("#rounds").innerHTML = '<div class="empty">还没有运行记录</div>'; return; }
+  const rows = rs.map(r => {
+    const acc = Object.entries(r.by_account||{}).map(([k,v]) => `<span class="badge b-dim">${esc(k)} ${v}</span>`).join(" ");
+    return `<tr>
+      <td class="mono">${esc((r.started_at||"").slice(5))}</td>
+      <td class="num" style="color:${r.ok>0?'var(--ok)':'var(--dim2)'};font-weight:600">${r.ok}</td>
+      <td class="num" style="color:${r.rate_limited?'var(--warn)':'var(--dim2)'}">${r.rate_limited}</td>
+      <td class="num" style="color:${r.blocked?'var(--bad)':'var(--dim2)'}">${r.blocked}</td>
+      <td class="num" style="color:${r.not_joined?'var(--warn)':'var(--dim2)'}">${r.not_joined}</td>
+      <td class="num" style="color:var(--dim2)">${r.retired||0}</td>
+      <td>${acc||'<span style="color:var(--dim2)">—</span>'}</td>
+    </tr>`;
+  }).join("");
+  $("#rounds").innerHTML = `<table><thead><tr>
+      <th>时间</th><th class="num">成功</th><th class="num">限流</th>
+      <th class="num">拉黑</th><th class="num">未入群</th><th class="num">退役</th><th>按号</th>
+    </tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function loadAccounts() {
+  const d = await api("/api/accounts");
+  if (!d.accounts.length) { $("#accts").innerHTML = '<div class="empty">没配发帖号（config/qq_accounts.json）</div>'; return; }
+  $("#accts").innerHTML = d.accounts.map(a => {
+    let badge = '<span class="badge b-ok">可用</span>';
+    if (!a.enabled) badge = '<span class="badge b-dim">已停用</span>';
+    else if (!a.token_ok) badge = '<span class="badge b-bad">token 取不到</span>';
+    else if (a.cooling) badge = `<span class="badge b-warn">冷却 ${Math.ceil(a.cooldown_left/60)} 分钟</span>`;
+    const cur = a.label === d.current ? '<span class="badge b-acc">当前</span>' : "";
+    return `<div class="acct">
+      <span class="nm">${esc(a.label)}</span>
+      <span class="fp mono">${a.fingerprint ? esc(a.fingerprint) : "—"}</span>
+      <span class="rt">${cur}${badge}</span>
+    </div>`;
+  }).join("") + `<div style="margin-top:10px;color:var(--dim2);font-size:11.5px">
+      ${d.usable} 个可用 / 共 ${d.total} 个${d.phantom.length?` · 幽灵号：${esc(d.phantom.join("、"))}`:""}
+    </div>`;
+}
+
+/* ---------- 跑一轮 ---------- */
+let dryRun = true, runSince = 0, runTimer = null;
+
+$$("#mode button").forEach(b => b.onclick = () => {
+  $$("#mode button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on"); dryRun = b.dataset.dry === "1";
+});
+
+$("#runBtn").onclick = async () => {
+  if (!dryRun && !confirm("真跑会向外部频道真实发帖（每条约 30 秒间隔），确定？")) return;
+  try {
+    $("#runBtn").disabled = true;
+    $("#runLog").textContent = "";
+    runSince = 0;
+    await api("/api/run", {method:"POST", body:{
+      dry_run: dryRun,
+      targets: parseInt($("#targets").value || "0", 10),
+      stages: $("#stages").value,
+    }});
+    startRunPoll();
+  } catch (e) {
+    toast(e.message, "bad");
+    $("#runBtn").disabled = false;
+  }
+};
+
+function startRunPoll() {
+  clearInterval(runTimer);
+  runTimer = setInterval(async () => {
+    try {
+      const s = await api("/api/run/status?since=" + runSince);
+      runSince = s.next;
+      if (s.lines.length) appendRun(s.lines);
+      const el = $("#runState");
+      if (s.running) {
+        el.innerHTML = `<span class="spin"></span> 运行中 ${s.elapsed}s`;
+        $("#runBtn").disabled = true;
+      } else {
+        el.textContent = s.error ? "已结束（有异常）" : "已完成";
+        $("#runBtn").disabled = false;
+        clearInterval(runTimer);
+        const box = $("#runLog");
+        box.scrollTop = box.scrollHeight;
+        if (s.error) toast(s.error, "bad");
+        else if (s.seq) toast("这一轮跑完了", "good");
+        loadOverview(); loadRounds(); loadPool(); loadBlocklist(); loadTargets();
+      }
+    } catch (e) { clearInterval(runTimer); $("#runBtn").disabled = false; }
+  }, 1200);
+}
+
+function appendRun(lines) {
+  const box = $("#runLog");
+  const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  const frag = document.createDocumentFragment();
+  for (const ln of lines) {
+    const s = document.createElement("span");
+    s.textContent = ln + "\n";
+    if (ln.includes("✅")) s.className = "l-ok";
+    else if (ln.startsWith("⛔") || ln.includes("❌") || ln.includes("⛔")) s.className = "l-bad";
+    else if (ln.includes("⚠️") || ln.includes("🔁") || ln.includes("🔑")) s.className = "l-warn";
+    else if (ln.startsWith("=== [")) s.className = "l-acc";
+    else if (ln.includes("→") || ln.includes("云端")) s.className = "l-dim";
+    frag.appendChild(s);
+  }
+  box.appendChild(frag);
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+async function checkRunning() {
+  try {
+    const s = await api("/api/run/status?since=999999999");
+    if (s.running) { runSince = 0; $("#runLog").textContent = ""; startRunPoll(); }
+  } catch (e) {}
+}
+
+/* ---------- 投放池 ---------- */
+let poolRows = [];
+
+async function loadPool() {
+  const d = await api("/api/pool");
+  poolRows = d.rows;
+  $("#poolTip").textContent = `${d.publishable} 个投放中 · ${d.excluded} 个被排除`;
+  renderPool();
+}
+
+function renderPool() {
+  const q = ($("#poolQ").value || "").toLowerCase();
+  const f = $("#poolFilter").value;
+  let rows = poolRows.filter(r =>
+    !q || (r.name||"").toLowerCase().includes(q) || r.guild_id.includes(q));
+  if (f === "pool") rows = rows.filter(r => r.in_pool);
+  else if (f === "out") rows = rows.filter(r => !r.in_pool);
+  else if (f === "dead") rows = rows.filter(r => r.total >= 3 && r.alive === 0);
+
+  if (!rows.length) { $("#poolTbl").innerHTML = '<div class="empty">没有匹配的频道</div>'; return; }
+
+  const html = rows.map(r => {
+    const src = r.join_source === "sync"
+      ? '<span class="badge b-warn">仅同步</span>'
+      : r.join_source === "self"
+        ? '<span class="badge b-ok">我方加入</span>'
+        : '<span class="badge b-dim">历史</span>';
+    const rate = r.rate === null
+      ? '<span style="color:var(--dim2)">—</span>'
+      : `<span style="color:${r.rate>=60?'var(--ok)':r.rate>=30?'var(--warn)':'var(--bad)'}">${r.rate}%</span>
+         <span style="color:var(--dim2)"> ${r.alive}/${r.total}</span>`;
+    const act = r.in_pool
+      ? `<button class="sm danger" data-act="sync" data-gid="${r.guild_id}">移出池</button>`
+      : `<button class="sm" data-act="self" data-gid="${r.guild_id}">放回池</button>`;
+    return `<tr>
+      <td style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.name) || '<span style="color:var(--dim2)">(无名)</span>'}
+        ${r.walled?'<span class="badge b-acc" style="margin-left:6px">白名单</span>':""}</td>
+      <td class="mono">${r.guild_id}</td>
+      <td>${src}</td>
+      <td class="num">${fmt(r.member_count)}</td>
+      <td class="num">${rate}</td>
+      <td class="num">${act}</td>
+    </tr>`;
+  }).join("");
+
+  $("#poolTbl").innerHTML = `<table><thead><tr>
+      <th>频道</th><th>guild_id</th><th>来源</th><th class="num">人数</th>
+      <th class="num">存活</th><th class="num">操作</th></tr></thead><tbody>${html}</tbody></table>`;
+
+  $$("#poolTbl button[data-act]").forEach(b => b.onclick = async () => {
+    const to = b.dataset.act;
+    const tip = to === "sync" ? "移出投放池（仍算已加入，只是不再投）？" : "放回投放池？";
+    if (!confirm(tip)) return;
+    try { await api("/api/pool/source", {method:"POST", body:{guild_id:b.dataset.gid, source:to}});
+      toast("已更新", "good"); loadPool(); loadOverview();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+$("#poolQ").oninput = renderPool;
+$("#poolFilter").onchange = renderPool;
+
+/* ---------- 黑名单 ---------- */
+async function loadBlocklist() {
+  const rows = await api("/api/blocklist");
+  if (!rows.length) { $("#blockTbl").innerHTML = '<div class="empty">黑名单是空的</div>'; return; }
+  const html = rows.map(r => `<tr>
+      <td class="mono">${esc(r.blocked_at)}</td>
+      <td class="mono">${esc(r.guild_id)}<span style="color:var(--dim2)">/${esc(r.channel_id)}</span></td>
+      <td style="color:var(--dim)">${esc(r.reason)}</td>
+      <td class="num"><button class="sm" data-g="${esc(r.guild_id)}" data-c="${esc(r.channel_id)}">撤销</button></td>
+    </tr>`).join("");
+  $("#blockTbl").innerHTML = `<table><thead><tr>
+      <th>时间</th><th>目标</th><th>原因</th><th class="num">操作</th></tr></thead>
+      <tbody>${html}</tbody></table>`;
+  $$("#blockTbl button").forEach(b => b.onclick = async () => {
+    if (!confirm("撤销这条黑名单？下一轮会重新评估它。")) return;
+    try { await api("/api/unblock", {method:"POST", body:{guild_id:b.dataset.g, channel_id:b.dataset.c}});
+      toast("已撤销", "good"); loadBlocklist(); loadOverview();
+    } catch (e) { toast(e.message, "bad"); }
+  });
+}
+
+/* ---------- 台账 ---------- */
+async function loadTargets() {
+  const rows = await api("/api/targets");
+  if (!rows.length) { $("#targetTbl").innerHTML = '<div class="empty">台账还没有记录 —— 发成功一个才会有</div>'; return; }
+  const html = rows.map(r => `<tr>
+      <td>${r.state === "ok" ? '<span class="badge b-ok">在投</span>' : '<span class="badge b-dim">已退役</span>'}</td>
+      <td style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.name) || esc(r.guild_id)}</td>
+      <td class="mono">${esc(r.guild_id)}<span style="color:var(--dim2)">/${esc(r.channel_id)}</span></td>
+      <td class="num" style="color:var(--ok)">${r.ok_count}</td>
+      <td class="num" style="color:var(--dim2)">${r.fail_count}</td>
+      <td class="mono" style="color:var(--dim)">${esc(r.last_ok_at) || "—"}</td>
+      <td style="color:var(--dim2);max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.note)}</td>
+    </tr>`).join("");
+  $("#targetTbl").innerHTML = `<table><thead><tr>
+      <th>状态</th><th>版块</th><th>目标</th><th class="num">成功</th>
+      <th class="num">失败</th><th>最后成功</th><th>备注</th></tr></thead><tbody>${html}</tbody></table>`;
+}
+
+/* ---------- 文件日志 ---------- */
+let logOffset = -1, logPaused = false, logTimer = null;
+
+async function loadFileLog() {
+  if (logPaused) return;
+  try {
+    const d = await api("/api/log?offset=" + logOffset);
+    logOffset = d.next;
+    if (d.text) {
+      const pre = $("#fileLog");
+      const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 60;
+      pre.appendChild(document.createTextNode(d.text));
+      if (pre.textContent.length > 400000) pre.textContent = pre.textContent.slice(-300000);
+      if (stick) pre.scrollTop = pre.scrollHeight;
+    }
+    $("#logMeta").textContent = `${(d.path||"").split(/[\\/]/).pop()} · ${(d.size/1024).toFixed(0)} KB`;
+    if (logOffset < 0) logOffset = d.next;
+  } catch (e) {}
+}
+
+$("#logPause").onclick = e => {
+  logPaused = !logPaused;
+  e.target.textContent = logPaused ? "继续" : "暂停";
+  e.target.className = "sm" + (logPaused ? " danger" : "");
+};
+$("#logBottom").onclick = () => { const p = $("#fileLog"); p.scrollTop = p.scrollHeight; };
+
+/* ---------- 日报 ---------- */
+async function loadReport(name) {
+  const d = await api("/api/report" + (name ? "?name=" + encodeURIComponent(name) : ""));
+  if (!d.files || !d.files.length) { $("#reportMd").textContent = "还没有日报"; $("#repPick").innerHTML = ""; return; }
+  const sel = $("#repPick");
+  sel.innerHTML = d.files.map(f =>
+    `<option value="${esc(f.name)}">${f.kind === "manual" ? "🖐 手动" : "⏱ 自动"} · ${esc(f.label)}</option>`).join("");
+  sel.value = d.name;
+  $("#reportMd").textContent = d.markdown || "（空）";
+}
+$("#repPick").onchange = () => loadReport($("#repPick").value);
+$("#repCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText($("#reportMd").textContent); toast("已复制", "good"); }
+  catch (e) { toast("复制失败", "bad"); }
+};
+
+/* ---------- Tabs ---------- */
+$$("#tabs button").forEach(b => b.onclick = () => {
+  $$("#tabs button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  $$(".tabpane").forEach(p => p.classList.add("hide"));
+  $("#pane-" + b.dataset.tab).classList.remove("hide");
+  if (b.dataset.tab === "pool") loadPool();
+  if (b.dataset.tab === "block") loadBlocklist();
+  if (b.dataset.tab === "targets") loadTargets();
+  if (b.dataset.tab === "log") loadFileLog();
+  if (b.dataset.tab === "report") loadReport();
+});
+
+/* ---------- 启停 ---------- */
+async function boot() {
+  try {
+    const h = await api("/api/health");
+    window.__ROOT__ = h.root;
+    $("#live").className = "dot"; $("#liveTxt").textContent = "已连接";
+    if (h.notes && h.notes.length) {
+      const n = $("#notes");
+      n.innerHTML = h.notes.map(esc).join("<br>");
+      n.classList.remove("hide");
+    }
+  } catch (e) {
+    $("#live").className = "dot off"; $("#liveTxt").textContent = "未连接";
+    return;
+  }
+  await Promise.all([loadOverview(), loadRounds(), loadAccounts(), loadPool()]);
+  checkRunning();
+}
+
+setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString("zh-CN"); }, 1000);
+setInterval(() => { loadOverview().catch(()=>{}); loadAccounts().catch(()=>{}); }, 8000);
+setInterval(() => loadRounds().catch(()=>{}), 15000);
+logTimer = setInterval(() => { if (!$("#pane-log").classList.contains("hide")) loadFileLog(); }, 4000);
+boot();
+</script>
+</body>
+</html>
