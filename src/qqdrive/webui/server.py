@@ -29,10 +29,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from qqdrive.webui import data as D
+from qqdrive.webui.login import AccountLogin
 from qqdrive.webui.runner import RoundRunner
 
 _TOKEN = secrets.token_urlsafe(18)
 _RUNNER = RoundRunner()
+_LOGIN = AccountLogin()
 _NOTES: list[str] = []          # 自举提示（首次运行时可能非空）
 
 
@@ -194,6 +196,14 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/run/status":
                 return self._json({"ok": True,
                                    "data": _RUNNER.status(_as_int(q.get("since"), 0))})
+            if u.path == "/api/account/login":
+                st = _LOGIN.status()
+                if not st["running"]:
+                    # ⚠️ 不能只在 phase=="idle" 时给建议：扫完/取消后 phase 停在
+                    # cancelled/success，再打开弹层就没建议值，输入框空着。
+                    from qqdrive.services.account_registry import suggested_label
+                    st["suggest"] = suggested_label()
+                return self._json({"ok": True, "data": st})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -219,6 +229,13 @@ class Handler(BaseHTTPRequestHandler):
                                        str(body.get("source") or ""))
                 return self._json({"ok": changed,
                                    "message": "已更新" if changed else "没有这个频道"})
+            if u.path == "/api/account/login":
+                ok, msg = _LOGIN.start(str(body.get("label") or ""))
+                return self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+            if u.path == "/api/account/login/cancel":
+                changed = _LOGIN.cancel()
+                return self._json({"ok": changed,
+                                   "message": "已取消" if changed else "没有进行中的扫码"})
             if u.path == "/api/unblock":
                 changed = D.unblock(str(body.get("guild_id") or ""),
                                     str(body.get("channel_id") or ""))

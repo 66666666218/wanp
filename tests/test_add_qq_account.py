@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 
+from qqdrive.services.account_registry import AccountsFileError
+from qqdrive.services.account_registry import AccountsFileError
 from tools.add_qq_account import TOKEN_HOME, add_account
 
 
@@ -61,12 +63,16 @@ def test_other_fields_preserved(tmp_path):
 
 def test_broken_file_fails_loudly(tmp_path):
     """文件坏了必须**大声失败**，不从零重建 —— 重建会静默丢掉里面
-    已有的其他号（本仓母题：别让"没做到"和"做到了"长得一样）。"""
+    已有的其他号（本仓母题：别让"没做到"和"做到了"长得一样）。
+
+    异常类型从 `SystemExit` 改成 `AccountsFileError`：实现搬进 src 之后要能被
+    运营台捕获（抛 SystemExit 会把服务端线程一起带走）。
+    """
     import pytest
 
     p = tmp_path / "qq_accounts.json"
     p.write_text("{不是合法 json", encoding="utf-8")
-    with pytest.raises(SystemExit, match="拒绝改写"):
+    with pytest.raises(AccountsFileError, match="拒绝改写"):
         add_account(p, "三号", TOKEN_HOME / "token3")
     # 原文件内容不许被改动
     assert p.read_text(encoding="utf-8") == "{不是合法 json"

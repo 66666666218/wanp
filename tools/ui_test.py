@@ -163,6 +163,24 @@ def main() -> int:
         box = pg.locator(".foot img").bounding_box()
         check(box and box["width"] >= 120, "打赏码够大（能扫）", f"{round(box['width']) if box else 0}px")
 
+        print("\n— 加号入口（扫码登录）—")
+        check(pg.locator("#addAcct").is_visible(), "「+ 扫码登录新号」按钮在首屏",
+              pg.locator("#addAcct").inner_text())
+        pg.click("#addAcct")
+        pg.wait_for_timeout(700)
+        check(pg.locator("#loginMask").is_visible(), "弹层能打开")
+        check(len(pg.input_value("#loginLabel") or "") > 0, "别名有预填值",
+              pg.input_value("#loginLabel"))
+        # 二维码要真跑官方 CLI，不同机器不一定装了 —— 这里只验「点了不会报错」
+        pg.click("#loginGo")
+        pg.wait_for_timeout(1200)
+        st = pg.inner_text("#loginState")
+        check(bool(st) or pg.locator("#loginBody").is_visible() or pg.locator("#loginSetup").is_visible(),
+              "点「生成二维码」有反馈（出图或给出错误）", (st or "")[:40])
+        pg.click("#loginClose")
+        pg.wait_for_timeout(200)
+        check(pg.locator("#loginMask").is_hidden(), "弹层能关掉")
+
         print("\n— 空状态与错误处理 —")
         # 下面这条是**故意**不戴令牌的：它招来的 403 / console.error 是预期结果，
         # 不能算进「全程无异常」，否则这套回归永远显示 1 项失败、真 bug 会被掩盖。

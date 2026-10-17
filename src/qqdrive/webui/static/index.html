@@ -110,6 +110,23 @@
   .foot .rew img{width:155px;height:auto;border-radius:9px;display:block;background:#fff}
   .foot .rc{color:var(--dim2);font-size:11px;margin-top:7px}
   @media(max-width:640px){.foot .rew img{width:128px}}
+
+  /* 扫码登录弹层 */
+  .mask{position:fixed;inset:0;z-index:60;background:rgba(5,7,10,.62);backdrop-filter:blur(2px);
+        display:flex;align-items:center;justify-content:center;padding:20px}
+  .modal{background:var(--panel);border:1px solid var(--line);border-radius:13px;width:100%;max-width:560px;
+         box-shadow:0 22px 60px rgba(0,0,0,.55);overflow:hidden}
+  .mh{display:flex;align-items:center;gap:9px;padding:12px 15px;border-bottom:1px solid var(--line);font-weight:600;font-size:13px}
+  .mb{padding:15px}
+  .warnline{margin-top:11px;padding:9px 11px;border:1px solid rgba(242,181,68,.3);background:rgba(242,181,68,.07);
+            border-radius:9px;color:var(--warn);font-size:11.5px;line-height:1.75}
+  .warnline code{background:rgba(255,255,255,.07);padding:0 4px;border-radius:4px;font-size:11px}
+  .qrwrap{display:flex;gap:16px;align-items:center;margin-top:13px;flex-wrap:wrap}
+  .qrwrap img{width:180px;height:180px;background:#fff;border-radius:9px;display:block;image-rendering:pixelated}
+  .qside{flex:1;min-width:180px;font-size:12px;color:var(--dim);line-height:1.8}
+  .qstep{color:var(--txt);font-weight:600;font-size:13px;margin-bottom:6px}
+  .lstate{margin-top:10px;color:var(--dim2);font-size:12px;line-height:1.7;word-break:break-all}
+  .lstate.ok{color:var(--ok)} .lstate.bad{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -142,7 +159,10 @@
       <div class="pb" style="padding:0"><div id="rounds"><div class="empty">加载中…</div></div></div>
     </div>
     <div class="panel">
-      <div class="ph">发帖号<span class="tip">轮换 · 撞限流自动冷却</span></div>
+      <div class="ph">发帖号<span class="tip">轮换 · 撞限流自动冷却</span>
+        <span class="sp"></span>
+        <button class="sm primary" id="addAcct">+ 扫码登录新号</button>
+      </div>
       <div class="pb" id="accts"><div class="empty">加载中…</div></div>
     </div>
   </div>
@@ -246,6 +266,42 @@
   </footer>
 </div>
 
+<!-- 扫码登录新号 -->
+<div class="mask hide" id="loginMask">
+  <div class="modal">
+    <div class="mh">扫码登录新号
+      <span class="sp"></span>
+      <button class="sm" id="loginCancel">取消</button>
+      <button class="sm" id="loginClose">关闭</button>
+    </div>
+    <div class="mb">
+      <div class="row" id="loginSetup">
+        <label style="color:var(--dim);gap:6px">别名
+          <input id="loginLabel" placeholder="四号" style="width:110px">
+        </label>
+        <button class="primary" id="loginGo">生成二维码</button>
+      </div>
+      <div class="warnline">
+        ⚠️ 凭据管理器里只有 <code>qq-cli:token</code> <b>一个条目</b> —— 登录新号会覆盖
+        「上一次登录的那个号」的登录态。所以一个一个来：<b>登一个、导出一个</b>。
+        已经登记进号池的号不受影响（它们用的是各自导出的 token 文件）。
+      </div>
+      <div id="loginBody" class="hide">
+        <div class="qrwrap">
+          <img id="loginQr" alt="登录二维码">
+          <div class="qside">
+            <div id="loginStep" class="qstep">等扫码…</div>
+            <div class="qhint">用<b>要加的那个号</b>扫码（别扫错号）。扫完会自动继续：
+              导出 token → 登记进号池 → 下一轮投放自动启用。</div>
+            <div><a id="loginUri" href="#" target="_blank" rel="noopener">扫不动？点这里用授权链接</a></div>
+          </div>
+        </div>
+      </div>
+      <div id="loginState" class="lstate"></div>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -319,7 +375,11 @@ async function loadRounds() {
 
 async function loadAccounts() {
   const d = await api("/api/accounts");
-  if (!d.accounts.length) { $("#accts").innerHTML = '<div class="empty">没配发帖号（config/qq_accounts.json）</div>'; return; }
+  if (!d.accounts.length) {
+    $("#accts").innerHTML = '<div class="empty">还没有发帖号。<br>'
+      + '点右上角的「+ 扫码登录新号」，用要发帖的 QQ 扫码即可（约 30 秒）。</div>';
+    return;
+  }
   $("#accts").innerHTML = d.accounts.map(a => {
     let badge = '<span class="badge b-ok">可用</span>';
     if (!a.enabled) badge = '<span class="badge b-dim">已停用</span>';
@@ -334,6 +394,102 @@ async function loadAccounts() {
   }).join("") + `<div style="margin-top:10px;color:var(--dim2);font-size:11.5px">
       ${d.usable} 个可用 / 共 ${d.total} 个${d.phantom.length?` · 幽灵号：${esc(d.phantom.join("、"))}`:""}
     </div>`;
+}
+
+/* ---------- 扫码登录新号 ---------- */
+let loginTimer = null;
+
+function loginRender(d) {
+  // 二维码只在「还有效」时显示：扫完/取消/过期后服务端会把 qr 清空，
+  // 这里必须跟着把图撤掉 —— 否则页面上留着一张已经作废的码，人还会去扫。
+  if (d.qr) {
+    $("#loginBody").classList.remove("hide");
+    $("#loginQr").src = d.qr;
+  } else {
+    $("#loginBody").classList.add("hide");
+    $("#loginQr").removeAttribute("src");
+  }
+  if (d.uri) { $("#loginUri").href = d.uri; }
+  $("#loginStep").textContent = d.step || (d.phase === "success" ? "已完成" : "");
+  const st = $("#loginState");
+  if (d.phase === "success") { st.className = "lstate ok"; st.textContent = "✅ " + d.message; }
+  else if (d.phase === "error") { st.className = "lstate bad"; st.textContent = "✗ " + d.message; }
+  else if (d.phase === "cancelled") { st.className = "lstate"; st.textContent = d.message; }
+  else { st.className = "lstate"; st.textContent = d.running ? "二维码有效期约 10 分钟，扫完这里会自己跳。" : ""; }
+  if (d.running) { $("#loginSetup").classList.add("hide"); }
+}
+
+function loginPoll() {
+  clearInterval(loginTimer);
+  loginTimer = setInterval(async () => {
+    try {
+      const d = await api("/api/account/login");
+      loginRender(d);
+      if (!d.running) {
+        clearInterval(loginTimer); loginTimer = null;
+        if (d.phase === "success") {
+          toast("新号已加入轮换池", "good");
+          loadAccounts(); loadOverview();
+        }
+      }
+    } catch (e) {
+      clearInterval(loginTimer); loginTimer = null;
+      $("#loginState").className = "lstate bad";
+      $("#loginState").textContent = e.message;
+    }
+  }, 1500);
+}
+
+$("#addAcct").onclick = async () => {
+  $("#loginMask").classList.remove("hide");
+  $("#loginSetup").classList.remove("hide");
+  $("#loginBody").classList.add("hide");
+  $("#loginQr").removeAttribute("src");
+  $("#loginStep").textContent = "";
+  $("#loginState").className = "lstate";
+  $("#loginState").textContent = "";
+  $("#loginGo").disabled = false;
+  try {
+    const d = await api("/api/account/login");
+    if (!$("#loginLabel").value) $("#loginLabel").value = d.suggest || "";
+    loginRender(d);                                        // 上次的结果也照实显示
+    if (d.running) loginPoll();                            // 没结束就接着看
+  } catch (e) { /* 打不开接口就只留空弹层 */ }
+};
+
+$("#loginGo").onclick = async () => {
+  const label = ($("#loginLabel").value || "").trim();
+  if (!label) { toast("先给这个号起个名字，比如「四号」", "bad"); return; }
+  $("#loginGo").disabled = true;
+  try {
+    await api("/api/account/login", {method:"POST", body:{label}});
+    toast("二维码生成中…", "good");
+    $("#loginSetup").classList.add("hide");
+    $("#loginBody").classList.remove("hide");
+    loginPoll();
+  } catch (e) {
+    toast(e.message, "bad");
+    $("#loginGo").disabled = false;
+  }
+};
+
+$("#loginCancel").onclick = async () => {
+  try { await api("/api/account/login/cancel", {method:"POST", body:{}}); toast("已取消", "good"); }
+  catch (e) { toast(e.message, "bad"); }
+  await refresh();
+};
+
+$("#loginClose").onclick = () => {
+  $("#loginMask").classList.add("hide");
+  clearInterval(loginTimer); loginTimer = null;
+};
+
+async function refresh() {
+  try {
+    const d = await api("/api/account/login");
+    loginRender(d);
+    if (!d.running) { clearInterval(loginTimer); loginTimer = null; }
+  } catch (e) { /* 忽略 */ }
 }
 
 /* ---------- 跑一轮 ---------- */

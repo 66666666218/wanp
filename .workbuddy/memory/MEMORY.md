@@ -100,6 +100,16 @@
   ⚠️ 原图是整屏截图 1118×1524，按整图缩到 124px 时二维码只剩 ~50px **手机扫不动**；
   已裁到白色卡片 677×739，显示 155px 才可扫。
 - 静态资源走 `GET /static/<文件名>`：`os.path.basename` 先把 `../`/绝对路径压成末段，穿越返 404（有回归测试）—— 放跑一个就是 `.env` 被读走。
+- **加号入口（2026-10-17）**：「发帖号」面板右上角「+ 扫码登录新号」→ 登出二维码 → 扫码 →
+  自动导出 token 到 `~/.qqdrive/tokenN` + 登记进 `config/qq_accounts.json`（下一轮自动启用）。
+  官方 CLI 契约（实测）：`login --json` 已登录时会拒绝，**必须带 `--yes`**；
+  `data.qr_code` 是**裸 base64**（无 `data:` 前缀）、`verification_uri` 是兜底授权链接、
+  `expires_in_s=599`；`login poll-token --json` 阻塞最长 10 分钟。CLI stdout 夹日志行 ⇒
+  解析要**从最后一行能解析的 JSON 取**。
+  ⚠️ 实现必须放 `src/`（**exe 里没有 `tools/`**）：`webui/login.py` + `services/cred_export.py`
+  + `services/account_registry.py`；两个 tools 脚本退化成外壳。
+  ⚠️ 号池文件坏了抛 `AccountsFileError`（不是 `SystemExit`，那会连带弄死服务端线程）。
+  ⚠️ 取消/成功后**要把二维码从页面撤掉**，否则留着作废的码等人去扫。
 - ⚠️ 已修：日报 Tab 切走再切回归会重置成最新那份 ⇒ `loadReport()` 不传参时回落 `#repPick.value`。
 
 ## 环境 / 约定
