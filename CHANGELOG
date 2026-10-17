@@ -1,3 +1,15 @@
+- [2026-10-17 12:59] FIX: **首次建库的并发竞态（页面第一次打开就可能报错）**。
+  · 症状：运营台刚启动、第一次打开页面，某个面板报
+    `sqlite3.OperationalError: attempt to write a readonly database`；刷新一下又好了。
+    **看着像权限问题，其实不是。**
+  · 根因：`Store.__init__` 里 `PRAGMA journal_mode=WAL` 要把库从 rollback 日志切到 WAL，
+    需要短暂独占；与此同时另一个连接的 `executescript(SCHEMA)` 正在写，两者撞上就返回
+    SQLITE_READONLY。运营台**每个请求都新开一个 Store**，首屏几个面板又是并行拉的 ⇒ 必撞。
+    用源码压测：4 线程首建空库 **12/12 必现**；打包后的 exe 在空目录首次启动也稳定复现。
+  · 修：`Store` 加**进程内建库锁** `_INIT_LOCK` + `busy_timeout=10000` +
+    只对 readonly/locked/busy 重试 5 次（真坏了立刻抛，不吞异常）。
+    复查：12 轮 × 6 线程首建 **0 失败**；打包 exe 空目录启动连打 3 轮 ×8 个接口全 200、无 traceback。
+  · 回归测试 `test_concurrent_first_open_does_not_raise` 钉住（465 passed）。
 - [2026-10-17 12:50] FIX: **运营台真机点击测试 40 项全绿**（29 + 11），修掉 2 个问题。
   · 日报 Tab 切走再切回会被重置成最新那份（`auto:2026-10-16` 变回 `auto:2026-10-17`）。
     根因：`#tabs` 处理器里 `loadReport()` 不传参 ⇒ 永远"选最新"，用户刚翻的旧日报白翻。

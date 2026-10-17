@@ -179,3 +179,63 @@ def test_set_source_moves_channel_out_of_pool(env) -> None:
 def test_set_source_rejects_garbage(env) -> None:
     with pytest.raises(ValueError):
         D.set_source("G1", "whatever")
+
+
+def test_concurrent_first_open_does_not_raise(tmp_path) -> None:
+    """首次建库不许被并发打崩（2026-10-17 踩过）。
+
+    `PRAGMA journal_mode=WAL` 切日志模式要短暂独占，撞上另一个连接的
+    `executescript(SCHEMA)` 就会抛 `attempt to write a readonly database`
+    （看着像权限问题，其实是日志模式切换竞态）。实测 4 线程首建空库 12/12 必现。
+
+    运营台每个请求都新开一个 `Store`，首屏几个面板又是并行拉的 ——
+    不加锁就是"第一次打开页面报错、刷新一下又好了"。
+    """
+    import threading
+
+    db = tmp_path / "race.db"
+    errs: list[str] = []
+
+    def open_it() -> None:
+        try:
+            Store(str(db)).close()
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=open_it) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errs, errs
+
+
+def test_concurrent_first_open_does_not_raise(tmp_path) -> None:
+    """首次建库不许被并发打崩（2026-10-17 踩过）。
+
+    `PRAGMA journal_mode=WAL` 切日志模式要短暂独占，撞上另一个连接的
+    `executescript(SCHEMA)` 就会抛 `attempt to write a readonly database`
+    （看着像权限问题，其实是日志模式切换竞态）。实测 4 线程首建空库 12/12 必现。
+
+    运营台每个请求都新开一个 `Store`，首屏几个面板又是并行拉的 ——
+    不加锁就是"第一次打开页面报错、刷新一下又好了"。
+    """
+    import threading
+
+    db = tmp_path / "race.db"
+    errs: list[str] = []
+
+    def open_it() -> None:
+        try:
+            Store(str(db)).close()
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=open_it) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errs, errs

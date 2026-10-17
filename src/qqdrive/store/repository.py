@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from typing import Any, Iterator
@@ -185,17 +186,47 @@ def midnight(ts: int | None = None) -> int:
 class Store:
     """数据访问层。"""
 
+    #: 建库/迁移的**进程内**互斥锁。
+    #:
+    #: ⚠️ 不并发会真出问题（2026-10-17 实测，4 线程首建空库 12/12 必现）：
+    #: `PRAGMA journal_mode=WAL` 要把库从 rollback 日志切到 WAL，需要短暂独占；
+    #: 与此同时另一个连接正在跑 `executescript(SCHEMA)`，就会拿到
+    #: `sqlite3.OperationalError: attempt to write a readonly database`
+    #: —— **不是权限问题**，是日志模式切换与写事务撞在一起。
+    #: 运营台每个 HTTP 请求都会新开一个 `Store`，首屏几个面板又是并行拉的，
+    #: 于是"第一次打开页面就报错、刷新一下又好了"。
+    _INIT_LOCK = threading.Lock()
+
     def __init__(self, path: str) -> None:
         self.path = path
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self._conn = sqlite3.connect(path)
+        self._conn = sqlite3.connect(path, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(SCHEMA)
-        self._migrate()
-        self._conn.commit()
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        """建表 + 补列。加锁重试 —— 跨进程（计划任务 vs 运营台）也不会撞。"""
+        last: Exception | None = None
+        for attempt in range(5):
+            try:
+                with self._INIT_LOCK:
+                    self._conn.execute("PRAGMA busy_timeout=10000")
+                    self._conn.execute("PRAGMA journal_mode=WAL")
+                    self._conn.executescript(SCHEMA)
+                    self._migrate()
+                    self._conn.commit()
+                return
+            except sqlite3.OperationalError as exc:
+                # 只对"抢锁/日志模式"这类瞬时错误重试；真坏了要立刻抛出去
+                msg = str(exc).lower()
+                if not any(k in msg for k in ("readonly", "locked", "busy")):
+                    raise
+                last = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last is not None:
+            raise last
 
     #: 后加的列 (表, 列名, 列定义) —— SQLite 不会自动补，必须显式 ADD COLUMN
     _LATER_COLUMNS: tuple[tuple[str, str, str], ...] = (
