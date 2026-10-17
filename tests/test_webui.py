@@ -239,3 +239,23 @@ def test_concurrent_first_open_does_not_raise(tmp_path) -> None:
         t.join()
 
     assert not errs, errs
+
+
+def test_static_path_refuses_traversal() -> None:
+    """`/static/..%2f..%2f.env` 之类的穿越必须挡住。
+
+    打赏码是页面里唯一的外部文件，加静态路由时就顺手把这条钉死 ——
+    放跑一个就是 `.env`（含各盘 cookie / 发帖 token）被人读走。
+    """
+    from qqdrive.webui import server as S
+
+    base = S.D.static_dir().resolve()
+    for bad in ("../../.env", "..\\..\\.env", "/etc/passwd", "", ".env",
+                "sub/reward.jpg", "..././index.html"):
+        p = S._static_path(bad)
+        # 要么直接拒绝，要么被压成 static 目录里的文件名（`sub/reward.jpg`
+        # 就是后者：basename 后仍是 static 内的文件，越不出去就算安全）
+        assert p is None or p.resolve().parent == base, f"{bad!r} -> {p}"
+
+    assert S._static_path("index.html") is not None
+    assert S._static_path("reward.jpg") is not None, "打赏码没进 static/"

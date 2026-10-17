@@ -63,3 +63,45 @@ def test_compose_from_link_passes_intro():
     d = compose_from_link(link, style="guide", intro="来自库的简介")
     assert d.content.endswith("来自库的简介")
     assert "《某某》全集" in d.title
+
+
+# ---------- 「加群」引流行（PUBLISH_GROUP_INVITE，2026-10-17）----------
+
+def test_group_invite_is_its_own_paragraph_between_link_and_intro():
+    """引流行独立成段：链接行之后、简介之前，谁也不挤在一行里。"""
+    d = compose("兰香如故", "https://pan.quark.cn/s/abc", "8888", style="guide",
+                group_invite="更多资源 + 失效补链，加群：123456789",
+                intro="我们的简介")
+    lines = d.content.splitlines()
+    assert lines[-1] == "我们的简介"
+    link_i = next(i for i, x in enumerate(lines) if x.startswith("https://pan.quark.cn"))
+    g_i = next(i for i, x in enumerate(lines) if x.startswith("👥"))
+    assert link_i < g_i < len(lines) - 1
+    assert lines[g_i] == "👥 更多资源 + 失效补链，加群：123456789"
+    # 引流行前后都要有空行隔开（不然会跟链接/简介黏成一行）
+    assert lines[g_i - 1] == "" and lines[g_i + 1] == ""
+
+
+def test_group_invite_absent_leaves_content_untouched():
+    """不配就不许出现空行/👥 —— 默认行为必须逐字不变。"""
+    a = compose("测试", "https://pan.quark.cn/s/x", style="guide")
+    b = compose("测试", "https://pan.quark.cn/s/x", style="guide", group_invite="  ")
+    assert a.content == b.content
+    assert "👥" not in a.content
+    assert "\n\n" not in a.content
+
+
+def test_group_invite_does_not_need_intro():
+    d = compose("测试", "https://pan.quark.cn/s/x", style="guide",
+                group_invite="加群领全套 → https://qm.qq.com/q/abcd")
+    assert d.content.endswith("👥 加群领全套 → https://qm.qq.com/q/abcd")
+
+
+def test_group_invite_flows_from_env(monkeypatch):
+    monkeypatch.setenv("PUBLISH_GROUP_INVITE", "加群：987654321")
+    cfg = PublishConfig()
+    assert cfg.group_invite == "加群：987654321"
+
+
+def test_group_invite_defaults_to_empty():
+    assert PublishConfig().group_invite == ""

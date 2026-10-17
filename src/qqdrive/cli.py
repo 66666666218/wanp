@@ -230,7 +230,8 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
         ok = fail = 0
         for i, r in enumerate(pool, 1):
             draft = compose(r.name, r.share_url, r.passcode, style=style,
-                            specs=r.specs, status=r.status)
+                            specs=r.specs, status=r.status,
+                            group_invite=app.config.publish.group_invite)
             res = await app.publisher.publish(guild_id, channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:

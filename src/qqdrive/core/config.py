@@ -222,6 +222,19 @@ class PublishConfig:
     #: ⚠️ 这是**正文层**的简介；网盘资源**文件层**的「清别人引流 + 写我们简介」
     #: 由 `services/promo.py` + 各盘 `clean_and_intro` 在建链前处理（见差异分析文档）。
     intro: str = field(default_factory=lambda: _env_str("PUBLISH_INTRO", ""))
+    #: 帖子正文里的「加群」引流行，**原样输出**（空 = 不加）。
+    #:
+    #: 需求（2026-10-17）：把频道流量导进 QQ 群，群公告/群文件里再放网盘链接。
+    #: 值就直接写成给人看的那句话，例如：
+    #:     PUBLISH_GROUP_INVITE=更多资源 + 失效补链，加群：123456789
+    #:     PUBLISH_GROUP_INVITE=加群领全套 → https://qm.qq.com/q/xxxxxxxx
+    #: 生成时会自动在前面加一个 👥 并**独立成段**，与分享链、简介都不会挤在一行。
+    #:
+    #: ⚠️ 口径提醒：**网盘链仍留在帖子里**（直接可转存转化最好，也避免"只给群
+    #: 不给链"被当成纯广告）。想做成"必须先加群才给链"，得把帖子的分享链换成
+    #: 群邀请链 —— 那是另一套玩法，见 `docs/` 说明，别只改这一项。
+    group_invite: str = field(
+        default_factory=lambda: _env_str("PUBLISH_GROUP_INVITE", ""))
     #: Layer 2（网盘文件层）清理守卫：True（默认）= **只记录、不执行**任何删除/复制。
     #:
     #: 需求方口径（2026-10-14）：发出去的资源要**清掉别人留在里面的引流文件**、

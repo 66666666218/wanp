@@ -83,6 +83,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   rate_backoff_max: float = RATE_BACKOFF_MAX,
                   max_rate_hits: int = MAX_RATE_HITS,
                   source: Any = None, intro: str = "",
+                  group_invite: str = "",
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
 
@@ -141,7 +142,8 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         while got < per and pi < len(pool):
             r = pool[pi]
             draft = compose(r.name, r.share_url, r.passcode, style=style,
-                            specs=r.specs, status=r.status, intro=intro)
+                            specs=r.specs, status=r.status, intro=intro,
+                            group_invite=group_invite)
             res = await app.publisher.publish(t.guild_id, t.channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:

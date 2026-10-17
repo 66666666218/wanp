@@ -154,6 +154,15 @@ def main() -> int:
         if SHOT:
             pg.screenshot(path=f"{SHOT}-4-跑一轮.png", full_page=False)
 
+        print("\n— 页脚：作者联系方式 + 打赏码 —")
+        check(pg.locator(".foot").count() == 1, "页脚存在")
+        check("zhou031208n" in pg.locator(".foot").inner_text(), "作者号可见",
+              pg.locator(".foot b").first.inner_text() if pg.locator(".foot b").count() else "空")
+        nw = pg.locator(".foot img").evaluate("e => e.naturalWidth")
+        check(nw and nw > 200, "打赏码图片加载成功", f"naturalWidth={nw}")
+        box = pg.locator(".foot img").bounding_box()
+        check(box and box["width"] >= 120, "打赏码够大（能扫）", f"{round(box['width']) if box else 0}px")
+
         print("\n— 空状态与错误处理 —")
         # 下面这条是**故意**不戴令牌的：它招来的 403 / console.error 是预期结果，
         # 不能算进「全程无异常」，否则这套回归永远显示 1 项失败、真 bug 会被掩盖。

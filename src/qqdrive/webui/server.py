@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import os
 import secrets
 import socket
@@ -76,6 +77,21 @@ def _as_int(v: Any, default: int = 0) -> int:
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+def _static_path(name: str) -> "Path | None":
+    """`/static/<name>` → 磁盘路径；不合法/不存在返回 None。
+
+    ⚠️ 必须先 `basename`：否则 `GET /static/../../.env`
+    就能把配置（含各盘 cookie/token）读走。也顺带挡掉子目录与隐藏文件。
+    """
+    from pathlib import Path
+
+    safe = os.path.basename(name or "")
+    if not safe or safe.startswith("."):
+        return None
+    p: Path = D.static_dir() / safe
+    return p if p.is_file() else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -152,6 +168,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._index()
             if u.path == "/favicon.ico":
                 return self._send(b"", 204, "image/x-icon")
+            if u.path.startswith("/static/"):
+                return self._static_file(u.path[len("/static/"):])
             if u.path == "/api/health":
                 return self._json({"ok": True, "token_required": True,
                                    "root": str(D.app_root()), "notes": _NOTES})
@@ -224,6 +242,17 @@ class Handler(BaseHTTPRequestHandler):
         html = html.replace("__CSRF_TOKEN__", _TOKEN)
         return self._send(html.encode("utf-8"), 200, "text/html; charset=utf-8")
 
+    def _static_file(self, name: str) -> None:
+        """静态资源（目前只有页脚的打赏码图）。"""
+        p = _static_path(name)
+        if p is None:
+            return self._err("没有这个文件", 404)
+        ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        try:
+            return self._send(p.read_bytes(), 200, ctype)
+        except Exception:  # noqa: BLE001
+            return self._err("读不到这个文件", 500)
+
 
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -256,6 +285,10 @@ def serve(*, host: str = "127.0.0.1", port: int = 8765,
     _say(f"  数据目录：{D.app_root()}")
     _say(f"  打开这个地址：{url}")
     _say("  关掉这个窗口 = 停止服务")
+    _say("")
+    _say("  作者：zhou031208n（微信 / QQ 同号）")
+    _say("  装不上、跑不通、想加功能，直接找作者。")
+    _say("  用得顺手可以打赏一杯咖啡（页面最下方有码）—— 纯自愿，不影响功能。")
     _say("=" * 56)
 
     if open_browser:

@@ -350,6 +350,7 @@ class DailyRunner:
                               style=self._style, pan=self._pan,
                               dry_run=self._dry, log=self._log,
                               intro=self._app.config.publish.intro,
+                              group_invite=self._app.config.publish.group_invite,
                               own_dir=self._cfg.own_dir,
                               own_exclude=self._cfg.own_exclude,
                               max_rate_hits=self._app.config.publish.max_rate_hits,

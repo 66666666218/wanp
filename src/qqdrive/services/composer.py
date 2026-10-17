@@ -114,7 +114,7 @@ KNOWN_PAN_HOSTS = (
 def compose(resource_name: str, share_url: str, passcode: str = "", *,
             style: str = "guide", specs: tuple[str, ...] = (),
             category: str = "", status: str = "", extra_line: str = "",
-            intro: str = "") -> Draft:
+            intro: str = "", group_invite: str = "") -> Draft:
     """生成一条帖子草稿。
 
     Args:
@@ -133,6 +133,9 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
             **从源帖带过来**，不自己编。实测这是第二常见的标题要素
             （23 个作者、83 条帖子在用 `[资源名] + [状态]`）。
         extra_line: 附加说明行。
+        group_invite: 「加群」引流行（群号或群邀请链接），**原样输出**、独立成段。
+            与 `intro` 分开两个参数是刻意的：简介是需求方要的内容，
+            这条是我们自己的引流，要能单独开关。
     """
     name = (resource_name or "").strip() or "资源"
     notes: list[str] = []
@@ -164,6 +167,11 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
     body_parts.append(link_line)
     if extra_line:
         body_parts.append(extra_line)
+    if group_invite.strip():
+        # 引流行：独立成段、放在分享链之后、简介之前 ——
+        # 读者看完"去哪拿"立刻看到"想长期拿就进群"，转化路径最短。
+        body_parts.append("")
+        body_parts.append(f"👥 {group_invite.strip()}")
     if intro:
         # 我们的简介：与资源信息空行隔开、独立成段，绝不掺在链接行里
         body_parts.append("")
