@@ -43,17 +43,33 @@ redian 原来的做法是**把简介文件 id 并进 `file_ids`**（分享清单
 
 from __future__ import annotations
 
+import os
 import sys
-from contextlib import contextmanager
-
-from qqdrive.core.config import _env_str
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-#: redian 项目根（同机）
-REDIAN_ROOT = Path("D:/code/redian")
+from qqdrive.core.config import _env_str
+
+#: redian 项目根（同机）的**默认值**。
+#:
+#: ⚠️ 别在这里写死就完事：`D:/code/redian` 只在开发机上成立，
+#: 换一台机器（或用绿色版 exe）必然读不到凭据 —— 那是「网盘层突然全不可用」
+#: 最常见的原因。用环境变量 `REDIAN_ROOT` 覆盖，别改代码。
+DEFAULT_REDIAN_ROOT = Path("D:/code/redian")
+
+
+def redian_root() -> Path:
+    """当前生效的 redian 根目录（`REDIAN_ROOT` 环境变量优先）。"""
+    raw = (os.environ.get("REDIAN_ROOT") or "").strip()
+    return Path(raw) if raw else DEFAULT_REDIAN_ROOT
+
+
+#: 向后兼容：老代码/文档里用到这个名字时仍能取到**默认值**。
+#: 新代码一律用 `redian_root()`（常量在 import 时就定死了，改了环境变量也不生效）。
+REDIAN_ROOT = DEFAULT_REDIAN_ROOT
 
 #: 列出全部文件的缓存时长（秒）—— 目录结构不会频繁变
 _CACHE_TTL = 300
@@ -79,8 +95,8 @@ def _inject_redian_env() -> None:
     于是 `_credentials()` 连不上库（实测报 `Can't connect to MySQL server on 'mysql'`）。
     已有环境变量不覆盖。
     """
-    import os
-    env_path = REDIAN_ROOT / ".env"
+    root = redian_root()
+    env_path = root / ".env"
     if not env_path.exists():
         return
     for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -95,7 +111,7 @@ def _inject_redian_env() -> None:
         #    否则会落到 settings 的默认值（MySQL @ mysql:3306），连不上（实测报
         #    `Can't connect to MySQL server on 'mysql'` / `no such table: users`）。
         if k == "DATABASE_URL" and "sqlite:///./" in v:
-            v = v.replace("sqlite:///./", f"sqlite:///{REDIAN_ROOT.as_posix()}/")
+            v = v.replace("sqlite:///./", f"sqlite:///{root.as_posix()}/")
         if k and k not in os.environ:
             os.environ[k] = v
 
@@ -105,11 +121,13 @@ def _load() -> Any:
     global _xt, _load_error
     if _xt is not None:
         return _xt
-    if not REDIAN_ROOT.exists():
-        _load_error = f"redian 项目不在 {REDIAN_ROOT}"
+    root = redian_root()
+    if not root.exists():
+        _load_error = (f"redian 项目不在 {root} —— 迅雷/百度凭据是从它那里读的；"
+                       f"换机器请设环境变量 REDIAN_ROOT 指向那份项目")
         raise XunleiUnavailable(_load_error)
     _inject_redian_env()
-    p = str(REDIAN_ROOT)
+    p = str(root)
     if p not in sys.path:
         sys.path.insert(0, p)
     # ⚠️ **必须临时切到 redian 目录再导入**：它的 pydantic 设置按 CWD 找 `.env`，

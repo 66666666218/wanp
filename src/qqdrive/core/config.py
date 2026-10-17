@@ -6,17 +6,50 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 # MCP 网关端点（腾讯频道官方 CLI 底层使用的接口）
 DEFAULT_MCP_ENDPOINT = "https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp"
 
-# Windows 上 npm 全局安装的 CLI 二进制（实测路径结构）
-_WIN_BIN_CANDIDATES = (
-    Path("D:/nodejs/node_global/node_modules/tencent-channel-cli/node_modules/")
-    / "tencent-channel-cli-win32-x64/bin/tencent-channel-cli.exe",
+# npm 全局安装后的相对路径（实测结构，npm 前缀之下）
+_NPM_CLI_REL = Path(
+    "node_modules/tencent-channel-cli/node_modules/"
+    "tencent-channel-cli-win32-x64/bin/tencent-channel-cli.exe"
 )
+
+
+def _npm_prefixes() -> tuple[Path, ...]:
+    """常见的 npm 全局前缀。
+
+    ⚠️ 换机器时**不要改代码**：优先设环境变量 `CLI_BIN`（见 `ChannelConfig.cli_bin`），
+    其次这里自动探测；探测不到再退回 PATH（`shutil.which`）。
+    旧实现只写死 `D:/nodejs/node_global` ⇒ 新电脑上必然找不到。
+    """
+    out: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        out.append(Path(appdata) / "npm")
+    node = shutil.which("node")
+    if node:
+        # <node>/node.exe 的兄弟目录里常见 node_global（nvm/便携版布局）
+        base = Path(node).parent
+        out.extend((base / "node_global", base / "node_modules"))
+    pf = os.environ.get("ProgramFiles", "C:/Program Files")
+    out.append(Path(pf) / "nodejs" / "node_global")
+    # 开发机遗留布局放最后，只当兜底
+    out.append(Path("D:/nodejs/node_global"))
+    return tuple(out)
+
+
+def _win_bin_candidates() -> tuple[Path, ...]:
+    """Windows 上 `tencent-channel-cli` 平台二进制的候选路径。"""
+    return tuple(p / _NPM_CLI_REL for p in _npm_prefixes())
+
+
+# 兼容旧引用（值为默认开发机布局；解析请走 `_win_bin_candidates()`）
+_WIN_BIN_CANDIDATES = (Path("D:/nodejs/node_global") / _NPM_CLI_REL,)
 
 
 def _env_str(name: str, default: str = "") -> str:
@@ -135,13 +168,19 @@ class ChannelConfig:
     def resolve_cli_bin(self) -> str:
         """解析 CLI 可执行文件路径。
 
-        Windows 上直接指向平台二进制，避免 .cmd/.ps1 在无交互环境下卡死。
+        顺序：环境变量 `CLI_BIN` → npm 全局目录探测 → PATH 查找。
+        Windows 上优先用平台 `.exe`，避免 `.cmd`/`.ps1` 在无交互环境下卡死。
         """
         if self.cli_bin:
             return self.cli_bin
-        for cand in _WIN_BIN_CANDIDATES:
+        for cand in _win_bin_candidates():
             if cand.exists():
                 return str(cand)
+        # PATH 兜底：Windows 上只认 .exe（.cmd 在 subprocess 里可能等输入）
+        for name in ("tencent-channel-cli.exe", "tencent-channel-cli"):
+            found = shutil.which(name)
+            if found:
+                return found
         return "tencent-channel-cli"
 
 

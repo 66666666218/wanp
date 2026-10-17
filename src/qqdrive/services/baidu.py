@@ -31,8 +31,8 @@ from typing import Any
 
 import httpx
 
-#: redian 项目根（同机）
-REDIAN_ROOT = Path("D:/code/redian")
+#: ⚠️ redian 根目录**不再在本模块写死** —— 统一走
+#: `qqdrive.services.xunlei.redian_root()`（支持 `REDIAN_ROOT` 环境变量覆盖）。
 
 _PAN_API = "https://pan.baidu.com"
 #: 分片上传走 PCS（**另一个域名**）
@@ -59,12 +59,14 @@ class BaiduAuthError(BaiduError):
 
 def _load_client_class() -> Any:
     """导入 redian 的 `BaiduPanClient`（失败时给出可诊断的原因）。"""
-    from qqdrive.services.xunlei import _inject_redian_env, REDIAN_ROOT  # 复用注入逻辑
-
-    if not REDIAN_ROOT.exists():
-        raise BaiduUnavailable(f"redian 项目不在 {REDIAN_ROOT}")
+    from qqdrive.services.xunlei import _inject_redian_env, redian_root  # 复用注入逻辑
+    root = redian_root()
+    if not root.exists():
+        raise BaiduUnavailable(
+            f"redian 项目不在 {root} —— 百度凭据是从它那里读的；"
+            f"换机器请设环境变量 REDIAN_ROOT 指向那份项目")
     _inject_redian_env()
-    p = str(REDIAN_ROOT)
+    p = str(root)
     if p not in sys.path:
         sys.path.insert(0, p)
     try:

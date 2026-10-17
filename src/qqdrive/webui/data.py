@@ -96,12 +96,41 @@ def _log_path() -> Path:
     return Path(load_config().daily.report_dir) / "run.log"
 
 
+#: 首次运行要铺出去的配置模板。
+#:
+#: ⚠️ **只铺 `accounts.json`（网盘凭据）**：没有它网盘层一个凭据都没有，
+#: 而用户不知道字段叫什么、cookie 从哪抄 —— 属于"必填但无从下手"。
+#: `qq_accounts.json`（发帖号池）**故意不铺**：铺了会出现几个 token 文件
+#: 不存在的"幽灵号"（界面上一排红的），而加号已经有「扫码登录」自动登记，
+#: 手填那份文件是没人需要的路。
+_BOOTSTRAP_TEMPLATES = ("accounts.example.json",)
+
+
+def _config_templates() -> Path | None:
+    """`config/*.example.json` 所在目录（打包后在 `_MEIPASS/config-tpl`）。
+
+    只带 **example**，绝不带真配置 —— 真配置里有 cookie / token 路径。
+    """
+    import sys
+
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        p = Path(base) / "config-tpl"
+    else:
+        p = app_root() / "config"
+    return p if p.is_dir() else None
+
+
 def bootstrap() -> list[str]:
     """首次运行自举：把随包带的模板放到 exe 同级目录，返回提示语。
 
     为什么需要：绿色版 exe 丢在一个空文件夹里双击时，没有 `.env` 就没有
     数据库路径和发帖配置，界面上会一片零 —— 那不是"没数据"，是"没配置"，
     必须说清楚，否则用户只会觉得软件坏了。
+
+    `config/*.example.json` 同样要铺出去：**没有 `accounts.json` 时网盘层根本
+    没凭据可用**，而用户不知道字段叫什么、cookie 从哪儿抄 —— 那是最费口舌的
+    一类"报错"（其实不是报错）。
     """
     notes: list[str] = []
     root = app_root()
@@ -125,6 +154,19 @@ def bootstrap() -> list[str]:
             (root / d).mkdir(parents=True, exist_ok=True)
         except Exception:  # noqa: BLE001
             pass
+
+    src = _config_templates()
+    if src is not None:
+        for name in _BOOTSTRAP_TEMPLATES:
+            tpl = src / name
+            target = root / "config" / name.replace(".example.json", ".json")
+            if not tpl.is_file() or target.exists():
+                continue
+            try:
+                target.write_text(tpl.read_text(encoding="utf-8"), encoding="utf-8")
+                notes.append(f"已生成配置模板 {target.name}（字段说明就在里面）")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"生成 {target.name} 失败：{exc}")
     return notes
 
 

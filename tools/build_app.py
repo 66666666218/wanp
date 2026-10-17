@@ -50,6 +50,9 @@ def main() -> int:
         "--add-data", f"{ROOT / 'src' / 'qqdrive' / 'webui' / 'static'}{sep}qqdrive/webui/static",
         # 配置模板（首次运行自举用）
         "--add-data", f"{ROOT / '.env.example'}{sep}.",
+        # ⚠️ **只带 example**：真配置里有 cookie / token 路径，绝不能进 exe。
+        #    目标目录叫 config-tpl，避免与用户现场的 config/ 混淆。
+        "--add-data", f"{ROOT / 'config' / 'accounts.example.json'}{sep}config-tpl",
         # 明显用不到的大件，排掉能省十几 MB
         "--exclude-module", "tkinter",
         "--exclude-module", "unittest",

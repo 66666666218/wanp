@@ -1,3 +1,26 @@
+- [2026-10-17 13:56] FIX: **可移植性审查 —— 换一台干净电脑会挂的三处硬伤**（为"按新电脑环境打包"扫出来的）。
+  · **`requests` 没写进 `pyproject.toml`**：百度/迅雷盘直连那几处是**函数内** `import requests`
+    （`services/baidu.py`、`services/xunlei.py` 共 4 处），装包时完全发现不了 ——
+    干净虚拟环境装完 pip 依赖，一跑网盘层就 `ModuleNotFoundError`。已补 `requests>=2.31`。
+  · **redian 根目录写死 `D:/code/redian`**：迅雷/百度的凭据是从 redian 那个项目读的，
+    换机器必然读不到 ⇒ 症状是"网盘层突然全不可用"，看着像网盘塌了。
+    改成 `redian_root()`（**函数**，不是常量 —— 常量在 import 时就定死了，`.env` 后读无效），
+    支持环境变量 `REDIAN_ROOT` 覆盖；空值当"没改"（`Path("")` 是 `.`，
+    会让 `exists()` 恒真、拿 CWD 当项目去 `sys.path.insert`，报错反而更难懂）。
+    `.env.example` 补上这一键。老名字 `REDIAN_ROOT` 常量保留为默认值（向后兼容）。
+  · **CLI 二进制只认 `D:/nodejs/...`**：新电脑上找不到 ⇒ 与"没登录"同形。
+    改成「`CLI_BIN` 环境变量 → npm 全局前缀探测（`%APPDATA%/npm`、node 同级 `node_global`、
+    `Program Files/nodejs/node_global`、开发机旧布局）→ PATH（`shutil.which`）→ 裸名字」。
+  · **顺带修掉自己引入的崩溃**：`redian_root()` 一开始用了 `os.environ` 但模块级没 `import os`
+    （只在 `_inject_redian_env` 内部有局部 `import`）⇒ 调用即 `NameError`。
+    现在导入块一并整理成标准顺序。
+  · **绿色版首次运行会铺配置模板**：新电脑只有 exe、没有 `config/accounts.json` 时，
+    网盘层一个凭据都没有，而用户不知道字段叫什么、cookie 从哪抄。现在 `_MEIPASS/config-tpl`
+    里带 `accounts.example.json`（**只带 example，真配置绝不进 exe**），
+    首启复制成 `config/accounts.json` 并提示。
+    ⚠️ `qq_accounts.json` **故意不铺**：铺了会造出几个 token 文件不存在的"幽灵号"（界面一排红的），
+    而加号已有「扫码登录新号」自动登记。
+  · 验证：**496 passed**（新增 12 项 `tests/test_portability.py`，专钉这几条回归线）。
 - [2026-10-17 13:29] FEAT: **运营台里能扫码登录新号了**（原来是「没有入口」，只能手工跑三条命令）。
   · 「发帖号」面板右上角新按钮「+ 扫码登录新号」→ 弹层出二维码 → 手机扫码 →
     自动**导出 token 到 `~/.qqdrive/tokenN`** → **登记进 `config/qq_accounts.json`** →
