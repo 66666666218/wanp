@@ -76,10 +76,16 @@ def build_app(config: AppConfig | None = None, *,
     #    而护栏只认前两条 —— 于是新加入的频道第一帖必被自家护栏挡回，
     #    "每天发新的频道"对真正的新频道从未生效（实测 18 个频道 / 130 个版块卡住）。
     #
+    # ⚠️ 第三条用 `pool_channel_ids()` 而不是 `joined_guild_ids()`：
+    #    后者是"任一账号在里面"的**事实**，前者才排掉 `join_source='sync'`
+    #    那批 —— 多号之后云端列表里混着各账号的个人订阅（相亲交友群/编程技术群），
+    #    那些从来没走过我方加入动作，不该算"加入即授权"
+    #    （2026-10-17：今天 2 条 `当前暂无权限` 黑名单全是这么来的）。
+    #
     # ⚠️ 护栏本身**仍然 fail-closed**：三个来源都空时拒绝一切。
     allowed = cfg.publish.allowed_set | store.allowed_guild_ids()
     if cfg.publish.trust_joined:
-        allowed |= store.joined_guild_ids()
+        allowed |= store.pool_channel_ids()
     # ⚠️ `count_used` 必须查库：进程内计数一退就清零，
     #    那样 `PUBLISH_DAILY_LIMIT` 只是"每轮上限"，
     #    一天跑 N 轮就会被静默放大 N 倍。

@@ -157,6 +157,20 @@ CREATE TABLE IF NOT EXISTS collect_run (
 );
 """
 
+#: `channel.join_source` 的取值 —— 「已加入」这个状态是**怎么来的**。
+#:
+#: 为什么必须记：`sync_joined()` 是把云端「我加入的频道」当真相拉回来的，
+#: 而多号之后**每个号的列表都不一样**（里面混着用户自己的个人订阅：
+#: 相亲交友群、编程技术群……）。那些频道我们**从没主动加过**，却被并进了
+#: 投放池，于是拿一个名额去换一次 `当前暂无权限`（2026-10-17 实测两条）。
+#:
+#: 三档语义：
+#:   · `SELF` —— 我方 `join-guild` 成功（prospector 纳新 / tools/join_pool.py）
+#:   · `SYNC` —— 只是**在某个号的云端列表里看到**，没走我方加入动作
+#:   · `""`   —— 本列上线前的历史数据，**视同可信**（不静默缩小现有池子）
+JOIN_SOURCE_SELF = "self"
+JOIN_SOURCE_SYNC = "sync"
+
 
 def midnight(ts: int | None = None) -> int:
     """某个时刻所在**当地日**的零点（"今天已发几条"要按本机日界算）。
@@ -189,6 +203,9 @@ class Store:
         ("channel", "join_error", "TEXT NOT NULL DEFAULT ''"),
         #: 加入时刻 —— 「每天最多加几个」的唯一依据（见 joined_today）
         ("channel", "joined_at", "INTEGER NOT NULL DEFAULT 0"),
+        #: 「已加入」的**来源** —— 决定它算不算投放目标（见 `join_source`）。
+        #: 空串 = 本列上线前就已在池里的历史数据，**视同可信**（不静默改变现有池子）。
+        ("channel", "join_source", "TEXT NOT NULL DEFAULT ''"),
         #: 「同名异写」判重键 —— 同一个资源换了个前缀（编号/日期/版本）就是另一个
         #: `resource_key`，只按它判会**各发一次**。见 services/dedupe.py。
         ("publish_record", "dedupe_key", "TEXT NOT NULL DEFAULT ''"),
@@ -226,7 +243,7 @@ class Store:
 
     # --- channel ---
 
-    def upsert_channel(self, ch: Channel) -> None:
+    def upsert_channel(self, ch: Channel, *, join_source: str = "") -> None:
         """写入/更新频道。
 
         ⚠️ **`joined` 只升不降**。实测踩过：`discover()` 会把搜索结果逐个 upsert，
@@ -234,44 +251,79 @@ class Store:
         改回了"没加入"**（实测 29 → 23），后面"采集新频道 / 挑投放目标"全都
         看不见它们。
         **只看到过 ≠ 没加入**。要真正摘掉，走 `reconcile_joined()`（以云端列表为准）。
+
+        Args:
+            join_source: 这次 upsert 顺带把频道标成"已加入"时，**顺带记下来源**。
+                `sync_joined()` 传 `JOIN_SOURCE_SYNC` —— 因为云端列表是先 upsert
+                再 reconcile 的，0→1 这个瞬间发生在**这里**，reconcile 看不到。
+                ⚠️ 只在**本来没加入 → 现在加入**时生效：已经在池里的频道不会被
+                改标签（否则 `self` 会被下一次同步降级成 `sync`，从池子里消失）。
         """
+        stamp = int(ch.joined) == 1 and bool(join_source)
         with self.tx() as c:
             c.execute(
                 """INSERT INTO channel (guild_id,name,profile,member_count,guild_number,
                                         share_url,joined,enabled,last_collected_at,created_at,
-                                        join_error)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                                        join_error,join_source)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(guild_id) DO UPDATE SET
                      name=excluded.name, profile=excluded.profile,
                      member_count=excluded.member_count, guild_number=excluded.guild_number,
                      share_url=excluded.share_url,
-                     joined=CASE WHEN excluded.joined=1 THEN 1 ELSE channel.joined END""",
+                     joined=CASE WHEN excluded.joined=1 THEN 1 ELSE channel.joined END,
+                     join_source=CASE WHEN channel.joined=1 THEN channel.join_source
+                                      WHEN excluded.joined=1 AND excluded.join_source<>''
+                                      THEN excluded.join_source
+                                      ELSE channel.join_source END""",
                 (ch.guild_id, ch.name, ch.profile, ch.member_count, ch.guild_number,
                  ch.share_url, int(ch.joined), int(ch.enabled), ch.last_collected_at,
-                 ch.created_at, ch.join_error),
+                 ch.created_at, ch.join_error, join_source if stamp else ""),
             )
 
-    def reconcile_joined(self, joined_ids: set[str]) -> int:
+    def reconcile_joined(self, joined_ids: set[str], *, demote: bool = True,
+                         source: str = JOIN_SOURCE_SYNC) -> int:
         """以「我加入的频道」云端列表为准，双向校正 `joined`。
 
         返回被改成 0 的频道数（= 我们已经不在里面的）。
+
+        Args:
+            demote: 是否允许做"减"。调用方在**列表不完整**时必须传 False ——
+                半个答案只加不减（详见 `Prospector.sync_joined`）。
+
         ⚠️ 这是**唯一**能把 `joined` 降回 0 的地方 —— 别的路径只升不降，
         因为"没在搜索结果里看到"不等于"退出了"。
+
+        ⚠️ **`joined_ids` 必须是"所有号"的并集**，不能是某一个号的列表。
+        多号之后每个号的列表各不相同（还混着各自的历史个人订阅），
+        拿单号视角做双向校正会把**别的号能发的频道**判成"已退出"
+        （2026-10-17 实测：65→66→85→86 来回荡）。见 `Prospector.sync_joined`。
+
+        ⚠️ **空集合不许校正**：所有号都拉取失败时并集是空的，
+        照做会把整个池子一次清空（fail-open 到了最坏的方向）。调用方必须先判空。
         """
+        if not joined_ids:
+            return 0
         cur = self._conn.execute("SELECT guild_id FROM channel WHERE joined=1")
         have = {str(r[0]) for r in cur}
-        gone = have - joined_ids
+        gone = (have - joined_ids) if demote else set()
+        now = int(time.time())
         with self.tx() as c:
             for gid in joined_ids:
-                # ⚠️ 判据必须是**旧的 `joined` 值**（SQLite 的 UPDATE 表达式取的是改前那行），
-                #    不能用 `joined_at>0` —— 实测踩过：加这一列时所有老频道都是
-                #    `joined_at=0`，于是它们被**一次性盖成"今天加入"**，
-                #    「今日已加入 47/10」直接把当天额度吃光，入群阶段整个跳过。
+                # ⚠️ 判据必须是**旧的 `joined` 值**（SQLite 的 UPDATE 表达式取的是改前那行）。
+                # ⚠️ `joined_at` 的 `OR joined_at>0` 分支是**额度保护**，不能删：
+                #    多号下这里会来回改写 joined（降级 → 下一轮又被别的号并回来），
+                #    少了它每次并回来都会被记成"今天加入的"，
+                #    直接把 `今日已加入 X/10` 的入群额度吃光。
+                # ⚠️ `join_source` 只在 **0→1 那一刻**定型：已经在池里的频道
+                #    不能被"同步发现"这个动作重新贴标签（那会把 SELF 降级成 SYNC，
+                #    下一轮它就从投放池里消失了）。
                 c.execute(
                     """UPDATE channel
                           SET joined=1,
-                              joined_at=CASE WHEN joined=1 THEN joined_at ELSE ? END
-                        WHERE guild_id=?""", (int(time.time()), gid))
+                              joined_at=CASE WHEN joined=1 OR joined_at>0
+                                             THEN joined_at ELSE ? END,
+                              join_source=CASE WHEN joined=1 THEN join_source ELSE ? END
+                        WHERE guild_id=?""", (now, source, gid))
             for gid in gone:
                 c.execute("UPDATE channel SET joined=0 WHERE guild_id=?", (gid,))
         return len(gone)
@@ -300,22 +352,43 @@ class Store:
             c.execute("UPDATE channel SET last_collected_at=? WHERE guild_id=?",
                       (ts or int(time.time()), guild_id))
 
-    def mark_joined(self, guild_id: str, ts: int | None = None) -> None:
+    def mark_joined(self, guild_id: str, ts: int | None = None, *,
+                    source: str = JOIN_SOURCE_SELF) -> None:
         """标记"我们加入了它"并记下**时刻**。
 
         ⚠️ `joined_at` 是「每天最多加几个」这条上限的**唯一依据**（见 `joined_today`）。
         原先那条上限只作用在单轮里；改成一天跑几轮之后，它会被**静默放大几倍**
         （2 轮 × 10 = 20，4 轮 × 10 = 40）。
         ⚠️ 只在**从未加入 → 已加入**时写 `joined_at`，重复写会把"今天"越推越远。
+
+        ⚠️ `source` 默认 `self`（我方 `join-guild` 成功）—— 凡是真的走了加入动作的
+        路径**都**要调到本方法，否则下一轮 `reconcile_joined` 会把它判成 `sync`
+        （= 仅"在某个号的列表里看到"），然后它就从投放池里消失了。
+        `tools/join_pool.py` 就是踩这个坑的临界点，已同步改。
         """
         with self.tx() as c:
             c.execute(
                 """UPDATE channel
                       SET joined=1, join_error='',
                           joined_at=CASE WHEN joined=1 AND joined_at>0
-                                         THEN joined_at ELSE ? END
+                                         THEN joined_at ELSE ? END,
+                          join_source=CASE WHEN ?='self' THEN ?
+                                           WHEN join_source='' THEN ?
+                                           ELSE join_source END
                     WHERE guild_id=?""",
-                (ts or int(time.time()), guild_id))
+                (ts or int(time.time()), source, source, source, guild_id))
+
+    def set_join_source(self, guild_id: str, source: str) -> bool:
+        """改判某个频道的来源（运维用：把"其实不该投放"的频道降级）。
+
+        ⚠️ 这是**人工判定**的入口，只改标签、不动 `joined` —— 降成 `sync` 之后
+        `joined_guild_ids()` 与 `pool_channel_ids()` 都不再放行它。
+        返回是否真的改到了行（不存在的频道返回 False）。
+        """
+        with self.tx() as c:
+            cur = c.execute("UPDATE channel SET join_source=? WHERE guild_id=?",
+                            ((source or "")[:16], guild_id))
+        return cur.rowcount > 0
 
     def joined_today(self, ts: int | None = None) -> int:
         """**今天**加入了几个频道（跨进程有效 —— 这是日上限的意义所在）。"""
@@ -684,7 +757,7 @@ class Store:
         return {str(r[0]) for r in rows}
 
     def joined_guild_ids(self) -> set[str]:
-        """我们**当前已加入**的频道 —— 发布护栏的第三个来源。
+        """我们**当前已加入**的频道 —— 任一账号在里面的都算。
 
         ⚠️ 这份数据必须由 `reconcile_joined()` 与云端对账（见 `Prospector.sync_joined`），
         因为"加入即授权"把**加入这个动作本身**当成了授权依据 ——
@@ -694,9 +767,29 @@ class Store:
         就是打算投放的频道。在此之前护栏只认 `.env` 白名单 ∪ 台账，
         结果**18 个已加入的频道（130 个版块）永远发不出去** ——
         "每天发新的频道"对真正的新频道从未生效。
+
+        ⚠️ 本方法**不筛来源**（`sync` 的也在内），它回答的是事实问题"在不在里面"。
+        要问"能不能投放"用 `pool_channel_ids()` —— 两者别混用。
         """
         rows = self._conn.execute(
             "SELECT guild_id FROM channel WHERE joined=1").fetchall()
+        return {str(r[0]) for r in rows}
+
+    def pool_channel_ids(self) -> set[str]:
+        """**可以拿去投放**的已加入频道 = 排掉"仅同步发现"的那批。
+
+        为什么排：`sync` 的来源是"某个号的云端列表里有它"，而不是我方加入动作。
+        多号之后这份列表里混着**各账号自己的个人订阅**（相亲交友群、编程技术群…），
+        把它们当投放目标等于拿名额换 `当前暂无权限`
+        （2026-10-17 实测：`84269661635401615`、`71059801639571581` 两条黑名单
+        全是这么来的，两个频道都不在白名单里）。
+
+        ⚠️ 空串（历史数据）**放行**：本列上线前池子里的频道都长这样，
+        一律清掉会让投放池从 86 掉到个位数 —— 静默缩小比脏更危险。
+        """
+        rows = self._conn.execute(
+            "SELECT guild_id FROM channel WHERE joined=1 AND join_source!='sync'"
+        ).fetchall()
         return {str(r[0]) for r in rows}
 
     def list_targets(self, *, state: str | None = None) -> list[dict]:

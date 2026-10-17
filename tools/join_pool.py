@@ -39,12 +39,14 @@ def full_pool(cfg) -> set[str]:
     """护栏真正允许的频道并集 —— 与 `app.build_app` 的构造保持一致。
 
     ⚠️ 三处都要算上，少一处就会漏频道（详见 `app.py` 里那段注释）。
+    ⚠️ 第三处用 `pool_channel_ids()`（排掉 `join_source='sync'`），
+    与护栏保持同一口径 —— 否则这里会去补一批护栏根本不放行的频道。
     """
     store = Store(cfg.store.db_path)
     try:
         pool = set(cfg.publish.allowed_set) | set(store.allowed_guild_ids())
         if cfg.publish.trust_joined:
-            pool |= set(store.joined_guild_ids())
+            pool |= set(store.pool_channel_ids())
         return pool
     finally:
         store.close()
@@ -53,6 +55,7 @@ def full_pool(cfg) -> set[str]:
 async def run(token: str, gap: float, limit: int) -> int:
     cfg = load_config()
     pool = full_pool(cfg)
+    store = Store(cfg.store.db_path)
     client = MCPClient(cfg.channel, FileTokenProvider(token))
     try:
         d = await client.call("get-my-join-guild-info", {})
@@ -73,6 +76,10 @@ async def run(token: str, gap: float, limit: int) -> int:
             try:
                 await client.call("join-guild", {"guild_id": gid})
                 ok += 1
+                # ⚠️ 必须落 `join_source='self'`：这是一次**真的加入动作**。
+                #    不记的话下一轮 `sync_joined` 会把它判成 sync（仅"在某个号的
+                #    列表里看到"），然后它就从投放池里被踢出去了 —— 白加一遍。
+                store.mark_joined(gid)
                 print(f"  [{i}/{n}] {gid} -> ✅")
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
@@ -101,6 +108,7 @@ async def run(token: str, gap: float, limit: int) -> int:
         return 0 if hit else 1
     finally:
         await client.aclose()
+        store.close()
 
 
 def main() -> None:

@@ -320,8 +320,12 @@ class DailyRunner:
                 return out
 
         tried = {t.guild_id for t in out}
+        # ⚠️ 只从「可投放」的已加入频道里挑（排掉 `join_source='sync'`）——
+        #    见 `Store.pool_channel_ids`：那批是"某个号的个人订阅"，
+        #    往里发只会换回 `当前暂无权限`。
+        pool = store.pool_channel_ids()
         for ch in store.list_channels():
-            if not ch.joined or ch.guild_id in tried:
+            if not ch.joined or ch.guild_id in tried or ch.guild_id not in pool:
                 continue
             for b in store.list_boards(ch.guild_id):
                 key = (b.guild_id, b.channel_id)

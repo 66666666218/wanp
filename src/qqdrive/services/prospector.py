@@ -20,6 +20,7 @@ from typing import Any, Callable
 from qqdrive.core.errors import QQDriveError
 from qqdrive.models.entities import Channel
 from qqdrive.services.normalize import normalize_boards, normalize_my_guilds
+from qqdrive.store.repository import JOIN_SOURCE_SYNC
 
 LogFn = Callable[[str], None]
 
@@ -73,23 +74,92 @@ class Prospector:
 
         这是**唯一可信的**"我到底在哪些频道里"的来源 ——
         搜索结果里的频道不代表我们加入了，本地 `joined` 标记也不会自己更新。
+
+        ⚠️ **必须把所有号都问一遍，取并集**（2026-10-17 改）。
+        云端这个接口是**按当前 token 的号**返回的，多号时每个号的列表都不一样；
+        改之前这里走共享 client（= 当前游标那个号），`reconcile_joined()` 又做双向校正
+        ⇒ 拿**某一个号**的列表当全量真相。实测「已加入」被来回改写成
+        `65 → 66 → 85 → 86`：游标落在二号就是 86，落在主号就把二号独有的 20 个
+        判成"已退出"，下一轮再被并回来。护栏 `allowed` 跟着一起晃。
+
+        ⚠️ **全部号都答上了才允许"减"**：只要有一个号拉取失败，并集就不完整，
+        这时候按并集做减法是**拿残缺数据清池子**。半个答案只加不减。
         """
         log = log or (lambda _m: None)
-        try:
-            data = await self._client.call("get-my-join-guild-info", {})
-        except QQDriveError as exc:
-            log(f"   ⚠️ 拉取已加入频道失败: {exc}")
+        views = self._account_views()
+        found: dict[str, Channel] = {}
+        ok_views = 0
+        multi = len(views) > 1
+        for label, token in views:
+            try:
+                data = await self._joined_of(token)
+            except QQDriveError as exc:
+                log(f"   ⚠️ 拉取已加入频道失败"
+                    f"{f'（{label}）' if label else ''}: {exc}")
+                continue
+            chans = normalize_my_guilds(data)
+            ok_views += 1
+            for c in chans:
+                found.setdefault(c.guild_id, c)
+            if multi and label:
+                log(f"   {label}: 云端报告已加入 {len(chans)} 个频道")
+
+        if not ok_views:
+            # 一个号都没答上 ⇒ 并集是空集。照做会把整个池子清空（fail-open 到最坏）。
+            log("   ⚠️ 所有号都拉不到「已加入」列表，本轮跳过校正（不清池子）")
             return 0
-        chans = normalize_my_guilds(data)
-        for c in chans:
-            self._store.upsert_channel(c)
+
+        for c in found.values():
+            # ⚠️ 来源必须在这里落（`JOIN_SOURCE_SYNC`）：云端列表是**先 upsert 再
+            #    reconcile** 的，"从来没加入 → 现在算已加入"这个 0→1 瞬间发生在
+            #    upsert 里，reconcile 已经看不到它了。
+            self._store.upsert_channel(c, join_source=JOIN_SOURCE_SYNC)
         # ★ 以云端列表**双向**校正：只 upsert 是不够的 —— 搜索那条路会把
         #   "看到过"的频道以 joined=False 写进去，反而把我们已加入的抹掉。
-        #   这里用云端列表作准，把不在列表里的降回 0。
-        gone = self._store.reconcile_joined({c.guild_id for c in chans})
-        log(f"   云端报告已加入 {len(chans)} 个频道"
-            + (f"；{gone} 个已不在列表里，标记为未加入" if gone else ""))
-        return len(chans)
+        #   这里用云端并集作准，把不在**任何**号的列表里的降回 0。
+        complete = ok_views == len(views)
+        gone = self._store.reconcile_joined(set(found), demote=complete)
+        scope = f"（{ok_views}/{len(views)} 个号的并集）" if multi else ""
+        log(f"   云端报告已加入 {len(found)} 个频道{scope}"
+            + (f"；{gone} 个已不在列表里，标记为未加入" if gone else "")
+            + ("" if complete else "；有号没答上，本轮只加不减"))
+        return len(found)
+
+    # ---------- 多号支持 ----------
+
+    def _account_views(self) -> list[tuple[str, str | None]]:
+        """要问哪几个号 —— `[(标签, 指定 token)]`。
+
+        单号/没配账号池时返回 `[("", None)]`（走 client 自己的当前 token），
+        行为与多号改造前**逐字一致**。
+
+        ⚠️ **冷却中的号也要列进来**，别顺手过滤掉 —— 过滤会让
+        `ok_views == len(views)` 在并集不完整时凭"少问了一个号"而成立，
+        于是又回到"拿残缺并集做减法"（真正想避免的就是那个）。
+        让它照常失败，`complete` 自然为 False，降级成"只加不减"。
+        """
+        pool = getattr(self._client, "account_pool", None)
+        accounts = list(getattr(pool, "accounts", None) or [])
+        if not accounts:
+            return [("", None)]
+        out: list[tuple[str, str | None]] = []
+        for acc in accounts:
+            try:
+                token = acc.secret()
+            except Exception:  # noqa: BLE001 —— 取不到就不问它（幽灵号）
+                token = ""
+            if token:
+                out.append((str(getattr(acc, "label", "") or ""), token))
+        # ⚠️ 全都取不到 token 时不能返回空 —— 那会让"一个号都没答上"成为常态，
+        #    连正常校正都停了。退回单号路径，让 client 自己报错。
+        return out or [("", None)]
+
+    async def _joined_of(self, token: str | None) -> dict[str, Any]:
+        """问一次「我加入的频道」。指定了 token 就**用那个号**问。"""
+        call_as = getattr(self._client, "call_as", None)
+        if token and call_as is not None:
+            return await call_as(token, "get-my-join-guild-info", {})
+        return await self._client.call("get-my-join-guild-info", {})
 
     async def discover(self, keywords: tuple[str, ...], *,
                        log: LogFn | None = None) -> list[Channel]:

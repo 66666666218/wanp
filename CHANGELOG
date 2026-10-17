@@ -1,3 +1,35 @@
+- [2026-10-17 12:20] FIX: 多号把「已加入」拆坏了 — **`sync_joined()` 拿单号视角当全量真相，把投放池改成过山车。**
+  · 病象：日志里 `云端报告已加入` 一路 `65 → 66 → 85 → 86` 往上跳。根因是
+    `Prospector.sync_joined()` 走**共享 client**（= 当前轮换游标那个号），
+    而 `reconcile_joined()` 又做双向校正 ⇒ 游标落在二号是 86，
+    落在主号就把二号独有的 20 个判成"已退出"，下一轮再被并回来。
+    护栏 `allowed`（config ∪ 台账 ∪ 已加入）跟着一起 66↔86 晃。
+  · **附带伤害（更要命）**：并回来那一下 `joined_at` 被重盖成当前时刻，
+    于是 20 个老频道被记成"今天加入的"，`今日已加入 X/10` 立刻见底。
+    修：`reconcile_joined` 的 `joined_at` 判据加 `OR joined_at>0`。
+  · 修①（并集）：`sync_joined` 现在**逐个号问一遍**取并集
+    （新增 `MCPClient.call_as(token, ...)`，**不推进轮换**）。真实校验：
+    主号 66 / 二号 86 / 三号 65 → **并集 87**；游标前后都是 1（确认没动）。
+  · 修②（半个答案不准减）：只要有一个号没答上就 `demote=False`，只加不减；
+    全部号都失败则**完全跳过校正**（空集照做会把池子一次清空）。
+  · 修③（来源标记）：新增 `channel.join_source` —— `self` 我方 join 成功 /
+    `sync` 仅"在某个号的列表里看到" / `''` 历史数据（**视同可信，不静默缩池**）。
+    投放改走新的 `pool_channel_ids()`（排掉 sync），护栏与 `pick_targets`
+    两处同步改。`tools/join_pool.py` 补 `mark_joined()` —— 不补的话它加的
+    频道下一轮会被判成 sync 踢出池子，白加一遍。
+  · 立竿见影：今天 09:16 / 09:18 那 2 条 `当前暂无权限` 黑名单
+    （`84269661635401615` cpdD处对象扩列交友聊天群、`71059801639571581`
+    编程集聚地-C语言C++）正是这么来的 —— 两个都不是网盘资源频道，也不在
+    白名单，是各账号的**个人订阅**。已 `--sync` 降级出池（护栏 86→84）并撤销
+    这 2 条黑名单（33→31）。
+  · 新工具 `tools/pool_audit.py`：列投放池（来源/人数/存活率/是否白名单）、
+    `--sync <gid…>` 降级、`--restore <gid…>` 反悔，**默认 dry-run**。
+  · 测试 440 → **454** 通过（新增 `tests/test_join_source.py` 14 项）。
+  (Files: src/qqdrive/store/repository.py, src/qqdrive/services/prospector.py,
+   src/qqdrive/channels/mcp_client.py, src/qqdrive/services/daily.py,
+   src/qqdrive/app.py, tools/join_pool.py, tools/pool_audit.py,
+   tests/test_join_source.py, CHANGELOG)
+
 - [2026-10-16 20:45] 多号到位: **三个 QQ 号全部真实可用，轮换池正式三班倒。**
   · 逐个扫码导出：主号(token) / 二号(token2) / 三号(token3)。凭据管理器是**单条目**
     `qq-cli:token`，登录新号会覆盖旧号 ⇒ 只能"登一个导一个"，三个号分三次扫码完成。

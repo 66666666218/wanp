@@ -80,6 +80,23 @@ class MCPClient(BaseChannelClient):
         self._owns_client = client is None
 
     async def call(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        return await self._call(action, arguments, token=None)
+
+    async def call_as(self, token: str, action: str,
+                      arguments: dict[str, Any]) -> dict[str, Any]:
+        """用**指定账号**的 token 发一次请求。
+
+        给"必须看全每个号的视角"的场景用 —— 目前只有
+        `Prospector.sync_joined()`（云端「我加入的频道」是**按号**返回的，
+        多号时拿单号列表做对账会把别的号的频道判成"已退出"）。
+
+        ⚠️ **不推进轮换**：`RotatingTokenProvider.get()` 本来就不 rotate，
+        这里又显式绕过了它，所以游标一点不动 —— 采集/发帖的用号节奏不受影响。
+        """
+        return await self._call(action, arguments, token=token)
+
+    async def _call(self, action: str, arguments: dict[str, Any], *,
+                    token: str | None) -> dict[str, Any]:
         act = get_action(action)
         arguments = act.resolve(arguments)
         payload = {
@@ -93,18 +110,20 @@ class MCPClient(BaseChannelClient):
             },
         }
         try:
-            return await self._post(payload)
+            return await self._post(payload, token=token)
         except Exception as exc:  # noqa: BLE001 —— 统一识别限流后重试一次
             from qqdrive.core.errors import RateLimitError
 
             if isinstance(exc, RateLimitError) and self._cfg.retry_on_153:
                 await sleep_backoff(exc.retry_after_s)
-                return await self._post(payload)
+                return await self._post(payload, token=token)
             raise
 
-    async def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(self, payload: dict[str, Any], *,
+                    token: str | None = None) -> dict[str, Any]:
         await self._bucket.acquire()
-        token = await self._token.get()
+        if not token:
+            token = await self._token.get()
 
         try:
             resp = await self._client.post(
