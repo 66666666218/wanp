@@ -20,7 +20,20 @@
     首启复制成 `config/accounts.json` 并提示。
     ⚠️ `qq_accounts.json` **故意不铺**：铺了会造出几个 token 文件不存在的"幽灵号"（界面一排红的），
     而加号已有「扫码登录新号」自动登记。
-  · 验证：**496 passed**（新增 12 项 `tests/test_portability.py`，专钉这几条回归线）。
+  · **还修了 wheel 缺静态资源**：`pip install .` 装出来的包里没有 `webui/static/`
+    （`index.html`、`reward.jpg`）⇒ 打开页面 404。exe 那条路是 `--add-data` 塞的，所以一直没暴露。
+    补 `[tool.setuptools.package-data]`。
+  · **顺手修了一条"在测速度而不是测护栏"的断言**：`ui_test2.py` 的并发 409 原来是
+    "点完开始、等 300ms、再打第二枪"。只跑 `retire` 的一轮在干净机器上几十毫秒就结束 ⇒
+    第二枪合法拿到 200，被判成"并发没拦住"。改成 `Promise.all` 同时打两枪、断言 `[200, 409]`，
+    并补一条**确定性单测**（`RoundRunner.start` 跑着时第二次必须拒且说明原因，跑完要能再起）。
+  · 验证：**497 passed**（新增 `tests/test_portability.py` 12 项 + 并发护栏 1 项）。
+  · 打包（**按新电脑环境**）：`.venv-clean` 全新 venv（初始只有 pip）→ `pip install .`
+    自动拉齐 httpx / pydantic / **requests** → 仓库外 CWD 导 61 个模块全过 →
+    `pip install pyinstaller` → `dist/QQ频道运营台.exe` **12.6 MB**。
+  · exe 实测：空目录首启 12 个接口全 200、自举 `.env`+`config/accounts.json`+`data/daily`；
+    真实库副本上 `ui_test.py` 37/38（唯一"失败"是干净目录本来就没号池，空状态引导正常）、
+    `ui_test2.py` 11/11；中文+空格+括号路径下启动与自举均正常。
 - [2026-10-17 13:29] FEAT: **运营台里能扫码登录新号了**（原来是「没有入口」，只能手工跑三条命令）。
   · 「发帖号」面板右上角新按钮「+ 扫码登录新号」→ 弹层出二维码 → 手机扫码 →
     自动**导出 token 到 `~/.qqdrive/tokenN`** → **登记进 `config/qq_accounts.json`** →

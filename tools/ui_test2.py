@@ -107,13 +107,20 @@ def main() -> int:
         p2.click("#runBtn")
         p2.wait_for_timeout(300)
         tok = p2.evaluate("TOKEN")
+        # ⚠️ 必须**同时**打两枪，不能"点完等 300ms 再打第二枪"：
+        #    只跑 retire 的一轮本身可能几十毫秒就结束了（旧版环境里跑得慢、
+        #    干净环境里快得多）⇒ 那一枪撞上的是"已结束"，返回 200 完全正确，
+        #    却会被判成"并发没拦住"。同时打两枪才是在测**护栏**而不是测**速度**。
         r1 = p2.evaluate("""async (t) => {
-            const r = await fetch('/api/run', {method:'POST',
+            const post = () => fetch('/api/run', {method:'POST',
                 headers:{'Content-Type':'application/json','X-QQ-Token':t},
                 body: JSON.stringify({dry_run:true, stages:'retire'})});
-            return [r.status, await r.text()];
+            const rs = await Promise.all([post(), post()]);
+            return rs.map(r => r.status).sort();
         }""", tok)
-        check(r1[0] == 409, "并发启动被拒（409）", f"HTTP {r1[0]} {r1[1][:60]}")
+        codes = r1
+        check(409 in codes and codes.count(200) <= 1,
+              "并发启动只放行一个（另一个 409）", f"HTTP {codes}")
         # 等它跑完
         for _ in range(40):
             p2.wait_for_timeout(500)

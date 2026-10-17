@@ -259,3 +259,51 @@ def test_static_path_refuses_traversal() -> None:
 
     assert S._static_path("index.html") is not None
     assert S._static_path("reward.jpg") is not None, "打赏码没进 static/"
+
+
+def test_round_runner_rejects_concurrent_start() -> None:
+    """同一时刻只许跑一轮（第二个「开始」要被拒，而不是排队起两轮）。
+
+    护栏的意义和计划任务那边一致（`MultipleInstancesPolicy=IgnoreNew`）：
+    两轮并发 = 同一批频道被重复发帖 = 限流 + 重复内容。
+
+    ⚠️ 原来这条**只有** `tools/ui_test2.py` 一个真机断言盖着，而那个断言
+    依赖"第一轮还没跑完"这个**时序**：只跑 retire 的一轮在干净机器上可能
+    几十毫秒就结束，于是第二枪合法地拿到 200，被判成"并发没拦住"。
+    护栏本身是对的，测试在测速度 —— 所以这里补一条**确定性**的。
+    """
+    import asyncio
+    import threading
+    import time
+
+    from qqdrive.webui.runner import RoundRunner
+
+    gate = threading.Event()
+
+    class Slow(RoundRunner):
+        async def _go(self, **kw):  # type: ignore[override]
+            while not gate.is_set():
+                await asyncio.sleep(0.02)
+
+    r = Slow()
+    ok1, _ = r.start(dry_run=True, targets=0, stages={"retire"})
+    assert ok1 is True, "第一轮应该能起"
+
+    ok2, why = r.start(dry_run=True, targets=0, stages={"retire"})
+    assert ok2 is False, "第二轮必须被拒"
+    assert "已经有一轮" in why
+
+    gate.set()
+    for _ in range(200):
+        if not r.status()["running"]:
+            break
+        time.sleep(0.02)
+    assert r.status()["running"] is False, "跑完要把 running 放回去"
+
+    # 放回去之后必须还能起下一轮（别把状态卡死）
+    ok3, _ = r.start(dry_run=True, targets=0, stages={"retire"})
+    assert ok3 is True
+    for _ in range(200):
+        if not r.status()["running"]:
+            break
+        time.sleep(0.02)

@@ -27,6 +27,12 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# 前端单页与打赏码属于**运行时必需资源**，不是可选文档。
+# 不声明的话 `pip install .` 装出来的包没有 static/ ⇒ 打开页面 404。
+# （exe 那条路是 build_app.py 用 --add-data 塞的，所以之前没暴露。）
+[tool.setuptools.package-data]
+"qqdrive.webui" = ["static/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

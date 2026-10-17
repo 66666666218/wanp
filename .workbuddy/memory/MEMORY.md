@@ -112,11 +112,29 @@
   ⚠️ 取消/成功后**要把二维码从页面撤掉**，否则留着作废的码等人去扫。
 - ⚠️ 已修：日报 Tab 切走再切回归会重置成最新那份 ⇒ `loadReport()` 不传参时回落 `#repPick.value`。
 
+## 换机器 / 打包（2026-10-17 审查定案）
+
+- **"网盘层突然全不可用" 先看 `REDIAN_ROOT`**：迅雷/百度凭据是从 `D:/code/redian` 读的。
+  `xunlei.redian_root()`（**函数，不是常量** —— 常量在 import 时定死、`.env` 是后读的）读环境变量，
+  空值当"没改"（`Path("")` 是 `.`，会让 `exists()` 恒真并拿 CWD 去 `sys.path.insert`）。
+- **依赖清单要盘函数内 import**：`requests` 就是这么漏的（`baidu.py`/`xunlei.py` 共 4 处函数内 `import`），
+  pip 装包阶段看不见 ⇒ 干净环境 `ModuleNotFoundError`。**换机器前先 `pip install .` 到空 venv 试一遍**。
+- CLI 路径：`CLI_BIN` → npm 全局前缀探测（`%APPDATA%/npm` 等）→ `shutil.which` → 裸名字。
+- wheel 必须带 `webui/static/`（`[tool.setuptools.package-data]`）；exe 那条是 `--add-data` 塞的，
+  所以只在 `pip install .` 时才暴露 "打开页面 404"。
+- 绿色版首启自举：`.env` + `config/accounts.json`（模板来自 `_MEIPASS/config-tpl`，**只带 example**）
+  + `data/daily`。⚠️ `qq_accounts.json` **故意不铺**（会造幽灵号，加号已有扫码登录）。
+- 干净环境验证三件套：① 空 venv `pip install .` ② 仓库外 CWD 导全部模块（61 个） ③ 空目录丢 exe 打 12 个接口 + 中文带空格括号路径再打一遍。
+- ⚠️ 依赖时序的 UI 断言会骗人：`ui_test2.py` 那条 409 原来"点完等 300ms 再打第二枪"，
+  干净机器上 retire 一轮几十毫秒就结束 ⇒ 第二枪合法 200。已改 `Promise.all` 同时两枪 + 补单测。
+
 ## 环境 / 约定
 
-- 测试 `C:/Python314/python.exe -m pytest -q`（**464 passed** @ 2026-10-17）。打包 venv `.venv-build`（Py3.13.12 + PyInstaller 6.22.3）。
+- 测试 `C:/Python314/python.exe -m pytest -q`（**497 passed** @ 2026-10-17）。
+  打包：**`.venv-clean`**（Py3.13.14 + PyInstaller 6.22.3，按新电脑环境建的）→ `.venv-clean/Scripts/python.exe tools/build_app.py` → 12.6 MB。旧 `.venv-build` 不再用。
 - 常备脚本：`join_pool.py` / `unblock.py` / `pool_audit.py` / `upload_intro.py` / `xunlei_replace_intro.py` / `dryrun_clean.py` / `build_app.py` / `add_qq_account.py`（均在 `tools/`）。
-- 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian` 凭据。
+- 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian` 凭据（可用 `REDIAN_ROOT` 改）。
 - 迅雷盘 29.7/30.1 TB，基本别想转存，走 `find_existing` 存量直发。
 - ⚠️ `mkdir`/路径带括号**必须引号包住**（10-16 曾被炸出 9 个垃圾目录 `(GBK`/`OEM`/…）。
-- 行尾**混合**：`CHANGELOG`/`README.md`/`tests/*`/`src/**` 是 CRLF；`tools/join_pool.py`、本文件是 LF。改错会造上千行噪音 diff。
+- 行尾**混合**：`CHANGELOG`/`README.md`/`.env.example`/`tests/test_system.py`/`src/**`（除 `webui/{server,login,data,runner}.py`、`webui/static/*`、`services/baidu.py`）是 CRLF；`tools/*`、`tests/test_webui.py`/`test_portability.py`、本文件是 LF。改错会造上千行噪音 diff。
+- ⚠️ `rm -rf build dist` 会被安全闸拦（80 个文件 > 阈值）：PyInstaller 自己有 `--noconfirm --clean`，别删。
