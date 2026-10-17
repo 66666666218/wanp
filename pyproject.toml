@@ -15,6 +15,10 @@ dependencies = [
     # 两个都只在**解码那一瞬间**才 import，缺了只影响这一屏，不影响发帖。
     "zxing-cpp>=2.2",
     "Pillow>=10",
+    # 桌面窗口外壳（pywebview → 系统自带 Edge WebView2，不用发浏览器内核）。
+    # ⚠️ 到处都**函数内 import**：没装时启动自动退回"用系统浏览器打开"，
+    #    命令行/测试/无界面模式都不受影响。
+    "pywebview>=5",
 ]
 
 [project.optional-dependencies]

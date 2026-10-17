@@ -1112,6 +1112,19 @@ setInterval(() => { loadOverview().catch(()=>{}); loadAccounts().catch(()=>{}); 
 setInterval(() => loadRounds().catch(()=>{}), 15000);
 logTimer = setInterval(() => { if (!$("#pane-log").classList.contains("hide")) loadFileLog(); }, 4000);
 boot();
+
+/* ---------- 外链 ----------
+   窗口模式（pywebview + WebView2）里 `target="_blank"` **不会自己弹东西**：
+   打赏码、"扫不动？点这里用授权链接" 点下去毫无反应。所以统一接住，
+   交给系统默认浏览器打开；在真浏览器里则保持原样（浏览器自己会开新标签）。 */
+document.addEventListener("click", (e) => {
+  const a = e.target.closest ? e.target.closest('a[target="_blank"]') : null;
+  if (!a || !/^https?:/i.test(a.href || "")) return;
+  const api = window.pywebview && window.pywebview.api;
+  if (!api || !api.open_external) return;   // 浏览器里：不拦
+  e.preventDefault();
+  api.open_external(a.href);
+});
 </script>
 </body>
 </html>

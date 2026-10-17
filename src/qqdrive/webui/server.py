@@ -29,6 +29,7 @@ import threading
 import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -66,15 +67,94 @@ def _say(msg: str) -> None:
             pass
 
 
+class _Tee:
+    """把输出同时写进多个流（控制台 + `data/ui.log`）。
+
+    任何一个流写失败都不影响其它 —— 打包成窗口程序后，控制台流可能是个
+    半死对象（`--windowed` 下 PyInstaller 给的 `sys.stdout` 不一定是 `None`），
+    只要它抛一次就把整行日志丢了，很难查。
+    """
+
+    def __init__(self, *streams: Any) -> None:
+        self._s = [s for s in streams if s is not None]
+
+    def write(self, data: str) -> int:
+        n = 0
+        for s in self._s:
+            try:
+                n = s.write(data) or n
+            except Exception:  # noqa: BLE001
+                continue
+        return n
+
+    def writelines(self, lines: Any) -> None:
+        for ln in lines:
+            self.write(ln)
+
+    def flush(self) -> None:
+        for s in self._s:
+            try:
+                s.flush()
+            except Exception:  # noqa: BLE001
+                continue
+
+    def reconfigure(self, **kw: Any) -> None:
+        for s in self._s:
+            try:
+                s.reconfigure(**kw)
+            except Exception:  # noqa: BLE001
+                continue
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+    @property
+    def buffer(self) -> Any:
+        for s in self._s:
+            b = getattr(s, "buffer", None)
+            if b is not None:
+                return b
+        raise AttributeError("buffer")
+
+
 def _setup_stdio() -> None:
-    """把 stdout/stderr 切成 UTF-8，避免中文/emoji 在 GBK 控制台上炸掉。"""
+    """把 stdout/stderr 切成 UTF-8；打包后**再落一份到 `data/ui.log`**。
+
+    ⚠️ 窗口模式打包（`--windowed`）后没有控制台：`sys.stdout` / `sys.stderr`
+    可能是 `None`，也可能是个写不进去的占位对象。两种情况都会让
+    `print()` 抛异常，而且是从采集/发帖线程里抛 —— 表现成"跑到一半突然停了"，
+    比崩溃还难查。所以冻结后一律 `Tee`：能写控制台就写，同时必定写日志文件。
+    """
     os.environ.setdefault("PYTHONUTF8", "1")
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    if getattr(sys, "frozen", False) or sys.stdout is None or sys.stderr is None:
+        stream = _log_stream()
+        if stream is not None:
+            sys.stdout = _Tee(sys.stdout, stream)
+            sys.stderr = _Tee(sys.stderr, stream)
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
+
+
+def _log_stream() -> Any:
+    """无控制台时的日志去处（`data/ui.log`，超 8 MB 只轮转一份）。"""
+    try:
+        from pathlib import Path
+
+        p = Path(D.app_root()) / "data" / "ui.log"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.is_file() and p.stat().st_size > 8 * 1024 * 1024:
+            p.replace(p.with_name("ui.1.log"))
+        return open(p, "a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115 —— 活到进程结束
+    except Exception:  # noqa: BLE001 —— 连日志都开不了也不能挡启动
+        return None
 
 
 def _json_bytes(obj: Any) -> bytes:
@@ -394,8 +474,20 @@ def _pick_port(host: str, start: int) -> int:
     raise SystemExit(f"端口 {start}~{start + 39} 全被占用")
 
 
+def _busy() -> bool:
+    """现在有没有正在跑的长任务（用来决定关窗口前要不要确认）。"""
+    return _round_busy() or _join_busy()
+
+
 def serve(*, host: str = "127.0.0.1", port: int = 8765,
-          open_browser: bool = True) -> None:
+          ui: str = "window") -> None:
+    """起服务。
+
+    `ui` 三档：
+      · `window`（默认）—— 起一个**真窗口**（pywebview + WebView2），关窗口即退出；
+      · `browser` —— 老行为，调系统浏览器打开；
+      · `none` —— 只起服务，不开任何界面（脚本 / UI 测试用）。
+    """
     port = _pick_port(host, port)
     url = f"http://{host}:{port}/"
     srv = _Server((host, port), Handler)
@@ -403,27 +495,62 @@ def serve(*, host: str = "127.0.0.1", port: int = 8765,
     _say("=" * 56)
     _say("  QQ频道网盘运营台")
     _say(f"  数据目录：{D.app_root()}")
-    _say(f"  打开这个地址：{url}")
-    _say("  关掉这个窗口 = 停止服务")
+    if ui == "window":
+        _say("  正在打开窗口…（关掉窗口 = 退出）")
+    elif ui == "browser":
+        _say(f"  打开这个地址：{url}")
+        _say("  关掉这个窗口 = 停止服务")
+    else:
+        _say(f"  服务地址：{url}（无界面模式）")
     _say("")
     _say("  作者：zhou031208n（微信 / QQ 同号）")
     _say("  装不上、跑不通、想加功能，直接找作者。")
     _say("  用得顺手可以打赏一杯咖啡（页面最下方有码）—— 纯自愿，不影响功能。")
     _say("=" * 56)
 
-    if open_browser:
-        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-
     # 预热二维码解码器：首次 import（Pillow + zxing-cpp 编译扩展）要几百毫秒到几秒，
     # 等到用户第一次上传二维码时才在请求线程里 import，界面会卡在「识别中…」。
     threading.Thread(target=G.warmup, name="qr-warmup", daemon=True).start()
 
+    if ui != "window":
+        if ui == "browser":
+            threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            _say("\n已停止")
+        finally:
+            srv.server_close()
+        return
+
+    # 窗口模式：服务跑在后台线程，主线程交给窗口（`webview.start` 会阻塞到窗口关闭）
+    threading.Thread(target=srv.serve_forever, name="http", daemon=True).start()
     try:
-        srv.serve_forever()
+        from qqdrive.webui import window as W
+
+        root = D.app_root()
+        W.run(url, busy=_busy,
+              icon=Path(root) / "app.ico",
+              storage=Path(root) / "data" / "webview")
     except KeyboardInterrupt:
         _say("\n已停止")
     finally:
+        srv.shutdown()
         srv.server_close()
+
+
+def _alert(msg: str, title: str = "QQ频道运营台") -> None:
+    """没有控制台时也能让人看到的一句话（窗口化的 exe 里 `input()` 根本没用）。
+
+    直接用 `MessageBoxW`：不依赖 tkinter（打包时被排掉了），也不会因为
+    没有 stdin 抛二次异常 —— 启动失败的提示比什么都重要。
+    """
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, str(msg), title, 0x40)  # MB_ICONINFORMATION
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -431,8 +558,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="qqdrive-gui", add_help=True)
     ap.add_argument("--port", type=int, default=int(os.environ.get("QQDRIVE_UI_PORT", 8765)))
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--browser", action="store_true", help="用系统浏览器打开（默认开窗口）")
+    ap.add_argument("--no-browser", "--headless", dest="headless", action="store_true",
+                    help="只起服务，不开任何界面（脚本 / UI 测试用）")
     args = ap.parse_args(argv)
+
+    ui = "none" if args.headless else ("browser" if args.browser else "window")
 
     # ⚠️ 必须在 load_config 之前切到程序所在目录：
     #    DB_PATH / DAILY_REPORT_DIR 默认都是**相对路径**（data/…），
@@ -447,6 +578,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    if ui == "window":
+        from qqdrive.webui import window as W
+
+        ok, why = W.available()
+        if not ok:
+            _say(f"⚠️ 开不了窗口：{why}")
+            _say("   这次改用系统浏览器打开。")
+            ui = "browser"
+
     # 自举放在 load_dotenv 之后：先让已有的 .env 生效，缺了才生成模板
     global _NOTES
     try:
@@ -457,7 +597,7 @@ def main(argv: list[str] | None = None) -> int:
         _say(f"⚠️ {n}")
 
     try:
-        serve(host=args.host, port=args.port, open_browser=not args.no_browser)
+        serve(host=args.host, port=args.port, ui=ui)
     except KeyboardInterrupt:
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -465,9 +605,11 @@ def main(argv: list[str] | None = None) -> int:
         traceback.print_exc()
         # 双击 exe 的人看不到崩溃后的窗口（会一闪而过），停一下让人读错误
         if getattr(sys, "frozen", False):
+            _alert(f"启动失败：\n\n{type(exc).__name__}: {exc}\n\n"
+                   f"详细日志：{os.path.join(D.app_root(), 'data', 'ui.log')}")
             try:
                 input("按回车退出…")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 —— 窗口模式下没有 stdin
                 pass
         return 1
     return 0

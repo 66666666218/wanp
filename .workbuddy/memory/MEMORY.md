@@ -73,7 +73,22 @@
 
 ## 本地运营台（2026-10-17 从零封装）
 
-- 形态：本地 Web 控制台 + 单文件 exe。`python -m qqdrive.webui`；`tools/build_app.py` → `dist/QQ频道运营台.exe`（onefile `--console`，关窗口=停服务，唯一可靠退出方式）。
+- 形态：**桌面窗口程序**（pywebview + 系统自带 Edge WebView2），底层仍是只绑 `127.0.0.1` 的本地服务。
+  `python -m qqdrive.webui`（默认开窗口）/ `--browser` / `--no-browser`；`tools/build_app.py` → `dist/QQ频道运营台.exe`
+  （onefile `--windowed`，**关窗口=退出**，实测 3.2 秒退干净、端口释放）。
+- 🚨 `--windowed` 没有控制台：`sys.stdout`/`sys.stderr` 可能是 `None`，也可能是**写不进去的占位对象**。
+  两者都会让 `print()` 抛异常，且是从采集/发帖线程里抛 ⇒ 表现为"跑到一半突然停了"，比崩溃难查。
+  `_setup_stdio()` 冻结后一律 `Tee`：能写控制台就写，**必定**落 `data/ui.log`（>8 MB 轮转成 `ui1.log`）。
+- 🚨 `target="_blank"` 在 WebView2 里**不会弹**（打赏码、QQ 登录授权链接点了没反应）⇒ 前端统一接住 →
+  `pywebview.api.open_external` → 系统默认浏览器；**只放行 http/https**（这接口页面能直接调）。
+- 打包必须带：`--windowed`、`--icon assets/app.ico`、`--hidden-import webview.platforms.winforms`、
+  `--collect-all clr_loader`（.NET 运行时是动态找 `ClrLoader.dll`，静态分析抓不到）。
+  漏 `clr_loader` 的症状是开窗口那一瞬间报错。exe 21 MB（比 console 版只大 1.3 MB）。
+- 降级不崩：没 pywebview / 没 WebView2 运行时 → 说清原因 → 退回系统浏览器。启动失败改弹 `MessageBoxW`
+  （窗口模式下 `input()` 没人看得见）。
+- 窗口用户数据在 `data/webview/EBWebView`（存在即证明 WebView2 真跑起来了）；删了会重建。
+- ⚠️ 验证"窗口真的渲染了"不能靠肉眼：让页面里的 JS 回打一个本地接口（`/__alive`）再断言。
+  验证"关窗口退出"用 `(Get-Process).CloseMainWindow()`（真实 WM_CLOSE），别用 taskkill。
 - **数据根 = exe 所在目录**（`sys.executable` 父目录），`main()` 先 `os.chdir` 再 `load_config()`（`DB_PATH`/`DAILY_REPORT_DIR` 是相对路径）。onefile 的 `__file__` 在 `%TEMP%` 解包目录，拿它当根会丢数据。
 - ⚠️ 打包后不许裸 `print` 带 emoji（GBK `UnicodeEncodeError` 在 `main()` 里 ⇒ **服务没起就退出**，双击只见窗口一闪）。统一 `server._say()`。
 - ⚠️ `write_report()` 按天单文件 ⇒ 手动补跑**必须**写 `data/daily/manual/`（已踩，09:00 被冲掉）。`latest_report()` 支持 `auto:`/`manual:` 前缀。

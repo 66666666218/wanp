@@ -204,14 +204,25 @@ def build_setup(*, with_data: bool) -> Path:
     log(f"· 程序 {APP_EXE}（{src_exe.stat().st_size // 1024 // 1024} MB）")
 
     ico = BUILD / "app.ico"
-    make_icon(ico)
+    # 仓库里已经有正式图标（`assets/app.ico`，build_app 打运营台时也用它）——
+    # 直接用，保证 exe 图标和快捷方式图标是同一个；没有才临时画一个。
+    preset = ROOT / "assets" / "app.ico"
+    if preset.is_file():
+        ico.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(preset, ico)
+        log(f"   图标 {ico.name}（沿用 assets/app.ico，{ico.stat().st_size // 1024} KB）")
+    else:
+        make_icon(ico)
     if ico.is_file():
         shutil.copy2(ico, app_dir / "app.ico")
 
     log("· 组数据包")
     payload = build_payload(with_data=with_data)
 
-    cmd = [str(PYI), "--noconfirm", "--clean", "--onefile", "--windowed",
+    # ⚠️ 不加 `--clean`：它会去批量删 `build/installer/work` 里的临时文件，
+    #    文件一多就被沙箱的"批量删除闸"拦下来，报成"PyInstaller 失败"（其实没开始打包）。
+    #    `--noconfirm` 已经够用：每次都会重写 spec 并按需重分析。
+    cmd = [str(PYI), "--noconfirm", "--onefile", "--windowed",
            "--name", SETUP_NAME,
            "--add-data", f"{app_dir}{os.pathsep}app"]
     if payload is not None:

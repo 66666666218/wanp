@@ -1,16 +1,17 @@
-"""把本地 Web 控制台打成单文件 exe（绿色版）。
+"""把本地控制台打成单文件 exe（绿色版）。
 
     python tools/build_app.py            # 打包
     python tools/build_app.py --ascii    # 用 ASCII 文件名（中文名出问题时的退路）
 
-产物：`dist/QQ频道运营台.exe`（约 15~20 MB，双击即用）。
+产物：`dist/QQ频道运营台.exe`（约 20~40 MB，双击即用，**开一个窗口，不开浏览器**）。
 
 设计口径（都是踩过的）：
   · **onefile**：双击就是一个文件，符合"软件"的直觉。缺点是启动要多解压
     2~4 秒 —— 换来的是用户不会问"这一堆 dll 能不能删"。
-  · **--console**：故意留控制台。它承担两个职责：打印访问地址、
-    以及"关掉这个窗口 = 停止服务"这个唯一可靠的退出方式。
-    用 --noconsole 的话用户找不到怎么关，还得去任务管理器。
+  · **--windowed（无黑色控制台）**：界面就是一个真窗口（pywebview + 系统自带的
+    Edge WebView2），有标题栏、图标、任务栏项，关窗口 = 退出程序。
+    代价是 `sys.stdout` / `sys.stderr` 是 `None`，所以 `server._setup_stdio()`
+    会把两个流接进 `data/ui.log`，出问题翻那个文件（别指望有控制台输出）。
   · **不打包 `.env` / `config/` / `data/`**：那是**用户数据**。塞进 exe 里
     改不了，而且每次重建都会被覆盖。只带 `.env.example`，
     首次运行由 `webui.data.bootstrap()` 拷到 exe 同级。
@@ -43,7 +44,7 @@ def main() -> int:
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--onefile", "--console",
+        "--noconfirm", "--clean", "--onefile", "--windowed",
         "--name", name,
         "--paths", str(ROOT / "src"),
         # 前端单页（打包后从 sys._MEIPASS/qqdrive/webui/static 读）
@@ -53,6 +54,12 @@ def main() -> int:
         # ⚠️ **只带 example**：真配置里有 cookie / token 路径，绝不能进 exe。
         #    目标目录叫 config-tpl，避免与用户现场的 config/ 混淆。
         "--add-data", f"{ROOT / 'config' / 'accounts.example.json'}{sep}config-tpl",
+        # 窗口外壳：pywebview 走 WebView2（WinForms + .NET），
+        # 这几处都是**动态 import**，PyInstaller 静态分析抓不到，必须显式声明。
+        "--hidden-import", "webview.platforms.winforms",
+        "--hidden-import", "webview.platforms.edgechromium",
+        # .NET 运行时装载器（ClrLoader.dll 在包里，漏了会在开窗口那一瞬间报错）
+        "--collect-all", "clr_loader",
         # 明显用不到的大件，排掉能省十几 MB
         "--exclude-module", "tkinter",
         "--exclude-module", "unittest",
@@ -64,6 +71,10 @@ def main() -> int:
         #    报"缺少图片解码组件"，而那条路是普通用户唯一的入口。
         str(ROOT / "tools" / "app_entry.py"),
     ]
+    ico = ROOT / "assets" / "app.ico"
+    if ico.is_file():
+        # 任务栏 / 窗口图标。不塞的话就是一个默认白板图标，很掉价
+        cmd += ["--icon", str(ico)]
     print("=" * 60)
     print("  " + " ".join(cmd))
     print("=" * 60, flush=True)
