@@ -163,13 +163,39 @@
 - ⚠️ **计划任务不会并发**：`MultipleInstancesPolicy=IgnoreNew`（上一轮没完新的不启动）、
   `ExecutionTimeLimit=PT2H`。轮内 30s/条、轮间 3 小时。**别为"并发"改频率。**
 
+## 「已加入」的语义（2026-10-17 定案，多号之后才暴露）
+
+- **`joined` 必须按"所有号的并集"维护，不能用单号视角。**
+  `sync_joined()` 原来走共享 client（= 当前轮换游标那个号）+ `reconcile_joined()`
+  双向校正 ⇒ 拿**某一个号**的列表当全量真相。实测「云端报告已加入」一路
+  `65 → 66 → 85 → 86`：游标落在二号是 86，落在主号就把二号独有的 20 个判成"已退出"，
+  下一轮再并回来。护栏 `allowed`（config ∪ 台账 ∪ 已加入）跟着一起 66↔86 晃。
+- ✅ 现在 `sync_joined()` **逐个号问一遍取并集**（`MCPClient.call_as(token, ...)`，
+  **不推进轮换**）。真实校验：主号 66 / 二号 86 / 三号 65 → **并集 87**。
+- ⚠️ **半个答案不许做减法**：有号没答上 ⇒ `reconcile_joined(..., demote=False)` 只加不减；
+  **所有号都失败 ⇒ 完全跳过校正**（空集照做会把整个池子一次清空）。
+  ⚠️ 冷却中的号也**必须**列进待问列表 —— 预先过滤会让 `complete` 在并集不完整时成立。
+- ⚠️ **`joined_at` 的重盖会吃光入群额度**：频道在 66↔86 之间荡时，每并回来一次就被记成
+  "今天加入的" ⇒ `今日已加入 X/10` 见底。判据已改成 `joined=1 OR joined_at>0`。
+- **`channel.join_source` 三档**：`self`（我方 `join-guild` 成功）/ `sync`（仅"在某个号的
+  列表里看到"）/ `''`（历史数据，**视同可信**，不静默缩池）。
+  投放走 `Store.pool_channel_ids()`（排掉 `sync`），护栏与 `daily.pick_targets` 两处都要用。
+  ⚠️ **凡是真的走了加入动作的路径都必须调 `mark_joined()`**，否则下一轮被判成 `sync` 踢出池子
+  （`tools/join_pool.py` 已补）。
+- ⚠️ **`reconcile_joined` 不建行**（只 UPDATE）—— 0→1 那一刻发生在 `upsert_channel` 里，
+  所以 `sync_joined` 要把 `join_source` **传给 upsert**，不能只传给 reconcile。
+- `sync` 档的来源就是"各账号的个人订阅"：相亲交友群、C 语言技术群、各高校论坛…
+  2026-10-17 那 2 条 `当前暂无权限` 黑名单（`84269661635401615`、`71059801639571581`）
+  全是这么来的。工具：`python tools/pool_audit.py` / `--sync <gid…>` / `--restore <gid…>`（默认 dry-run）。
+
 ## 环境 / 约定
 
-- 测试：`C:/Python314/python.exe -m pytest -q`（**440 passed** @ 2026-10-16）。
+- 测试：`C:/Python314/python.exe -m pytest -q`（**454 passed** @ 2026-10-17）。
 - 常备诊断脚本（`data/` 下）：
   `tools/join_pool.py <token> [间隔]`（按**完整投放池**补入群）、
   `tools/unblock.py [--apply]`（撤销黑名单，默认 dry-run）、
   `_xunlei_promo.py {list,put}`（迅雷简介目录换图，先删后传）。
+  `tools/pool_audit.py [--all] [--sync <gid…>] [--restore <gid…>] [--apply]`（投放池审计/改来源）。
   只读预览：`tools/dryrun_clean.py {quark,baidu,xunlei} <目录名>`。
 - 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度 cookie 在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian` 的凭据。
 - 盘的容量：迅雷已 29.7/30.1 TB，基本别想转存，走 `find_existing` 存量直发。
