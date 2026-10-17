@@ -285,14 +285,15 @@ def main() -> int:
         check(pg.locator(".acct [data-join]").count() >= 1,
               "每个发帖号后面有「补入群」入口")
         n_opt = pg.evaluate(
+            # ⚠️ 必须排掉 `value` 为空的占位项（「（号池是空的）」也是 enabled 的）
             """() => [...document.querySelectorAll('#joinAcct option')]
-                     .filter(o => !o.disabled).length""")
+                     .filter(o => !o.disabled && o.value).length""")
         check(n_opt >= 1, "账号下拉列出了可用的号", f"{n_opt} 个")
         check(pg.locator("#joinStopBtn").is_disabled(), "没在跑时「停止」是禁用的")
         if n_opt >= 1:
             first = pg.evaluate(
                 """() => { const o = [...document.querySelectorAll('#joinAcct option')]
-                           .find(x => !x.disabled); return o ? o.value : ''; }""")
+                           .find(x => !x.disabled && x.value); return o ? o.value : ''; }""")
             pg.select_option("#joinAcct", first)
             pg.click("#joinPlanBtn")
             # 真打一次 QQ（只读接口）。断网/令牌过期时也必须有明确原因，不能空着。
