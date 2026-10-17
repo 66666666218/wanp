@@ -34,12 +34,14 @@ from urllib.parse import parse_qs, urlparse
 
 from qqdrive.webui import data as D
 from qqdrive.webui import group as G
+from qqdrive.webui import join as J
 from qqdrive.webui.login import AccountLogin
 from qqdrive.webui.runner import RoundRunner
 
 _TOKEN = secrets.token_urlsafe(18)
 _RUNNER = RoundRunner()
 _LOGIN = AccountLogin()
+_JOIN = J.JoinRunner()
 _NOTES: list[str] = []          # 自举提示（首次运行时可能非空）
 
 
@@ -84,6 +86,20 @@ def _as_int(v: Any, default: int = 0) -> int:
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+def _round_busy() -> bool:
+    """「跑一轮」在跑吗。"""
+    return _RUNNER.running()
+
+
+def _join_busy() -> bool:
+    """「补入频道」在跑吗。
+
+    两者都会打 QQ、都会写库，**不能同时跑**（日志会串、还会抢同一个号的频率），
+    所以互相拒绝。抽成函数是为了能单测这条策略本身。
+    """
+    return _JOIN.running()
 
 
 def _static_path(name: str) -> "Path | None":
@@ -230,6 +246,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "data": st})
             if u.path == "/api/group":
                 return self._json({"ok": True, "data": G.settings()})
+            if u.path == "/api/join":
+                return self._json({"ok": True,
+                                   "data": _JOIN.status(_as_int(q.get("since"), -1))})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -242,6 +261,11 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body()
         try:
             if u.path == "/api/run":
+                # 补入频道和跑一轮都会打 QQ、都会写库（mark_joined / 投放记录），
+                # 同时跑等于两个进程抢同一个号，日志还会串在一起。
+                if _join_busy():
+                    return self._json({"ok": False,
+                                       "message": "正在补入频道，等它结束再跑"}, 409)
                 stages = {s.strip() for s in str(body.get("stages") or "").split(",")
                           if s.strip()} or None
                 ok, msg = _RUNNER.start(
@@ -273,6 +297,25 @@ class Handler(BaseHTTPRequestHandler):
                               str(body.get("url") or ""),
                               drop_qr=bool(body.get("drop_qr")))
                 return self._json({"ok": True, "message": "已保存", "data": data})
+            if u.path == "/api/join/plan":
+                # 只查不写：先让人看清楚"还差多少、大概要多久"，再决定要不要动
+                try:
+                    data = J.plan(str(body.get("label") or ""))
+                except J.JoinError as exc:
+                    return self._json({"ok": False, "error": str(exc)}, 400)
+                return self._json({"ok": True, "data": data})
+            if u.path == "/api/join/start":
+                if _round_busy():
+                    return self._json({"ok": False,
+                                       "message": "有一轮在跑，等它结束再补"}, 409)
+                ok, msg = _JOIN.start(str(body.get("label") or ""),
+                                      gap=body.get("gap") or J.GAP_DEFAULT,
+                                      limit=_as_int(body.get("limit"), 0))
+                return self._json({"ok": ok, "message": msg}, 200 if ok else 409)
+            if u.path == "/api/join/cancel":
+                changed = _JOIN.cancel()
+                return self._json({"ok": changed,
+                                   "message": "已请求停止" if changed else "没有在跑的补入群"})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()

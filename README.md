@@ -84,11 +84,15 @@ python -m pytest tests/ -q     # 464 项测试
   ⚠️ 二维码**不会**被贴进帖子，而是解成链接再发：帖子里的码要读者先存图再扫，中间掉一半人；
   而且贴图要走 CLI 的分片上传协议，MCP 直连通道没有那个能力（多号轮换全建立在这条通道上）。
   三键：`PUBLISH_GROUP_URL` / `PUBLISH_GROUP_QR` / `PUBLISH_GROUP_INVITE`（文案），都空 = 不加这一行。
+- **补入频道**：发帖的**第三个前提** —— 号不在目标频道里，发出去就是「当前暂无权限」（token 有效不代表能发）。
+  选一个号 →「查缺口」（只读，真打一次 QQ）看还差多少 →「开始补」按**投放池**逐个加入：
+  25 秒一个、满员频道自动跳过、其它原因立刻停，进度和日志实时可见，随时可以停。
+  每次启动都重新算缺口，所以停掉、隔天、换台机器再点都是接着补（不用管「跑到哪了」）。
 - **跑一轮**：演练或真跑，日志实时滚动，阶段可只挑几个
 - **日志与日报**：增量读 `data/daily/run.log`；手动补跑的日报单独放 `data/daily/manual/`（不覆盖计划任务那份）
 
 ```bash
-python tools/build_app.py             # 重新打 exe（需 pyinstaller）
+.venv-clean/Scripts/python.exe tools/build_app.py   # 重新打 exe（干净环境，PyInstaller 装在这份 venv 里）（需 pyinstaller）
 python -m qqdrive.webui --port 8765   # 源码模式直接起服务
 ```
 

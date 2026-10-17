@@ -276,6 +276,30 @@ def main() -> int:
                                       drop_qr: !o.qr_exists})});
         }""", _orig)
 
+        print("\n— 补入频道（只读：绝不点「开始补」）—")
+        # ⚠️ 这一段**绝不点**「开始补」：那是真把这个号加进几十个频道，
+        #    不可撤销、还烧每天的入群额度。只验面板、下拉、按钮态，
+        #    以及「查缺口」的反馈是不是人话（联网就给真数字，断网就说原因）。
+        check(pg.locator("#joinPanel").is_visible() and pg.locator("#joinAcct").is_visible(),
+              "「补入频道」面板在首屏（账号下拉 + 日志框）")
+        check(pg.locator(".acct [data-join]").count() >= 1,
+              "每个发帖号后面有「补入群」入口")
+        n_opt = pg.evaluate(
+            """() => [...document.querySelectorAll('#joinAcct option')]
+                     .filter(o => !o.disabled).length""")
+        check(n_opt >= 1, "账号下拉列出了可用的号", f"{n_opt} 个")
+        check(pg.locator("#joinStopBtn").is_disabled(), "没在跑时「停止」是禁用的")
+        if n_opt >= 1:
+            first = pg.evaluate(
+                """() => { const o = [...document.querySelectorAll('#joinAcct option')]
+                           .find(x => !x.disabled); return o ? o.value : ''; }""")
+            pg.select_option("#joinAcct", first)
+            pg.click("#joinPlanBtn")
+            # 真打一次 QQ（只读接口）。断网/令牌过期时也必须有明确原因，不能空着。
+            check(wait_for(lambda: any(k in pg.inner_text("#joinMsg")
+                                       for k in ("投放池", "查不到", "号池", "token")), 30000),
+                  "「查缺口」有明确反馈", pg.inner_text("#joinMsg")[:80])
+
         print("\n— 空状态与错误处理 —")
         # 下面这条是**故意**不戴令牌的：它招来的 403 / console.error 是预期结果，
         # 不能算进「全程无异常」，否则这套回归永远显示 1 项失败、真 bug 会被掩盖。

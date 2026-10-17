@@ -19,7 +19,8 @@
     "   另一回事。2026-10-16 实测：三个号 token 全有效，但只有主号加过频道 ⇒",
     "   轮换到二号/三号时整轮 `ChannelError: 当前暂无权限`，`ok=0`。",
     "   查：python -m qqdrive qq-accounts --joins",
-    "   补：python tools/join_pool.py <该号的 token 文件>",
+    "   补：运营台「补入频道」面板 —— 选这个号 → 查缺口 → 开始补",
+    "       命令行等价物：python tools/join_pool.py <该号的 token 文件>",
     "   （补的是**投放池**，不是这个文件里的白名单 —— 见 .env 的 PUBLISH_ALLOWED_GUILDS）"
   ],
   "accounts": [

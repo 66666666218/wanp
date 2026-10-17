@@ -53,6 +53,11 @@ class RoundRunner:
                 "opts": self._opts,
             }
 
+    def running(self) -> bool:
+        """在跑吗（给"补入频道要不要等"这类互斥判断用，别为此拉一遍全量状态）。"""
+        with self._lock:
+            return self._running
+
     def _emit(self, line: str) -> None:
         with self._lock:
             self._lines.append(str(line))

@@ -67,6 +67,12 @@
   .acct .fp{color:var(--dim2);font-size:11px}
   .acct .rt{margin-left:auto;display:flex;gap:6px;align-items:center}
 
+  .jwrap{display:flex;align-items:center;gap:10px;margin:12px 0 0}
+  .jbar{flex:1;height:8px;border-radius:99px;background:var(--line);overflow:hidden}
+  .jbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#4c8dff,#7a5cff);border-radius:99px;transition:width .3s}
+  .jbar.done i{background:var(--ok)}
+  .jbar.bad i{background:var(--bad)}
+
   .runbar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
   .seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
   .seg button{border:0;border-radius:0;background:transparent;padding:6px 13px;color:var(--dim)}
@@ -176,6 +182,36 @@
         <button class="sm primary" id="addAcct">+ 扫码登录新号</button>
       </div>
       <div class="pb" id="accts"><div class="empty">加载中…</div></div>
+    </div>
+  </div>
+
+  <div class="panel" id="joinPanel" style="margin-bottom:14px">
+    <div class="ph">补入频道<span class="tip">发帖的第三个前提：号不在频道里，发出去就是「当前暂无权限」</span>
+      <span class="sp"></span>
+      <span id="joinBadge" class="badge b-dim">未开始</span>
+    </div>
+    <div class="pb">
+      <div class="runbar">
+        <label class="row" style="color:var(--dim);gap:6px">账号
+          <select id="joinAcct"><option value="">读取号池中…</option></select>
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">间隔
+          <input type="number" id="joinGap" min="5" max="120" value="25" style="width:62px">秒
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">本次上限
+          <input type="number" id="joinLimit" min="0" max="300" placeholder="全部" style="width:74px">
+        </label>
+        <button id="joinPlanBtn">查缺口</button>
+        <button class="primary" id="joinStartBtn">开始补</button>
+        <button class="danger" id="joinStopBtn" disabled>停止</button>
+        <span class="sp"></span>
+        <span id="joinMsg" style="color:var(--dim2);font-size:11.5px"></span>
+      </div>
+      <div class="jwrap"><div class="jbar" id="joinBar"><i></i></div><span id="joinPct" class="mono">0/0</span></div>
+      <pre class="logbox" id="joinLog" style="margin-top:10px;border:1px solid var(--line);border-radius:9px;overflow:auto">选好账号 → 点「查缺口」看看还差多少 → 再点「开始补」。</pre>
+      <div class="warnline">按<b>投放池</b>补齐（白名单 ∪ 台账 ∪ 已加入），不是那 30 个白名单 —— 投放目标是全池。
+        25 秒一个，满员频道自动跳过，其它原因立刻停（重试到成功＝撞风控）。中途可停；
+        下次再点会<b>重新算缺口</b>接着补，不用管"跑到哪了"。</div>
     </div>
   </div>
 
@@ -431,10 +467,12 @@ async function loadAccounts() {
     else if (!a.token_ok) badge = '<span class="badge b-bad">token 取不到</span>';
     else if (a.cooling) badge = `<span class="badge b-warn">冷却 ${Math.ceil(a.cooldown_left/60)} 分钟</span>`;
     const cur = a.label === d.current ? '<span class="badge b-acc">当前</span>' : "";
+    const fix = (a.enabled && a.token_ok)
+      ? `<button class="sm" data-join="${esc(a.label)}">补入群</button>` : "";
     return `<div class="acct">
       <span class="nm">${esc(a.label)}</span>
       <span class="fp mono">${a.fingerprint ? esc(a.fingerprint) : "—"}</span>
-      <span class="rt">${cur}${badge}</span>
+      <span class="rt">${cur}${badge}</span>${fix}
     </div>`;
   }).join("") + `<div style="margin-top:10px;color:var(--dim2);font-size:11.5px">
       ${d.usable} 个可用 / 共 ${d.total} 个${d.phantom.length?` · 幽灵号：${esc(d.phantom.join("、"))}`:""}
@@ -474,7 +512,7 @@ function loginPoll() {
         clearInterval(loginTimer); loginTimer = null;
         if (d.phase === "success") {
           toast("新号已加入轮换池", "good");
-          loadAccounts(); loadOverview();
+          loadAccounts(); loadOverview(); joinAccounts();
         }
       }
     } catch (e) {
@@ -501,6 +539,143 @@ $("#grpFile").onchange = e => grpUpload(e.target.files && e.target.files[0]);
 $("#grpDrop").addEventListener("drop", e => {
   const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
   if (f) grpUpload(f);
+});
+
+/* ---------- 补入频道 ---------- */
+// 发帖的第三个前提：号得在目标频道里。这里按**投放池**给它补齐。
+let joinTimer = null, joinNext = 0, joinSeq = -1, joinBuf = "";
+
+function joinSay(msg, kind) {
+  const el = $("#joinMsg");
+  el.textContent = msg || "";
+  el.style.color = kind === "bad" ? "var(--bad)" : kind === "ok" ? "var(--ok)" : "var(--dim2)";
+}
+
+async function joinAccounts() {
+  const sel = $("#joinAcct");
+  const keep = sel.value;
+  try {
+    const d = await api("/api/accounts");
+    const opts = d.accounts.map(a => {
+      const usable = a.enabled && a.token_ok;
+      const why = !a.enabled ? "（已停用）" : !a.token_ok ? "（token 取不到）" : "";
+      return `<option value="${esc(a.label)}"${usable ? "" : " disabled"}>${esc(a.label)}${why}</option>`;
+    });
+    sel.innerHTML = opts.length ? opts.join("") : '<option value="">（号池是空的）</option>';
+    if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+  } catch (e) { /* 号池读不到不影响页面其它部分 */ }
+}
+
+function joinRender(d) {
+  const c = d.counters || {};
+  const total = c.total || 0, done = c.done || 0;
+  const pct = total ? Math.min(100, Math.round(done / total * 100)) : 0;
+  const bar = $("#joinBar");
+  bar.firstElementChild.style.width = pct + "%";
+  bar.className = "jbar" + (c.failed ? " bad" : (!d.running && total && done >= total ? " done" : ""));
+  $("#joinPct").textContent = done + "/" + (total || "—");
+
+  const b = $("#joinBadge");
+  if (d.running) { b.className = "badge b-acc"; b.textContent = d.stopping ? "停止中…" : "补入中 · " + d.label; }
+  else if (c.failed) { b.className = "badge b-bad"; b.textContent = "已中断"; }
+  else if (total && done >= total) { b.className = "badge b-ok"; b.textContent = "完成 · 成功 " + c.ok; }
+  else if (d.finished_at) { b.className = "badge b-dim"; b.textContent = "结束 · 成功 " + c.ok; }
+  else { b.className = "badge b-dim"; b.textContent = "未开始"; }
+
+  $("#joinStartBtn").disabled = !!d.running;
+  $("#joinPlanBtn").disabled = !!d.running;
+  $("#joinStopBtn").disabled = !d.running;
+  if (d.error) joinSay(d.error, "bad");
+}
+
+async function joinTick() {
+  const first = joinSeq < 0;
+  let d = await api("/api/join?since=" + (first ? -1 : joinNext));
+  if (d.seq !== joinSeq) {
+    // 换了一轮（或首次）：必须重取全量，否则会把上一轮的偏移拼到这一轮上
+    joinSeq = d.seq;
+    if (!first) d = await api("/api/join?since=-1");
+    joinBuf = (d.lines || []).join("\n");
+  } else if (d.lines && d.lines.length) {
+    joinBuf += (joinBuf ? "\n" : "") + d.lines.join("\n");
+  }
+  joinNext = d.next;
+  const box = $("#joinLog");
+  box.textContent = joinBuf || "（暂无输出）";
+  box.scrollTop = box.scrollHeight;
+  joinRender(d);
+  if (!d.running && joinTimer) { clearInterval(joinTimer); joinTimer = null; }
+  return d;
+}
+
+function joinStartPoll() {
+  if (joinTimer) return;
+  joinTimer = setInterval(() => { joinTick().catch(e => joinSay(e.message, "bad")); }, 1000);
+}
+
+async function joinPlanRun() {
+  const label = $("#joinAcct").value;
+  if (!label) { joinSay("号池里还没有可用的号", "bad"); return; }
+  const btn = $("#joinPlanBtn");
+  btn.disabled = true;
+  joinSay("正在问 QQ：这个号现在在哪些频道里…");
+  try {
+    const d = await api("/api/join/plan", {method: "POST", body: {label}});
+    const gap = Math.max(5, Math.min(120, parseInt($("#joinGap").value || "25", 10) || 25));
+    let msg = `投放池 ${d.pool} · 已覆盖 ${d.joined} · 缺口 ${d.todo}`;
+    if (d.todo) msg += `　预计约 ${Math.round(d.todo * gap / 60)} 分钟`;
+    if (d.extra) msg += `　（另有 ${d.extra} 个在池外，不补）`;
+    joinSay(msg, d.todo ? "" : "ok");
+    joinBuf = `「${d.label}」覆盖投放池 ${d.joined}/${d.pool}，缺口 ${d.todo} 个。`
+      + (d.sample.length ? "\n先补这些：\n" + d.sample.map(s => "  · " + s).join("\n") : "")
+      + (d.todo ? "\n点「开始补」动手（满员频道会自动跳过）。" : "\n✅ 已经全覆盖，不用补。");
+    $("#joinLog").textContent = joinBuf;
+  } catch (e) {
+    joinSay(e.message, "bad");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function joinStart() {
+  const label = $("#joinAcct").value;
+  if (!label) { joinSay("先选一个发帖号", "bad"); return; }
+  const gap = Math.max(5, Math.min(120, parseInt($("#joinGap").value || "25", 10) || 25));
+  const limit = parseInt($("#joinLimit").value || "0", 10) || 0;
+  const planTxt = ($("#joinMsg").textContent || "（还没查缺口，开始后会先算一遍）");
+  if (!confirm(`给「${label}」补齐频道？\n\n${planTxt}\n\n间隔 ${gap} 秒一个，中途可以点「停止」。\n`
+    + `这个动作会真的把这个号加进那些频道。`)) return;
+  try {
+    await api("/api/join/start", {method: "POST", body: {label, gap, limit}});
+    joinSeq = -1; joinBuf = ""; joinNext = 0;
+    $("#joinLog").textContent = "已开始，正在问 QQ…";
+    joinSay("已开始…", "ok");
+    joinStartPoll();
+  } catch (e) {
+    joinSay(e.message, "bad"); toast(e.message, "bad");
+  }
+}
+
+$("#joinPlanBtn").onclick = joinPlanRun;
+$("#joinStartBtn").onclick = joinStart;
+$("#joinStopBtn").onclick = async () => {
+  try { await api("/api/join/cancel", {method: "POST", body: {}}); joinSay("已请求停止…"); }
+  catch (e) { joinSay(e.message, "bad"); }
+};
+
+// 「发帖号」卡片里每个号后面挂一个「补入群」——点它就切到这个面板并查缺口
+$("#accts").addEventListener("click", e => {
+  const b = e.target.closest("[data-join]");
+  if (!b) return;
+  const label = b.getAttribute("data-join");
+  const sel = $("#joinAcct");
+  if (![...sel.options].some(o => o.value === label)) {
+    joinSay("这个号补不了（token 取不到或已停用）", "bad");
+    return;
+  }
+  sel.value = label;
+  $("#joinPanel").scrollIntoView({behavior: "smooth", block: "center"});
+  joinPlanRun();
 });
 
 $("#addAcct").onclick = async () => {
@@ -925,8 +1100,11 @@ async function boot() {
     $("#live").className = "dot off"; $("#liveTxt").textContent = "未连接";
     return;
   }
-  await Promise.all([loadOverview(), loadRounds(), loadAccounts(), loadPool(), loadGroup()]);
+  await Promise.all([loadOverview(), loadRounds(), loadAccounts(), loadPool(), loadGroup(),
+                     joinAccounts()]);
   checkRunning();
+  // 刷新页面时可能正有一个补入频道在跑（后台线程不受页面影响）—— 接上它的进度
+  joinTick().then(d => { if (d && d.running) joinStartPoll(); }).catch(() => {});
 }
 
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString("zh-CN"); }, 1000);

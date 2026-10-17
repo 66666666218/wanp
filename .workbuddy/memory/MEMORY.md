@@ -10,22 +10,12 @@
 - 「白天发不出去」不是铁律（10-14 白天限流是迅雷建链全失败撞的；修好后白天 ok=5、限流 0）。
 - 节奏：每日 **8 轮**（北京 00/03/06/09/12/15/18/21，计划任务 `qqqindao-daily`，轮内 30s/条），**不并发**（`IgnoreNew` + `PT2H`，别为"并发"改频率），`WakeToRun=true`，**没有开机自启**。
 
-## 网盘简介（需求方口径：发出去的资源必须带简介）
+## 网盘层（简介 / 夸克原图 / 去引流）
 
-- 三盘同一目录名 **`监控简介`**；百度 `list_dir` 只认绝对路径 `/监控简介`，`clean_intro._resolve_intro_path()` 做名字→路径。
-  百度/迅雷内 `简介.doc`(2.98MB)+3 图；夸克内 `热点监控第一时间获取.doc`(3.28MB)+3 图。图 = `招抖音代发小助手.jpg`/`网盘热点监控.jpg`/`招兼职代发日入200-500.jpg`。
-- 键 `PAN_INTRO_{QUARK,BAIDU,XUNLEI}_DIR`，值是**盘内目录名不是路径**。上传 `tools/upload_intro.py {quark,baidu,xunlei} <文件> [--name]`：
-  夸克 host 是 **`{bucket}.pds.quark.cn`**（接口给的 `pds.quark.cn` 无 DNS），PUT 后必须 `CompleteMultipartUpload` 再 `finish` 否则 `43001`；
-  百度分片走 `d.pcs.baidu.com`（form+bdstoken，单片 ≤4MB）；迅雷 `upload_type` 必须是**整数 2**，OSS 表单 POST 返 204 即成功。
-- ⚠️ `captcha_invalid` 自愈靠 `xt._json(r)`（转成 `_CaptchaExpired`）；裸 `r.json()` 让 `_with_captcha_retry` **永不触发**，症状＝「迅雷上传/删除过一阵子神秘失效」，易误读成"没有删除原语"。第二参必须传 `cred`（续同一个号）。
-- ✅ 迅雷删除 `DELETE /drive/v1/files/{id}`（`/trash` 不是删除接口，404 视作成功）；上传**幂等** ⇒ 换图必须**先删后传**（`tools/xunlei_replace_intro.py`）。`XunleiCleanClient.delete_files` 仍**跳过**（口径未定）。
-- 夸克原图**拿不到**：`file/download` 一取就 403 `RequestDeniedByCallback`（OSS 前回调 `drive-auth…/checkplay` 校验 referer/cookie/ip/x-ulrp，换 4 域名+cookie+全套头都过不去）；`thumbnail`/`quick` 401、`sharepage` 404、`sp` 签名锁死。**只有 `preview_url`**（≈120KB webp），要原图只能让用户发。
-- 判可扫性用 **zbar**：OpenCV `QRCodeDetector` 对圆点彩色码+logo 识别差，解不出≠图糊。`qm.qq.com/q/…` 是 QQ 加好友码，**微信扫不出来**。
-- Layer 2：`PUBLISH_CLEAN_DRYRUN=false`（回退改 true）；只读预览 `tools/dryrun_clean.py {quark,baidu,xunlei} <目录名>`。
-  ⚠️ 百度「加简介」唯一通路是**建链时并进分享**（`BaiduOwnSource.pool()` 把简介路径并进 `share_paths`），`opera=copy` 路由是死的（`copy_supported=False`），别再试。
-  ⚠️ `监控简介` 能过 `looks_like_resource` 但**不是资源**，三盘都跳过它及内容（抓到过 `简介.doc` 被选中建链）。
-  `promo.PROTECT_NAMES` 3 个写死（`简介.doc`/`热点监控第一时间获取.doc`/`招兼职代发日入200-500.jpg`）：STRONG_PATTERNS 含 `代发日入` 会误伤，而"运行时现取名单"在凭据故障时会凭空消失。
-  ⚠️ 判引流前先分清「我们自己的业务词」——整组「代发」都可能是我们的。**动删除前先确认归属。** 迅雷「加简介」在 `xunlei.share_existing()` 内完成，「去引流」仍跳过。
+- 细节在 **`.workbuddy/memory/reference-pan.md`**（`监控简介` 三盘目录、上传 host 与分片口径、
+  `captcha_invalid` 自愈、迅雷删除、夸克拿不到原图的 403、Layer 2 去引流/加简介）。
+- 只记三条每天要用的：① 三盘简介目录统一叫 `监控简介`，键是 `PAN_INTRO_{QUARK,BAIDU,XUNLEI}_DIR`（值是盘内目录名）；
+  ② `PUBLISH_CLEAN_DRYRUN=false` 是真跑，回退改 true；③ 简介目录**不是资源**，三盘都要跳过。
 
 ## 多 QQ 发帖号
 
@@ -37,7 +27,7 @@
 - ⚠️ 幽灵号：取不到 token 的号不计数、不占轮换位（否则 rotate 到它抛 AuthError，**每隔一次失败一次**，比单号还差）。
 - 撞限流立即冷却（MAX_FAILS=1、30 分钟）并换号；单号时整套不介入（`tries = len(pool) or 1`）。
 - ⚠️ 日志回调属性**不能叫 `self._log`**（会盖掉 `Publisher._log(res, draft)`，报 `'NoneType' object is not callable`）。用 `_notice`。
-- 🚨 **发帖第三前提：这个号得在目标频道里**（token 有效 ≠ 能发帖）。自查 `qq-accounts --joins`，补齐 `tools/join_pool.py <token>`（25s 间隔、可断点续跑）。
+- 🚨 **发帖第三前提：这个号得在目标频道里**（token 有效 ≠ 能发帖）。自查 `qq-accounts --joins`，补齐走运营台「补入频道」面板（或 `tools/join_pool.py <token>`）。
 - ⚠️ 投放池 ≠ config 白名单：allowed = config 30 ∪ state=ok ∪ 已加入（并集，10-17 后 87）。`pick_targets` 从 `store.list_channels()` 挑。
 - ⚠️ 满员频道（`频道成员人数已达上限`）是**永久**条件，只能换号重试；判定复用 `prospector.is_permanent_join_error()`。
 - 🚨 「当前暂无权限」两种成因、QQ 同一句话：① 版块永久不可发（该拉黑）② **这个号没入群（绝不能拉黑）**。用 `publisher._account_out_of_guild()` 区分，`PublishResult.account_not_joined` **不并入 `blocked`**。
@@ -65,9 +55,25 @@
 - ⚠️ 网盘链**仍留在帖子里**（直接能转存转化最好，也避免"只给群不给链"被判纯广告）。要"先加群才给链"得换分享链来源。
 - ⚠️ `Content-Length > limit` 必须**先读完请求体再拒绝**，否则残留字节被当成下一个请求（症状：传一张大图后整个页面 404）。
 
+## 补入频道（2026-10-17 做进界面）
+
+- 界面版 = `webui/join.py`（`JoinRunner`）+ `GET /api/join?since=`、`POST /api/join/{plan,start,cancel}`；
+  面板「补入频道」占整行（`grid2` 之后、「手动跑一轮」之前），每个号行尾还有「补入群」按钮切过去。
+  命令行 `tools/join_pool.py` 仍在，**口径必须与它逐字一致**（三源并集 / 25s / 永久跳过 / 其它立刻停）。
+- 流程分两步：**查缺口**（只读，真打一次 QQ）→ **开始补**（`confirm`）。**开始补是真加频道、不可撤销**，
+  所以 `ui_test` 里绝不点它。**续跑不存断点文件** —— 每次启动重新问 `get-my-join-guild-info` 算缺口，
+  停掉/隔天/换机器都接着补，也避免"断点与真实状态不一致"这类最难查的 bug。
+- ⚠️ `mark_joined` / `record_join_error` 都是 **UPDATE 不建行**：只在白名单/台账里、从没采集到的频道
+  在 `channel` 表里没行 ⇒ 两次写入都空转（加入白做、失败原因留不下）。已加 `ensure_row()`
+  （`upsert_channel(Channel(guild_id=gid))` 空壳行，不覆盖已有名字/人数）。`join_pool.py` 也有这坑，
+  只是白名单那几个恰好都被采集过。
+- ⚠️ `msgRspSortGuilds` **缺键 ⇒ 直接停**（"查不出来"），只有空列表才当"这号一个都没加"。混淆＝把整池重加一遍。
+- 停止要能打断 25 秒等待：`asyncio.to_thread(cancel.wait, gap)`，用 `asyncio.sleep` 会白等半分钟。
+- 与「跑一轮」互相 409（`_join_busy()` / `_round_busy()`）：都打 QQ、都写库，同时跑日志会串。
+
 ## 本地运营台（2026-10-17 从零封装）
 
-- 形态：本地 Web 控制台 + 单文件 exe。`python -m qqdrive.webui`；`tools/build_app.py` → `dist/QQ频道运营台.exe`（onefile `--console`，关窗口=停服务，唯一可靠退出方式）。面板：概览 / 最近 8 轮（含按号）/ 三号状态 / 投放池 / 黑名单撤销 / 台账 / 增量日志 / 日报 / 一键跑一轮 / 群引流 / 加号扫码登录。
+- 形态：本地 Web 控制台 + 单文件 exe。`python -m qqdrive.webui`；`tools/build_app.py` → `dist/QQ频道运营台.exe`（onefile `--console`，关窗口=停服务，唯一可靠退出方式）。
 - **数据根 = exe 所在目录**（`sys.executable` 父目录），`main()` 先 `os.chdir` 再 `load_config()`（`DB_PATH`/`DAILY_REPORT_DIR` 是相对路径）。onefile 的 `__file__` 在 `%TEMP%` 解包目录，拿它当根会丢数据。
 - ⚠️ 打包后不许裸 `print` 带 emoji（GBK `UnicodeEncodeError` 在 `main()` 里 ⇒ **服务没起就退出**，双击只见窗口一闪）。统一 `server._say()`。
 - ⚠️ `write_report()` 按天单文件 ⇒ 手动补跑**必须**写 `data/daily/manual/`（已踩，09:00 被冲掉）。`latest_report()` 支持 `auto:`/`manual:` 前缀。
@@ -76,10 +82,13 @@
 - CSRF：只绑 `127.0.0.1`；写接口要 `X-QQ-Token` + Origin/Referer 校验；token 对外只出 sha8。静态资源用 `os.path.basename` 压掉 `../`，穿越返 404（放跑一个就是 `.env` 被读走）。
 - 页脚「作者 zhou031208n（微信/QQ 同号）+ 打赏码」`static/reward.jpg`：原图整屏截图缩到 124px 时码只剩 ~50px **手机扫不动**，已裁 677×739、显示 155px 才可扫。
 - **加号**：出码 → 扫码 → 导 token 到 `~/.qqdrive/tokenN` + 登记 `config/qq_accounts.json`。
-  CLI 契约：`login --json` 已登录会拒绝，**必须带 `--yes`**；`data.qr_code` 是**裸 base64**、`verification_uri` 兜底、`expires_in_s=599`；`poll-token` 阻塞最长 10 分钟；stdout 夹日志行 ⇒ 解析要**从最后一行能解析的 JSON 取**。
-  ⚠️ 实现必须放 `src/`（**exe 里没有 `tools/`**）；号池文件坏了抛 `AccountsFileError`（不是 `SystemExit`，那会弄死服务端线程）；取消/成功后**要把二维码撤掉**。
-- 回归：`tools/ui_test.py <url>`（44 项）、`ui_test2.py <url>`（11 项）。"无令牌写请求"那条是**故意**的，其 403 已从异常清单排除。
+  CLI 契约：`login --json` 已登录会拒绝，**必须带 `--yes`**；`data.qr_code` 是**裸 base64**、`expires_in_s=599`；
+  `poll-token` 阻塞最长 10 分钟；stdout 夹日志行 ⇒ 解析要**从最后一行能解析的 JSON 取**。
+  ⚠️ 实现必须放 `src/`（**exe 里没有 `tools/`**）；号池坏了抛 `AccountsFileError`（不是 `SystemExit`，
+  那会弄死服务端线程）；取消/成功后**要把二维码撤掉**。
+- 回归：`tools/ui_test.py <url>`（49 项）、`ui_test2.py <url>`（11 项）。"无令牌写请求"那条是**故意**的，其 403 已从异常清单排除。
   ⚠️ 只能跑一次的断言真踩过三次：残留扫码会话（先 `#loginCancel` 再等 `#loginGo`）、拿"跑前就成立"的条件当同步点、`ok = wait_for(...)` 遮蔽全局计数。
+  ⚠️ 端口被上一次的旧实例占着时服务会**自动退到下一个端口**，测试却还打老端口 ⇒ 先看启动日志里打印的 URL。
 
 ## 换机器 / 打包
 
@@ -89,7 +98,7 @@
 - wheel 必须带 `webui/static/`（`package-data`），否则 `pip install .` 后页面 404；exe 那条是 `--add-data` 塞的。
 - 绿色版首启自举：`.env` + `config/accounts.json`（模板来自 `_MEIPASS/config-tpl`，**只带 example**）+ `data/daily`。⚠️ `qq_accounts.json` **故意不铺**（会造幽灵号）。
 - 干净环境验证三件套：① 空 venv `pip install .` ② 仓库外 CWD 导全部模块 ③ 空目录丢 exe 打 12 个接口 + 中文带空格括号路径再打一遍。
-- ⚠️ 依赖时序的 UI 断言会骗人：`ui_test2.py` 的 409 原来"等 300ms 再打第二枪"，干净机器上几十毫秒就结束 ⇒ 第二枪合法 200。已改 `Promise.all` + 补单测。
+- ⚠️ 依赖时序的 UI 断言会骗人：`ui_test2.py` 的 409 原来"等 300ms 再打第二枪"，干净机器上几十毫秒就结束 ⇒ 第二枪合法 200（已改 `Promise.all` + 补单测）。
 
 ## 环境 / 约定
 
@@ -97,5 +106,5 @@
 - 常备脚本（`tools/`）：`join_pool` `unblock` `pool_audit` `upload_intro` `xunlei_replace_intro` `dryrun_clean` `build_app` `add_qq_account` `ui_test` `ui_test2`。
 - 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian`。迅雷盘 29.7/30.1 TB，基本别想转存，走 `find_existing` 存量直发。
 - ⚠️ `mkdir`/路径带括号**必须引号包住**（10-16 曾炸出 9 个垃圾目录 `(GBK`/`OEM`/…）。`rm -rf build dist` 会被安全闸拦（80 文件 > 阈值），PyInstaller 自带 `--noconfirm --clean`。
-- 行尾**混合**：`CHANGELOG`/`README.md`/`.env.example`/`tests/test_system.py`/`src/**`（除 `webui/{server,login,data,runner,group}.py`、`webui/static/*`、`services/{baidu,envfile,group_invite}.py`）是 CRLF；`tools/*`、`tests/{test_webui,test_portability,test_group_invite}.py`、本文件是 LF。改错会造上千行噪音 diff。
+- 行尾**混合**：`CHANGELOG`/`README.md`/`.env.example`/`tests/test_system.py`/`src/**`（除 `webui/{server,login,data,runner,group,join}.py`、`webui/static/*`、`services/{baidu,envfile,group_invite}.py`）是 CRLF；`tools/*`、`tests/{test_webui,test_portability,test_group_invite,test_join}.py`、`config/*.json`、本文件是 LF。改错会造上千行噪音 diff（`Path.write_text` 在 Windows 上默认写 CRLF —— 改 LF 文件必须 `write_bytes`）。
 - ⚠️ `curl` 在本机默认走代理（`HTTP_PROXY=127.0.0.1:19548`）⇒ 打本地接口全加 `--noproxy '*'`。
