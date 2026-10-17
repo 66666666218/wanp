@@ -510,9 +510,12 @@ $("#logBottom").onclick = () => { const p = $("#fileLog"); p.scrollTop = p.scrol
 
 /* ---------- 日报 ---------- */
 async function loadReport(name) {
-  const d = await api("/api/report" + (name ? "?name=" + encodeURIComponent(name) : ""));
-  if (!d.files || !d.files.length) { $("#reportMd").textContent = "还没有日报"; $("#repPick").innerHTML = ""; return; }
   const sel = $("#repPick");
+  // 切回本 Tab 时（不传参）要停在下拉当前选中的那份，
+  // 否则每次切 Tab 都会被重置回最新一份，用户刚翻的旧日报就白翻了。
+  if (!name) name = sel.value;
+  const d = await api("/api/report" + (name ? "?name=" + encodeURIComponent(name) : ""));
+  if (!d.files || !d.files.length) { $("#reportMd").textContent = "还没有日报"; sel.innerHTML = ""; return; }
   sel.innerHTML = d.files.map(f =>
     `<option value="${esc(f.name)}">${f.kind === "manual" ? "🖐 手动" : "⏱ 自动"} · ${esc(f.label)}</option>`).join("");
   sel.value = d.name;
