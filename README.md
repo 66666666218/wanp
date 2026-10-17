@@ -108,6 +108,8 @@ python -m pytest tests/ -q     # 464 项测试
 python -m qqdrive.webui --port 8765   # 源码模式直接起服务（默认开窗口，--browser / --no-browser 可切）
 
 powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Rounds 8 -Window "00:00-21:00"   # 改轮次频率（当前就是 8 轮 / 每 3 小时）
+powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Exe "D:\qq频道\QQ频道运营台\QQ频道运营台.exe"   # 指定跑哪份程序
+powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Dev      # 改回跑仓库的 daily.bat（开发用）
 powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Uninstall                          # 注销计划任务
 ```
 
@@ -123,6 +125,12 @@ powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Uninstall
 > 换机器就把这一个 exe 拷过去双击。
 >
 > ⚠️ 它默认**含个人数据**（网盘 cookie / 发帖号 token）—— 只给自己备份或换机器用。
+>
+> **装完之后，自动发帖也跑安装目录这一份**（2026-10-17 起）：计划任务的动作是
+> `QQ频道运营台.exe --daily`，数据根 = 安装目录，所以**窗口里看到的和自动跑的是同一套 `data/`**。
+> 以前计划任务跑的是仓库里的 `tools\daily.bat`，于是同一台机器上长出两套数据 ——
+> 仓库的 `data/` 每轮都在长，安装目录的 `data/` 冻在"装软件那一刻"，窗口里的记录永远不动。
+> 仓库那份现在只用于**开发**（`-Dev` 切回去）；两条路写的是两个 `data\`，别同时用。
 > 要发给别人，用 `python tools/make_installer.py --no-data` 打不含数据的包。
 > 打包要 `.venv-setup`（Py3.14 + PyInstaller + tkinter），不能用 `.venv-clean`（那份没有 tkinter）。
 

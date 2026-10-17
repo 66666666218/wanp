@@ -46,6 +46,30 @@ class PlanError(ValueError):
     """参数不合法 / 没法写配置。给人话，直接显示在界面上。"""
 
 
+# ---------- run.log 的写端 ----------
+#
+# 以前这两行是 `tools/daily.bat` 用 powershell `>>` 重定向写的。A 方案（计划任务
+# 直接跑 exe `--daily`）之后没有 bat 了，得由程序自己写 —— 而**读端正则**
+# （`webui/data.rounds` 的 `===== run at ... =====` 和 `=== [阶段] ===`）
+# 早就定死了格式，所以这里必须逐字对齐：多一个空格，面板上那一轮就消失了。
+
+def log_path() -> Path:
+    """轮次日志路径 —— 直接复用读端那一个出口，不另算一遍。"""
+    return D.log_path()
+
+
+def round_header(now: datetime | None = None) -> str:
+    """一轮的开头：`===== run at 2026-10-17 21:00:03 =====`。"""
+    now = now or datetime.now()
+    return f"===== run at {now:%Y-%m-%d %H:%M:%S} =====\n"
+
+
+def round_footer(code: int = 0) -> str:
+    """一轮的结尾：`exit=0`（任务计划程序的结果码只说明进程怎么退出，
+    真正说明这轮干了什么的是 run.log 里的这几行）。"""
+    return f"exit={int(code)}\n"
+
+
 # ---------- 计划任务 ----------
 
 def times_from_xml(text: str) -> list[str]:

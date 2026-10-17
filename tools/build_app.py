@@ -44,7 +44,10 @@ def main() -> int:
 
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--onefile", "--windowed",
+        # ⚠️ **不加 `--clean`**：它会先批量删 `build/` 里的临时文件，文件一多就被
+        #    沙箱的"批量删除闸"拦下来，报成"PyInstaller 失败"（其实还没开始打包）。
+        #    `--noconfirm` 够用：每次都会重写 spec 并按需重新分析。
+        "--noconfirm", "--onefile", "--windowed",
         "--name", name,
         "--paths", str(ROOT / "src"),
         # 前端单页（打包后从 sys._MEIPASS/qqdrive/webui/static 读）

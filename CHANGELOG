@@ -1,3 +1,34 @@
+- [2026-10-17 18:45] FEAT: **装完之后只有一套数据** —— 计划任务改成跑安装目录的程序（`QQ频道运营台.exe --daily`）。
+  · 起因（这是个一直在流血的问题）：计划任务的动作是仓库里的 `tools\daily.bat`，而**界面装在**
+    `D:\qq频道\QQ频道运营台`。于是同一台机器上长出两套 `data/`：仓库那份每轮都在长（含 18:00 那轮，
+    17:55 后的全部发帖记录），安装目录那份**冻在安装那一刻**（17:07）。用户在窗口里看到的进度、
+    投放池、发帖记录，永远是装机那天的 —— 越用越偏，而且没有任何地方会报错。
+  · 现在 `--daily` 是程序自己的入口：数据根 = exe 所在目录，装完就一套。
+    计划任务的动作变成 `<安装目录>\QQ频道运营台.exe --daily`，日志仍写 `data/daily/run.log`。
+  · 与 `daily.bat` 等价的三件事一件没少：① 工作目录切程序目录（`DB_PATH`/`DAILY_REPORT_DIR` 都是相对路径，
+    不切就会在任务计划程序的工作目录里另起一套空库）② `===== run at ... =====` 与 `exit=N`
+    ③ 这一轮所有输出落同一个 run.log。窗口化的 exe 没有控制台，**绝不弹窗** ——
+    一个 MessageBox 就能把一轮挂到 2 小时超时。
+  · 🚨 `qqdrive.cli` 的 `_out/_err` 走的是 **`sys.stdout.buffer.write(bytes)`**（为绕开控制台 GBK），
+    完全绕过文本层。第一版直接 `open(..., "a", buffering=1)`，于是：界面上的"实时日志"要攒够 8 KB 才动一下，
+    25 分钟的一轮看着像卡死（`daily.bat` 当年用 `python -u` 解决的正是这件事）。
+    现在 `open(log, "ab", buffering=0)` + `TextIOWrapper(newline="\n", write_through=True)`：
+    实测起跑 12 秒日志里就已经有 `=== [存活巡检] ===`。
+  · ⚠️ 顺带修出第二个洞：`_Tee.buffer` 原先只返回**第一个**有 buffer 的流 ⇒ 开发模式跑 `--daily` 时，
+    CLI 那些行只上了控制台、**一行都没进 run.log**（这是"日志里只有头尾两行"的原因）。改成 `_BufFan` 多路写。
+  · `install-daily-task.ps1` 加 `-Exe <路径>`（留空自动从卸载注册项的 `InstallLocation` 找）与 `-Dev`
+    （退回 `daily.bat`，仓库开发用）。`tools\daily.bat` 保留，注释里写明 DEV ONLY。
+  · 迁移顺序：重打 exe → 打**带数据**的安装包 → 静默装回原目录（`.env`/`config`/`data` 同名覆盖，
+    `~/.qqdrive/token*` 已存在不覆盖）→ 重新注册计划任务。装之前把安装目录旧库备份到
+    `D:\qq频道\_backup_20261017\`（48 MB）。
+  · 验证：临时目录（**中文 + 空格路径**）里跑 `--daily --stages retire,sync` → `exit=0`、
+    三个号真实回到 66/85/65 → 并集 86、日报写进临时目录（不是仓库）、**没有** `ui.log`；
+    再用临时计划任务跑同一个 exe → `State=Ready / LastTaskResult=0`、run.log 里 `exit=0`（跑完删任务）。
+    仓库 `data/` 全程零改动（run.log 仍是 18:25 的 458083 字节）。
+  · 测试：`test_plan.py` 加 5 项（写端格式要被读端正则吃下、`log_path` 读写同一出口、
+    `daily.bat` 必须纯 ASCII+CRLF+无 BOM —— 这条已经坏过两次）；`test_window.py` 加 9 项
+    （`--daily` 必须在 `_setup_stdio`/argparse 之前分出去、参数透传、位置无关、头尾写法、
+    崩了也要留 `exit=1` 和栈、CLI 的 `.buffer` 写入要进日志、跑完还原 stdout）→ 全量 **600 passed**。
 - [2026-10-17 18:05] FEAT: **「运行计划」面板** —— 一天跑几轮、下次几点、每轮打几个，现在软件里能看也能改。
   · 起因：这三件事以前全在软件外面（计划任务 + `.env`），界面上只有一句**写死的**
     「每 3 小时一轮 · 8 轮/天」。改过计划任务它也不会变 —— 看着是信息，其实是装饰。

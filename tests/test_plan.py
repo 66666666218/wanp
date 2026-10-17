@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -218,3 +219,52 @@ def test_set_params_keeps_env_untouched_on_error(envfile):
     with pytest.raises(P.PlanError):
         P.set_params({"targets": 9, "limit": 0})   # 第二个不合法 ⇒ 一个都不许写
     assert (envfile / ".env").read_text(encoding="utf-8") == before
+
+
+# ---------- run.log 的写端 ----------
+#
+# A 方案（计划任务直接跑 `QQ频道运营台.exe --daily`）之后，一轮的开头/结尾
+# 由程序自己写 —— 以前是 `tools/daily.bat` 里 `>>` 重定向出来的。
+# 这两行是**读端的契约**：`data.rounds()` 按 `===== run at ... =====` 切轮，
+# 少一个空格，界面上那一轮就整条消失，而且看起来像"今天没跑"。
+
+
+def test_round_header_matches_reader():
+    """写出来的开头必须能被读端的正则吃下（逐字对齐，不是"差不多"）。"""
+    from qqdrive.webui import data as D
+
+    line = P.round_header(datetime(2026, 10, 17, 21, 0, 3))
+    m = D._ROUND_RE.match(line.strip())
+    assert m is not None
+    assert m.group(1) == "2026-10-17 21:00:03"
+
+
+def test_round_header_zero_pads():
+    assert P.round_header(datetime(2026, 1, 2, 3, 4, 5)) == "===== run at 2026-01-02 03:04:05 =====\n"
+
+
+def test_round_footer():
+    """`exit=N`：任务计划程序的结果码只说明进程怎么退出，
+    这一轮到底干成了什么，看的是 run.log 里这一段。"""
+    assert P.round_footer(0) == "exit=0\n"
+    assert P.round_footer(1) == "exit=1\n"
+
+
+def test_log_path_is_shared_with_reader():
+    """写端和读端必须是**同一个**文件，不许各算一遍路径。"""
+    from qqdrive.webui import data as D
+
+    assert P.log_path() == D.log_path()
+
+
+def test_daily_bat_stays_pure_ascii():
+    """`tools/daily.bat` 必须纯 ASCII + CRLF + 无 BOM。
+
+    这条已经坏过两次：一次是中文注释（cmd 按 OEM 代码页解析 .bat），
+    一次是 LF 行尾（cmd 会把注释和下一行拼歪）。症状都是"某一行 REM
+    被当成命令执行"，报错指着注释，根本看不出真因。
+    """
+    raw = (Path(__file__).resolve().parents[1] / "tools" / "daily.bat").read_bytes()
+    raw.decode("ascii")                                  # 有中文就抛 UnicodeDecodeError
+    assert raw.count(b"\n") == raw.count(b"\r\n")        # 没有裸 LF
+    assert not raw.startswith(b"\xef\xbb\xbf")           # 不带 BOM

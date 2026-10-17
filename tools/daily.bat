@@ -1,7 +1,7 @@
 @echo off
 REM ============================================================
-REM  qqqindao daily run - entry point for Windows Task Scheduler.
-REM  Registered by tools\install-daily-task.ps1
+REM  DEV ONLY: this bat uses the repo copy of data\ (debug / dev).  Prod runs
+REM  the INSTALLED app exe with --daily (name is Chinese, not spelled here).
 REM
 REM  THREE RULES FOR THIS FILE - it has broken twice already:
 REM    1. ASCII only. cmd.exe parses .bat in the OEM codepage, not

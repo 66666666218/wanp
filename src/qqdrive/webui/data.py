@@ -92,7 +92,13 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
-def _log_path() -> Path:
+def log_path() -> Path:
+    """每日轮次日志 `data/daily/run.log`。
+
+    ⚠️ **写端和读端必须是同一个文件**（2026-10-17）：`--daily` 由 exe 自己往
+    这里写（不再经 `daily.bat` 的 `>>` 重定向），而界面的轮次表从这里读。
+    两处各写一遍路径，改了一处就会"跑了但面板不显示"，所以只留这一个出口。
+    """
     return Path(load_config().daily.report_dir) / "run.log"
 
 
@@ -269,7 +275,7 @@ def rounds(limit: int = 12) -> list[dict[str, Any]]:
       ok / 限流 / 拉黑 / 没入群 —— 前两个是"平台状态"，
       后两个是"我方配置"，日志里一眼分得开。
     """
-    p = _log_path()
+    p = log_path()
     try:
         raw = p.read_bytes()[-_LOG_TAIL_BYTES:]
     except Exception:  # noqa: BLE001
@@ -484,7 +490,7 @@ def tail_log(offset: int = -1) -> dict[str, Any]:
 
     前端按返回的 `next` 续读 —— 这样日志再长也不会每次全量传输。
     """
-    p = _log_path()
+    p = log_path()
     if not p.exists():
         return {"text": "", "next": 0, "size": 0, "path": str(p)}
     size = p.stat().st_size

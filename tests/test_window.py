@@ -209,3 +209,139 @@ def test_flags(modes, monkeypatch):
     assert modes["ui"] == "browser"
     assert S.main(["--no-browser"]) == 0
     assert modes["ui"] == "none"
+
+
+# ---------- `--daily`：计划任务入口 ----------
+#
+# A 方案（2026-10-17）：计划任务不再跑仓库里的 `tools/daily.bat`，而是跑
+# **安装目录的 exe** `--daily`。为什么：以前自动发帖写仓库的 `data/`、
+# 界面读安装目录的 `data/`，同一台机器两套数据，窗口里的记录永远停在
+# "装软件那一刻"。
+
+
+def test_daily_dispatches_before_any_ui(modes, monkeypatch):
+    """`--daily` 必须在 `_setup_stdio` / argparse 之前分出去。
+
+    否则 stdout 会被接到 `data/ui.log`，而这一轮的日志必须进
+    `data/daily/run.log`（界面的轮次表读的是后者）。
+    """
+    seen: dict = {}
+    monkeypatch.setattr(S, "_run_daily", lambda extra: seen.setdefault("extra", extra) or 0)
+    monkeypatch.setattr(S, "_setup_stdio", lambda: seen.setdefault("stdio", True))
+
+    assert S.main(["--daily"]) == 0
+    assert seen.get("extra") == []
+    assert "stdio" not in seen          # 没走界面那条路
+    assert "ui" not in modes            # 也没起 HTTP 服务
+
+
+def test_daily_passes_extra_args(modes, monkeypatch):
+    """`--daily --stages alive` 要能把后面的参数原样转给 CLI。"""
+    seen: dict = {}
+    monkeypatch.setattr(S, "_run_daily", lambda extra: seen.setdefault("extra", extra) or 0)
+    S.main(["--daily", "--stages", "alive"])
+    assert seen["extra"] == ["--stages", "alive"]
+
+
+def test_daily_flag_position_does_not_matter(modes, monkeypatch):
+    seen: dict = {}
+    monkeypatch.setattr(S, "_run_daily", lambda extra: seen.setdefault("extra", extra) or 0)
+    S.main(["--stages", "sync", "--daily"])
+    assert seen["extra"] == ["--stages", "sync"]
+
+
+@pytest.fixture
+def daily_env(tmp_path, monkeypatch):
+    """把一轮的数据根/日志路径都指到 tmp，别碰仓库的 `data/`。"""
+    log = tmp_path / "data" / "daily" / "run.log"
+    monkeypatch.setattr(S.D, "app_root", lambda: str(tmp_path))
+    monkeypatch.setattr(S.os, "chdir", lambda _p: None)
+    monkeypatch.setattr(S.P, "log_path", lambda: log)
+
+    from qqdrive.core import config as CC
+
+    monkeypatch.setattr(CC, "load_dotenv", lambda _p: None, raising=False)
+    return log
+
+
+def test_daily_writes_header_and_exit_code(daily_env, monkeypatch):
+    """一轮的骨架：开头 `===== run at ... =====`、结尾 `exit=N`，全在同一个文件。
+
+    这两行少一行，界面就会把跑完的轮次显示成"没跑"或"中断"。
+    """
+    import qqdrive.cli as C
+
+    monkeypatch.setattr(C, "main", lambda argv: 0)
+    assert S._run_daily([]) == 0
+
+    text = daily_env.read_text(encoding="utf-8")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    assert lines[0].startswith("===== run at ")
+    assert lines[-1] == "exit=0"
+
+
+def test_daily_propagates_failure_code(daily_env, monkeypatch):
+    import qqdrive.cli as C
+
+    monkeypatch.setattr(C, "main", lambda argv: 1)
+    assert S._run_daily([]) == 1
+    assert daily_env.read_text(encoding="utf-8").rstrip().endswith("exit=1")
+
+
+def test_daily_survives_crash_and_still_closes_the_round(daily_env, monkeypatch):
+    """崩了也必须留下 `exit=1` 和栈 —— 否则 run.log 缺尾巴，
+    界面把这一轮判成"中断"，而真正的原因（异常）一个字都看不到。"""
+    import qqdrive.cli as C
+
+    def boom(_argv):
+        raise RuntimeError("素材源炸了")
+
+    monkeypatch.setattr(C, "main", boom)
+    assert S._run_daily([]) == 1
+
+    text = daily_env.read_text(encoding="utf-8")
+    assert "RuntimeError: 素材源炸了" in text
+    assert text.rstrip().endswith("exit=1")
+
+
+def test_daily_restores_streams(daily_env, monkeypatch):
+    """跑完要把 stdout/stderr 还回去 —— 不还，后面所有 print 都进了日志文件。"""
+    import qqdrive.cli as C
+
+    out, err = sys.stdout, sys.stderr
+    monkeypatch.setattr(C, "main", lambda argv: 0)
+    S._run_daily([])
+    assert sys.stdout is out
+    assert sys.stderr is err
+
+
+def test_daily_captures_cli_buffer_writes(daily_env, monkeypatch):
+    """CLI 的 `_out()` / `_err()` 走的是 `sys.stdout.buffer.write(bytes)`。
+
+    这些行必须也进 run.log —— 否则一轮跑完，日志里只剩自己写的头尾两行，
+    看着像"跑了个空轮"（2026-10-17 实测发现 `_Tee.buffer` 只返回第一个流）。
+    """
+    import qqdrive.cli as C
+
+    def fake(_argv):
+        sys.stdout.buffer.write(b"=== [tui] ===\n")
+        sys.stderr.buffer.write(b"   hello\n")
+        return 0
+
+    monkeypatch.setattr(C, "main", fake)
+    assert S._run_daily([]) == 0
+
+    text = daily_env.read_text(encoding="utf-8")
+    assert "=== [tui] ===" in text
+    assert "   hello" in text
+    assert text.rstrip().endswith("exit=0")
+
+
+def test_tee_buffer_fans_out():
+    """`_Tee.buffer` 必须写进**每一个**流，不是只第一个。"""
+    a, b = io.BytesIO(), io.BytesIO()
+    s1 = io.TextIOWrapper(a, encoding="utf-8", write_through=True)
+    s2 = io.TextIOWrapper(b, encoding="utf-8", write_through=True)
+    S._Tee(s1, s2).buffer.write(b"x")
+    assert a.getvalue() == b"x"
+    assert b.getvalue() == b"x"

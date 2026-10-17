@@ -9,6 +9,7 @@
 - **静默瘫痪同源**：`PAN_INTRO_XUNLEI_DIR` 空 ⇒ `_intro_ids()` 空 ⇒ `share_existing` 拒建链，日志一整片「建链失败: 简介取不到」，看着像没素材，实际是配置空。
 - 「白天发不出去」不是铁律（10-14 白天限流是迅雷建链全失败撞的；修好后白天 ok=5、限流 0）。
 - 节奏：每日 **8 轮**（北京 00/03/06/09/12/15/18/21，计划任务 `qqqindao-daily`，轮内 30s/条），**不并发**（`IgnoreNew` + `PT2H`，别为"并发"改频率），`WakeToRun=true`，**没有开机自启**。
+  动作 = **安装目录的 `QQ频道运营台.exe --daily`**（2026-10-17 起，见下「一套数据」）。
   · 改频率只有一条正路：`powershell -File tools\install-daily-task.ps1 -Rounds N -Window "起-止"`（均匀铺开、会重建触发器）；
     当前这份 = `-Rounds 8 -Window "00:00-21:00"`（21h/7步=3h）。`-Uninstall` 注销。
   · 每轮目标 `.env`：`DAILY_ROLLOUT_TARGETS=10`（默认 15）、`DAILY_ROLLOUT_PER=1`、`PUBLISH_DAILY_LIMIT=3`（**代码默认 5，别照默认值判断现状**）。
@@ -123,6 +124,23 @@
   ⚠️ 只能跑一次的断言真踩过三次：残留扫码会话（先 `#loginCancel` 再等 `#loginGo`）、拿"跑前就成立"的条件当同步点、`ok = wait_for(...)` 遮蔽全局计数。
   ⚠️ 端口被上一次的旧实例占着时服务会**自动退到下一个端口**，测试却还打老端口 ⇒ 先看启动日志里打印的 URL。
 
+## 一套数据（A 方案，2026-10-17）
+
+- **计划任务跑安装目录的 exe**：`<安装目录>\QQ频道运营台.exe --daily`，数据根 = 安装目录，
+  界面和自动发帖共用一套 `data/`。**仓库的 `data/` 现在只用于开发**（`-Dev` 切回 `daily.bat`）。
+  之前计划任务跑仓库的 `tools\daily.bat`、界面在安装目录 ⇒ 两套数据，窗口里的记录永远冻在装机那一刻。
+- 实现：`server._run_daily()`（在 `_setup_stdio`/argparse **之前**分出去，否则 stdout 被接到 `ui.log`）。
+  `===== run at =====` / `exit=N` 的写端在 `plan.round_header/round_footer`，路径 `plan.log_path()` ≡ `data.log_path()`（**只留一个出口**，读端正则在 `data._ROUND_RE`）。
+- 🚨 **CLI 的输出走 `sys.stdout.buffer.write(bytes)`**（为绕开 GBK），绕开文本层：
+  ① 必须 `open(log,"ab",buffering=0)` + `TextIOWrapper(newline="\n", write_through=True, line_buffering=True)`，
+  否则日志攒够 8KB 才动一下，25 分钟一轮看着像卡死（`daily.bat` 的 `python -u` 就是治这个）；
+  ② `_Tee.buffer` 必须 **fan-out**（`_BufFan`），只返回第一个流 ⇒ 开发模式 CLI 那些行**一行都进不了文件**。
+- ⚠️ `--daily` 里**绝不弹窗**（`MessageBoxW` 会挂到 2h 超时，没人来点）；日志都开不了就 `return 1` 拉倒。
+- ⚠️ `WakeToRun` **必须写进 `install-daily-task.ps1`**：它是手工设上去的，脚本里没有 ⇒ 任何一次"改轮次"重注册都会静默清掉，夜里 00/03/06 三轮从此不跑且不报错。
+- 迁移顺序（只有一次）：备份安装目录旧库 → 打**带数据**安装包 → `--install <目录> --quiet --json` →
+  重注册任务。验完 10 张表逐表行数一致 + 两边 `integrity_check=ok`，装好的实例 `/api/plan` 要显示
+  `8 轮`、`今天 7/8`、`18:00 done ok=8`（若显示的是装机那天的数字，就是两套数据又回来了）。
+
 ## 换机器 / 打包
 
 - **"网盘层突然全不可用" 先看 `REDIAN_ROOT`**（迅雷/百度凭据从 `D:/code/redian` 读）。`xunlei.redian_root()` 是**函数不是常量**（常量在 import 时定死、`.env` 后读），空值当"没改"（`Path("")` 是 `.`，会让 `exists()` 恒真并拿 CWD 去 `sys.path.insert`）。
@@ -152,10 +170,10 @@
 
 ## 环境 / 约定
 
-- 测试 `C:/Python314/python.exe -m pytest -q`（**526 passed** @ 2026-10-17）。打包 **`.venv-clean`**（Py3.13.14 + PyInstaller 6.22.3）→ `tools/build_app.py` → **19.8 MB**；旧 `.venv-build` 弃用。
+- 测试 `C:/Python314/python.exe -m pytest -q`（**600 passed** @ 2026-10-17）。打包 **`.venv-clean`**（Py3.13.14 + PyInstaller 6.22.3）→ `tools/build_app.py` → **21.2 MB**；旧 `.venv-build` 弃用。
 - 常备脚本（`tools/`）：`join_pool` `unblock` `pool_audit` `upload_intro` `xunlei_replace_intro` `dryrun_clean` `build_app` `add_qq_account` `ui_test` `ui_test2`。
 - 夸克 cookie 在 `.env` 的 `QUARK_COOKIE`；百度在 `config/accounts.json`（label「百度一号」）；迅雷走 `D:/code/redian`。迅雷盘 29.7/30.1 TB，基本别想转存，走 `find_existing` 存量直发。
-- ⚠️ `mkdir`/路径带括号**必须引号包住**（10-16 曾炸出 9 个垃圾目录 `(GBK`/`OEM`/…）。`rm -rf build dist` 会被安全闸拦（80 文件 > 阈值），PyInstaller 自带 `--noconfirm --clean`。
+- ⚠️ `mkdir`/路径带括号**必须引号包住**（10-16 曾炸出 9 个垃圾目录 `(GBK`/`OEM`/…）。`rm -rf build dist` 会被安全闸拦（80 文件 > 阈值）。**PyInstaller 别加 `--clean`**（批量删临时文件触发同一道闸，报成"打包失败"而其实没开始），`--noconfirm` 够用。
 - 行尾**混合**：`CHANGELOG`/`README.md`/`.env.example`/`tests/test_system.py`/`src/**`（除 `webui/{server,login,data,runner,group,join}.py`、`webui/static/*`、`services/{baidu,envfile,group_invite}.py`）是 CRLF；`tools/*`、`tests/{test_webui,test_portability,test_group_invite,test_join}.py`、`config/*.json`、本文件是 LF。改错会造上千行噪音 diff（`Path.write_text` 在 Windows 上默认写 CRLF —— 改 LF 文件必须 `write_bytes`）。
 - ⚠️ `curl` 在本机默认走代理（`HTTP_PROXY=127.0.0.1:19548`）⇒ 打本地接口全加 `--noproxy '*'`。
 - 本机**桌面是 `D:\Desktop`**（不是 `C:\Users\…\Desktop`，被重定向过）⇒ 往桌面放东西先 `[Environment]::GetFolderPath('Desktop')` 问一次。

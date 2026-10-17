@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import mimetypes
 import os
@@ -68,6 +69,42 @@ def _say(msg: str) -> None:
             pass
 
 
+class _BufFan:
+    """`sys.stdout.buffer` 的多路版本（`_Tee` 的字节层）。
+
+    ⚠️ 这不是洁癖（2026-10-17 踩）：`qqdrive.cli` 的 `_out()` / `_err()` 走的是
+    **`sys.stdout.buffer.write(bytes)`** —— 为了绕开 Windows 控制台的 GBK。
+    而 `_Tee.buffer` 原先只返回**第一个**有 buffer 的流，于是开发模式跑
+    `--daily` 时，CLI 那些行只上了控制台、**一行都没进 run.log**。
+    """
+
+    def __init__(self, streams: Any) -> None:
+        self._b: list[Any] = []
+        for s in streams:
+            try:
+                b = getattr(s, "buffer", None)
+            except Exception:  # noqa: BLE001 —— 半死的占位流
+                b = None
+            if b is not None:
+                self._b.append(b)
+
+    def write(self, data: Any) -> int:
+        n = 0
+        for b in self._b:
+            try:
+                n = b.write(data) or n
+            except Exception:  # noqa: BLE001
+                continue
+        return n if n else len(data)
+
+    def flush(self) -> None:
+        for b in self._b:
+            try:
+                b.flush()
+            except Exception:  # noqa: BLE001
+                continue
+
+
 class _Tee:
     """把输出同时写进多个流（控制台 + `data/ui.log`）。
 
@@ -115,11 +152,7 @@ class _Tee:
 
     @property
     def buffer(self) -> Any:
-        for s in self._s:
-            b = getattr(s, "buffer", None)
-            if b is not None:
-                return b
-        raise AttributeError("buffer")
+        return _BufFan(self._s)
 
 
 def _setup_stdio() -> None:
@@ -561,15 +594,121 @@ def _alert(msg: str, title: str = "QQ频道运营台") -> None:
         pass
 
 
+def _run_daily(extra: list[str]) -> int:
+    """`--daily`：计划任务用的无界面入口（等价于 `tools/daily.bat`）。
+
+    为什么要把「跑一轮」做进程序本体（2026-10-17，A 方案）：
+      · 原来计划任务跑的是**仓库里**的 `tools/daily.bat`，而界面装在
+        `D:\\qq频道\\QQ频道运营台` —— 于是同一台机器上慢慢长出**两套数据**：
+        仓库的 `data/` 在长（每轮都在写），安装目录的 `data/` 冻在安装那一刻。
+        结果就是"窗口里的记录永远停在装软件的时候"，越用越偏。
+      · 现在程序自己就是执行入口：数据根 = 程序所在目录，装完只有一套。
+        `tools/daily.bat` 保留给开发时用（跑仓库那份），两条路互不干扰。
+
+    与 `daily.bat` 等价的三件事，一件都不能少：
+      1. 工作目录切到程序目录 —— `DB_PATH` / `DAILY_REPORT_DIR` 都是**相对路径**
+         （`data/...`），不切就会在"任务计划程序的工作目录"里另起一套空库；
+      2. `===== run at ... =====` 和 `exit=N` 写进 `data/daily/run.log`
+         —— 界面的轮次表就是按这两行切轮、判"跑完/中断"的；
+      3. 这一轮的所有输出都落进同一个 run.log（窗口化的 exe 没有控制台）。
+
+    ⚠️ **绝不弹窗**：这里跑在任务计划程序里，没人会来点"确定" ——
+    一个 `MessageBoxW` 就能把一轮挂到 2 小时超时。
+    """
+    try:
+        os.chdir(D.app_root())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from qqdrive.core.config import load_dotenv
+
+        load_dotenv(".env")
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        log = P.log_path()
+        log.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:  # noqa: BLE001 —— 连日志都开不了，只能退回默认位置
+        log = Path("data") / "daily" / "run.log"
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(f"⛔ 取日志路径失败：{type(exc).__name__}: {exc}\n",
+                           encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            return 1
+
+    try:
+        # 三个细节都不能省（2026-10-17 实测）：
+        #   · `ab` + `buffering=0`：`qqdrive.cli` 的 `_out/_err` 走的是
+        #     `sys.stdout.buffer.write(bytes)`（为绕开控制台 GBK），完全绕过文本层。
+        #     留默认 8 KB 缓冲的话，界面上的"实时日志"要攒够 8 KB 才动一下，
+        #     25 分钟的一轮看起来就像卡死 —— `daily.bat` 当年用 `python -u`
+        #     解决的正是这件事。
+        #   · `newline="\n"`：CLI 那半边本来就是 LF，这里跟着统一，
+        #     免得同一份日志里 CRLF/LF 混着（`data.tail_log` 两种都能读，但没必要混）。
+        #   · `write_through` + `line_buffering`：自己写的 `===== run at =====`
+        #     和 `exit=N` 立刻落盘。
+        raw = open(log, "ab", buffering=0)
+        fh = io.TextIOWrapper(raw, encoding="utf-8", errors="replace",
+                              newline="\n", write_through=True, line_buffering=True)
+        with fh:
+            return _daily_round(fh, extra)
+    except OSError:
+        # 连日志都开不了（目录只读 / 盘满）：只能靠任务计划程序里的结果码，
+        # 这里也不弹窗 —— 弹了没人点，一轮会一直挂到 2 小时超时。
+        return 1
+
+
+def _daily_round(fh: Any, extra: list[str]) -> int:
+    """跑一轮，并保证结尾那行 `exit=N` 一定写上（`fh` 已按 append 打开）。"""
+    code = 1
+    fh.write(P.round_header())
+    old = (sys.stdout, sys.stderr)
+    if getattr(sys, "frozen", False):
+        sys.stdout = sys.stderr = fh          # 窗口化：没有控制台可写
+    else:
+        sys.stdout = _Tee(old[0], fh)         # 开发时控制台也看得见
+        sys.stderr = _Tee(old[1], fh)
+    try:
+        from qqdrive.cli import main as cli_main
+
+        code = int(cli_main(["daily", *extra]) or 0)
+    except SystemExit as exc:                 # argparse 出错走这里
+        code = exc.code if isinstance(exc.code, int) else 1
+    except BaseException:  # noqa: BLE001 —— 崩了也要留 exit= 和栈
+        traceback.print_exc()
+        code = 1
+    finally:
+        sys.stdout, sys.stderr = old
+        fh.write(P.round_footer(code))
+        try:
+            fh.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
+    args_in = list(sys.argv[1:] if argv is None else argv)
+    # `--daily` 走另一条完全不同的路（没有界面、没有 HTTP），必须在
+    # `_setup_stdio` / argparse 之前分出去：后面那套会把 stdout 重定向到
+    # `ui.log`，而这一轮的日志必须进 `data/daily/run.log`。
+    if "--daily" in args_in:
+        args_in.remove("--daily")
+        return _run_daily(args_in)
+
     _setup_stdio()
-    ap = argparse.ArgumentParser(prog="qqdrive-gui", add_help=True)
+    ap = argparse.ArgumentParser(
+        prog="qqdrive-gui", add_help=True,
+        epilog="另有 `--daily [daily 的参数]`：不开界面，直接跑一轮每日运营"
+               "（计划任务用的入口，等价于 tools/daily.bat，日志进 data/daily/run.log）。")
     ap.add_argument("--port", type=int, default=int(os.environ.get("QQDRIVE_UI_PORT", 8765)))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--browser", action="store_true", help="用系统浏览器打开（默认开窗口）")
     ap.add_argument("--no-browser", "--headless", dest="headless", action="store_true",
                     help="只起服务，不开任何界面（脚本 / UI 测试用）")
-    args = ap.parse_args(argv)
+    args = ap.parse_args(args_in)
 
     ui = "none" if args.headless else ("browser" if args.browser else "window")
 
