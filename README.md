@@ -93,6 +93,7 @@ python -m pytest tests/ -q     # 464 项测试
 
 ```bash
 .venv-clean/Scripts/python.exe tools/build_app.py   # 重新打 exe（干净环境，PyInstaller 装在这份 venv 里）（需 pyinstaller）
+.venv-setup/Scripts/python.exe tools/make_installer.py --desktop   # 打安装包（见下）→ dist/QQ频道运营台-安装包.exe
 python -m qqdrive.webui --port 8765   # 源码模式直接起服务
 ```
 
@@ -100,6 +101,15 @@ python -m qqdrive.webui --port 8765   # 源码模式直接起服务
 > 想跑真数据就把它放进本项目根目录；放进空目录时，首次运行会自己生成 `.env` 模板与 `data/` 并给出提示。
 >
 > 写接口带 CSRF 防护（页面注入的随机令牌 + Origin 校验）；账号只展示 token 的 sha8 指纹，不显示明文。
+
+> **安装包口径**：`tools/make_installer.py` 打的是**带数据的 setup**（程序 + `.env` + `config/` +
+> 数据库快照 + 历史日报 + 发帖号凭据），默认装到 `%LOCALAPPDATA%\QQ频道运营台`，**不需要管理员权限**，
+> 装完建桌面/开始菜单快捷方式，控制面板里能卸载（答「不删数据」就只删程序，`.env`/`config`/`data` 留着）。
+> 换机器就把这一个 exe 拷过去双击。
+>
+> ⚠️ 它默认**含个人数据**（网盘 cookie / 发帖号 token）—— 只给自己备份或换机器用。
+> 要发给别人，用 `python tools/make_installer.py --no-data` 打不含数据的包。
+> 打包要 `.venv-setup`（Py3.14 + PyInstaller + tkinter），不能用 `.venv-clean`（那份没有 tkinter）。
 
 ---
 

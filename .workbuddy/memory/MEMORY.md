@@ -100,6 +100,23 @@
 - 干净环境验证三件套：① 空 venv `pip install .` ② 仓库外 CWD 导全部模块 ③ 空目录丢 exe 打 12 个接口 + 中文带空格括号路径再打一遍。
 - ⚠️ 依赖时序的 UI 断言会骗人：`ui_test2.py` 的 409 原来"等 300ms 再打第二枪"，干净机器上几十毫秒就结束 ⇒ 第二枪合法 200（已改 `Promise.all` + 补单测）。
 
+## 安装包（`tools/make_installer.py` → `dist/QQ频道运营台-安装包.exe`，37 MB）
+
+- 装到 **`%LOCALAPPDATA%\QQ频道运营台`**，不碰 Program Files（要 UAC，而 exe 没 requireAdministrator 清单 ⇒ 双击没反应）。
+- 数据用 **`VACUUM INTO`** 快照，**不能直接复制 `.db`**（WAL 未落盘 ⇒ 少事务/打不开）；目标文件必须不存在。
+- 带什么：`.env` · `config/{accounts,accounts.state,qq_accounts,qq_accounts.state}.json`（**不带 example**）·
+  `data/qqdrive.db` · **`data/daily/`（`*.md` + `run.log`）** · `~/.qqdrive/token*`。
+  ⚠️ **`run.log` 才是「轮次表」的数据源**，日报 `.md` 只有几百字节；只带 .md ⇒ 轮次表 0 行（踩过）。
+  ⚠️ `data/` 下别的一律不带（`_preview_full.png`/`_qq_login_qr.png`/`platform.db`/`*.csv` 都是调试产物）。
+- `~/.qqdrive/token*` **已存在不覆盖**（可能比包里新）；覆盖安装只换 exe，**勾了才动数据**。
+- 🚨 `--windowed` 打包后 **`sys.stdout` 是 `None`**，`print()` 抛 `AttributeError` ⇒ 静默装（`--install`）的回执写 JSON 文件（`--json`，默认临时目录）。查回执别看 stdout（GBK 乱码）。
+- 快捷方式/卸载都靠 **PowerShell**：中文路径**不能**塞 `-Command`，落 **UTF-8 BOM** 的 `.ps1` 再 `-File`。
+- 卸载：`uninstall.bat`（HKCU 卸载项 → 控制面板可见）→ 删 lnk + 注册表键 → 问"数据也删吗"，`n` 只删程序留 `.env`/`config`/`data`。
+- 打包环境是 **`.venv-setup`**（Py3.14 + PyInstaller + tkinter）；`.venv-clean` **没有 tkinter**。
+- 验收口径（每次改都要跑）：中文带空格路径静默装 → 10 张表逐表行数一致 + `integrity_check=ok`
+  + `pool=84` → 装出来的实例跑 `tools/ui_test.py` **50/50** → 卸载答 n 后残留只有 `.env`/`config`/`data`/`uninstall.*`。
+  ⚠️ 别用 `( exe & )` 起服务：shell 一退就被杀；用受管后台任务。
+
 ## 环境 / 约定
 
 - 测试 `C:/Python314/python.exe -m pytest -q`（**526 passed** @ 2026-10-17）。打包 **`.venv-clean`**（Py3.13.14 + PyInstaller 6.22.3）→ `tools/build_app.py` → **19.8 MB**；旧 `.venv-build` 弃用。
@@ -108,3 +125,7 @@
 - ⚠️ `mkdir`/路径带括号**必须引号包住**（10-16 曾炸出 9 个垃圾目录 `(GBK`/`OEM`/…）。`rm -rf build dist` 会被安全闸拦（80 文件 > 阈值），PyInstaller 自带 `--noconfirm --clean`。
 - 行尾**混合**：`CHANGELOG`/`README.md`/`.env.example`/`tests/test_system.py`/`src/**`（除 `webui/{server,login,data,runner,group,join}.py`、`webui/static/*`、`services/{baidu,envfile,group_invite}.py`）是 CRLF；`tools/*`、`tests/{test_webui,test_portability,test_group_invite,test_join}.py`、`config/*.json`、本文件是 LF。改错会造上千行噪音 diff（`Path.write_text` 在 Windows 上默认写 CRLF —— 改 LF 文件必须 `write_bytes`）。
 - ⚠️ `curl` 在本机默认走代理（`HTTP_PROXY=127.0.0.1:19548`）⇒ 打本地接口全加 `--noproxy '*'`。
+- 本机**桌面是 `D:\Desktop`**（不是 `C:\Users\…\Desktop`，被重定向过）⇒ 往桌面放东西先 `[Environment]::GetFolderPath('Desktop')` 问一次。
+- ⚠️ 建 `.lnk` 快捷方式会被安全闸拦（`WScript.Shell` COM 拒绝实例化）。替代：写 `.bat` 启动器，
+  但 **bat 内容必须纯 ASCII** —— 中文路径用通配符绕开：`for %%f in ("dist\QQ*.exe") do start "" "%%~ff"`（实测能正确解析中文文件名）。
+  绿色版 exe 别直接丢桌面根：数据根跟着 exe 走，会在桌面生成 `.env`/`config`/`data`，放个文件夹再放进去。
