@@ -1,9 +1,13 @@
-"""本地 Web 控制台（标准库实现，零新增依赖）。
+"""本地 Web 控制台（服务端本身只用标准库）。
 
 为什么用 `http.server` 而不是 FastAPI/uvicorn：
   打包成 exe 时，多一层 ASGI 栈就多一层隐藏导入和事件循环的坑。
   本看板只服务 `127.0.0.1`、并发个位数，标准库完全够用，
   而且 PyInstaller 对它零配置。
+
+  ⚠️ 唯一破例的是「群二维码识别」：`services/group_invite.py` 要用
+  zxing-cpp + Pillow 读像素。那两个只在**解码那一瞬间**才 import，
+  缺了也只影响上传二维码（会明确提示"请直接粘链接"），不影响看板启动。
 
 安全口径：
   · 只绑 `127.0.0.1`（不对外）；
@@ -29,6 +33,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from qqdrive.webui import data as D
+from qqdrive.webui import group as G
 from qqdrive.webui.login import AccountLogin
 from qqdrive.webui.runner import RoundRunner
 
@@ -136,6 +141,25 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001
             return {}
 
+    def _raw_body(self, limit: int) -> bytes:
+        """读原始字节（上传二维码图片用）。
+
+        超限时**要先把请求体读完再拒绝**：HTTP/1.1 长连接下没读完的字节会被
+        当成下一个请求的开头，表现是"上传一张大图之后整个页面 404"。
+        """
+        n = _as_int(self.headers.get("Content-Length"), 0)
+        if n <= 0:
+            return b""
+        if n > limit:
+            left = n
+            while left > 0:
+                chunk = self.rfile.read(min(left, 256 * 1024))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            raise ValueError(f"图片太大（{n // 1024 // 1024} MB），请裁到只留二维码")
+        return self.rfile.read(n)
+
     # --- CSRF ---
 
     def _local_origin(self) -> bool:
@@ -204,6 +228,8 @@ class Handler(BaseHTTPRequestHandler):
                     from qqdrive.services.account_registry import suggested_label
                     st["suggest"] = suggested_label()
                 return self._json({"ok": True, "data": st})
+            if u.path == "/api/group":
+                return self._json({"ok": True, "data": G.settings()})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -241,7 +267,41 @@ class Handler(BaseHTTPRequestHandler):
                                     str(body.get("channel_id") or ""))
                 return self._json({"ok": changed,
                                    "message": "已撤销" if changed else "黑名单里没这条"})
+            if u.path == "/api/group":
+                # 群引流：文案 + 链接（链接留空 = 关掉链接，回到只用文案/二维码）
+                data = G.save(str(body.get("caption") or ""),
+                              str(body.get("url") or ""),
+                              drop_qr=bool(body.get("drop_qr")))
+                return self._json({"ok": True, "message": "已保存", "data": data})
             return self._err("未知路径", 404)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            return self._err(f"{type(exc).__name__}: {exc}", 500)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        """图片上传走**原始字节**（不是 JSON 里的 base64）。
+
+        base64 会把 8 MB 的图撑到 11 MB 再进内存两次，而这张图本来就是本地
+        文件 —— 直接 `Content-Type: image/png` + 二进制体最省事。
+        """
+        u = urlparse(self.path)
+        if not self._write_ok():
+            return
+        if u.path != "/api/group/qr":
+            return self._err("未知路径", 404)
+        try:
+            raw = self._raw_body(G.MAX_QR_BYTES)
+            from qqdrive.services.group_invite import QrError
+
+            try:
+                data = G.save_qr(raw, self.headers.get("X-File-Name") or "")
+            except QrError as exc:
+                return self._json({"ok": False, "error": str(exc)}, 400)
+            ok = not data.get("error")
+            return self._json({"ok": ok, "message": "已识别" if ok else data["error"],
+                               "data": data}, 200 if ok else 400)
+        except ValueError as exc:
+            return self._err(str(exc), 413)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
             return self._err(f"{type(exc).__name__}: {exc}", 500)
@@ -310,6 +370,11 @@ def serve(*, host: str = "127.0.0.1", port: int = 8765,
 
     if open_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+
+    # 预热二维码解码器：首次 import（Pillow + zxing-cpp 编译扩展）要几百毫秒到几秒，
+    # 等到用户第一次上传二维码时才在请求线程里 import，界面会卡在「识别中…」。
+    threading.Thread(target=G.warmup, name="qr-warmup", daemon=True).start()
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -40,6 +40,38 @@ def check(cond: bool, label: str, detail: str = "") -> bool:
     return cond
 
 
+def wait_for(fn, timeout_ms: int = 6000, step: int = 150) -> bool:
+    """轮询等一个条件成立。
+
+    ⚠️ 别用固定 `wait_for_timeout` 判结果：慢机器上（或第一轮解压 exe 时）
+    固定 900ms 可能刚好不够，于是"功能是好的、测试红了"—— 这种假失败最费时间。
+    """
+    waited = 0
+    while waited < timeout_ms:
+        try:
+            if fn():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(step / 1000)
+        waited += step
+    return False
+
+
+def _make_test_qr() -> str:
+    """生成一张测试用群二维码，返回文件路径（没有 qrcode 库就返回空串跳过）。"""
+    try:
+        import tempfile
+
+        import qrcode
+
+        p = tempfile.mktemp(suffix="-group-qr.png")
+        qrcode.make("https://qun.qq.com/fromQRCode").save(p)
+        return p
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def main() -> int:
     with sync_playwright() as p:
         b = p.chromium.launch()
@@ -169,17 +201,80 @@ def main() -> int:
         pg.click("#addAcct")
         pg.wait_for_timeout(700)
         check(pg.locator("#loginMask").is_visible(), "弹层能打开")
-        check(len(pg.input_value("#loginLabel") or "") > 0, "别名有预填值",
-              pg.input_value("#loginLabel"))
+        # ⚠️ 上一轮可能留下一个还在等的扫码会话（`poll-token` 最长阻塞 10 分钟），
+        #    那时弹层直接显示二维码、`#loginGo` 是收起的。先把它取消掉，
+        #    否则这一段第二次跑就必挂 —— 这种"只能跑一次"的测试等于没有。
+        if not pg.locator("#loginGo").is_visible():
+            if pg.locator("#loginCancel").is_visible():
+                pg.click("#loginCancel")
+            wait_for(lambda: pg.locator("#loginGo").is_visible(), 6000)
+        got_label = wait_for(lambda: bool(pg.input_value("#loginLabel")), 4000)
+        check(got_label, "别名有预填值", pg.input_value("#loginLabel"))
         # 二维码要真跑官方 CLI，不同机器不一定装了 —— 这里只验「点了不会报错」
-        pg.click("#loginGo")
-        pg.wait_for_timeout(1200)
-        st = pg.inner_text("#loginState")
-        check(bool(st) or pg.locator("#loginBody").is_visible() or pg.locator("#loginSetup").is_visible(),
-              "点「生成二维码」有反馈（出图或给出错误）", (st or "")[:40])
+        if pg.locator("#loginGo").is_visible():
+            pg.click("#loginGo")
+            pg.wait_for_timeout(1200)
+            st = pg.inner_text("#loginState")
+            check(bool(st) or pg.locator("#loginBody").is_visible()
+                  or pg.locator("#loginSetup").is_visible(),
+                  "点「生成二维码」有反馈（出图或给出错误）", (st or "")[:40])
+        else:
+            check(True, "已有一个扫码会话在等（上一轮留下的），跳过重新生成")
+        # 收尾：把这一枪留下的会话取消掉，别让它阻塞下一轮点测
+        if pg.locator("#loginCancel").is_visible():
+            pg.click("#loginCancel")
+            pg.wait_for_timeout(400)
         pg.click("#loginClose")
         pg.wait_for_timeout(200)
         check(pg.locator("#loginMask").is_hidden(), "弹层能关掉")
+
+        print("\n— 群引流（链接 / 群二维码）—")
+        # ⚠️ 这一段会**真的改群引流配置**，所以只能在**临时目录的实例**上跑
+        #    （exe 丢空目录、或 DB_PATH 指向副本那种）。跑完会尽量还原成原值。
+        _orig = pg.evaluate("""async () => {
+            const r = await fetch('/api/group'); const j = await r.json();
+            return j.data || {};
+        }""")
+        check(pg.locator("#grpUrl").is_visible() and pg.locator("#grpPrev").is_visible(),
+              "「群引流」面板在首屏（链接框 + 预览框）")
+
+        pg.fill("#grpUrl", "https://qun.qq.com/uitest")
+        pg.fill("#grpCap", "加群领全套")
+        pg.click("#grpSave")
+        # ⚠️ 要等**新值**出现，不能等「已开启」：上一轮跑过之后它本来就是已开启，
+        #    条件一上来就成立，会在请求还没回来时就去读预览（读到的是旧值）。
+        got_prev = wait_for(lambda: "https://qun.qq.com/uitest" in pg.inner_text("#grpPrev"),
+                            8000)
+        check(got_prev, "保存后预览更新成「文案 + 链接」",
+              pg.inner_text("#grpPrev").replace("\n", " ")[:60])
+        check("已开启" in pg.inner_text("#grpBadge"), "保存后标记为已开启",
+              pg.inner_text("#grpBadge"))
+        check("群链接" == pg.inner_text("#grpUrlTag").strip(),
+              "链接被认成群链接", pg.inner_text("#grpUrlTag"))
+
+        # 群二维码：真传一张生成的码，验「解出链接 → 回填输入框」
+        # ⚠️ 变量别叫 `ok` —— 那是全局通过计数，在 main() 里赋值会把它变成局部变量，
+        #    汇总就打印出 `通过 True 项`（真踩过）。
+        qr_path = _make_test_qr()
+        if qr_path:
+            pg.fill("#grpUrl", "")          # 先清空，否则"回填成功"可能只是旧值没变
+            pg.set_input_files("#grpFile", qr_path)
+            got = wait_for(lambda: "qun.qq.com" in pg.input_value("#grpUrl"), 15000)
+            check(got, "上传群二维码后解出链接并回填", pg.input_value("#grpUrl")[:60])
+            check(wait_for(lambda: "已上传" in pg.inner_text("#grpDropTxt"), 4000),
+                  "上传后提示已上传", pg.inner_text("#grpDropTxt"))
+
+        pg.click("#grpClear")
+        check(wait_for(lambda: "未开启" in pg.inner_text("#grpBadge")),
+              "关掉后回到未开启", pg.inner_text("#grpBadge"))
+
+        # 还原成跑之前的样子（有就写回，原来空就保持空）
+        pg.evaluate("""async (o) => {
+            await fetch('/api/group', {method:'POST',
+                headers:{'Content-Type':'application/json','X-QQ-Token':TOKEN},
+                body: JSON.stringify({caption:o.caption||'', url:o.url||'',
+                                      drop_qr: !o.qr_exists})});
+        }""", _orig)
 
         print("\n— 空状态与错误处理 —")
         # 下面这条是**故意**不戴令牌的：它招来的 403 / console.error 是预期结果，

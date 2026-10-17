@@ -228,10 +228,17 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
             return 1
 
         ok = fail = 0
+        from qqdrive.services.group_invite import resolve as _resolve_invite
+
+        _pub = app.config.publish
+        _invite = _resolve_invite(caption=_pub.group_invite, url=_pub.group_url,
+                                  qr_path=_pub.group_qr)
+        if _invite.warning:
+            _err(f"[提示] 群引流：{_invite.warning}")
         for i, r in enumerate(pool, 1):
             draft = compose(r.name, r.share_url, r.passcode, style=style,
                             specs=r.specs, status=r.status,
-                            group_invite=app.config.publish.group_invite)
+                            group_invite=_invite.text)
             res = await app.publisher.publish(guild_id, channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:

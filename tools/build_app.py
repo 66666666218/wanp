@@ -59,7 +59,9 @@ def main() -> int:
         "--exclude-module", "pytest",
         "--exclude-module", "pydoc",
         "--exclude-module", "numpy",
-        "--exclude-module", "PIL",
+        # ⚠️ PIL **不能排**：运营台的「上传群二维码 → 认出群链接」要用它读像素
+        #    （zxing-cpp 只收二维/三维缓冲，不接受文件路径）。排掉的话上传二维码会
+        #    报"缺少图片解码组件"，而那条路是普通用户唯一的入口。
         str(ROOT / "tools" / "app_entry.py"),
     ]
     print("=" * 60)

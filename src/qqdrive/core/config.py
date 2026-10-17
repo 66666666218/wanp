@@ -274,6 +274,22 @@ class PublishConfig:
     #: 群邀请链 —— 那是另一套玩法，见 `docs/` 说明，别只改这一项。
     group_invite: str = field(
         default_factory=lambda: _env_str("PUBLISH_GROUP_INVITE", ""))
+    #: 「加群」的**群链接**（`https://qun.qq.com/...`）。
+    #:
+    #: 与 `group_invite` 分开：那个是**文案**（"想第一时间拿到新资源？"），
+    #: 这个是**链接**。运营台里粘一条链接就自动拼成
+    #: `文案 + 空格 + 链接`，不用自己去数空格和标点。
+    #: 两者都空 = 帖子里不加引流行（与加这个功能之前逐字一致）。
+    group_url: str = field(
+        default_factory=lambda: _env_str("PUBLISH_GROUP_URL", ""))
+    #: **群二维码图片**路径。给了它、且 `group_url` 为空时，发帖前会**当场解码**
+    #: 出链接再用（见 `services/group_invite.py`）。
+    #:
+    #: ⚠️ 二维码不直接贴进帖子，是**解成链接**再发 —— 帖子里的码得让读者先存图
+    #: 再去扫一扫里选相册，中间掉一半人；而且贴图要走 CLI 的分片上传协议，
+    #: MCP 直连通道没有那个能力（多号轮换全建立在这条通道上）。
+    group_qr: str = field(
+        default_factory=lambda: _env_str("PUBLISH_GROUP_QR", ""))
     #: Layer 2（网盘文件层）清理守卫：True（默认）= **只记录、不执行**任何删除/复制。
     #:
     #: 需求方口径（2026-10-14）：发出去的资源要**清掉别人留在里面的引流文件**、

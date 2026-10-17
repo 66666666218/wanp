@@ -9,6 +9,12 @@ dependencies = [
     # 百度/迅雷盘直连要用（redian 那套客户端是 requests 写的，函数内 import）。
     # ⚠️ 早先漏声明 ⇒ 干净环境装完直接 ModuleNotFoundError。
     "requests>=2.31",
+    # 运营台里「上传群二维码 → 认出群链接」用。
+    # zxing-cpp 对**带中心 logo / 圆点 / 彩色**的码识别率明显好于 OpenCV 自带检测器；
+    # 它只收二维/三维缓冲，所以要 Pillow 把图读成像素。
+    # 两个都只在**解码那一瞬间**才 import，缺了只影响这一屏，不影响发帖。
+    "zxing-cpp>=2.2",
+    "Pillow>=10",
 ]
 
 [project.optional-dependencies]

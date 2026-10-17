@@ -346,11 +346,18 @@ class DailyRunner:
             return
         self._log(f"   目标 {len(targets)} 个：" +
                   ", ".join(f"{t.name[:12]}" for t in targets[:8]))
+        # 群引流：文案 / 链接 / 二维码三种来源合成一行，**每轮只算一次**
+        # （二维码要读图解码，不必每条帖子都解一遍）
+        invite = self._invite_line()
+        if invite.warning:
+            self._log(f"   ⚠️ 群引流：{invite.warning}")
+        if invite.text:
+            self._log(f"   群引流：{invite.text[:60]}（来源 {invite.source}）")
         stats = await rollout(self._app, targets, per=self._per,
                               style=self._style, pan=self._pan,
                               dry_run=self._dry, log=self._log,
                               intro=self._app.config.publish.intro,
-                              group_invite=self._app.config.publish.group_invite,
+                              group_invite=invite.text,
                               own_dir=self._cfg.own_dir,
                               own_exclude=self._cfg.own_exclude,
                               max_rate_hits=self._app.config.publish.max_rate_hits,
@@ -358,6 +365,13 @@ class DailyRunner:
                               rate_backoff_max=self._app.config.publish.rate_backoff_max,
                               source=self._build_source())
         self.report.rollout = stats.as_dict()
+
+    def _invite_line(self) -> Any:
+        """合成「加群」那一行（文案 / 链接 / 二维码解出来的链接，取优先级最高的）。"""
+        from qqdrive.services.group_invite import resolve
+
+        pub = self._app.config.publish
+        return resolve(caption=pub.group_invite, url=pub.group_url, qr_path=pub.group_qr)
 
     def _build_source(self) -> Any:
         """装配多账号聚合源；**用不上时返回 None**（退回单源，行为与以前一致）。
