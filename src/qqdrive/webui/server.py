@@ -36,6 +36,7 @@ from urllib.parse import parse_qs, urlparse
 from qqdrive.webui import data as D
 from qqdrive.webui import group as G
 from qqdrive.webui import join as J
+from qqdrive.webui import plan as P
 from qqdrive.webui.login import AccountLogin
 from qqdrive.webui.runner import RoundRunner
 
@@ -299,6 +300,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "data": D.overview()})
             if u.path == "/api/rounds":
                 return self._json({"ok": True, "data": D.rounds(_as_int(q.get("n"), 12))})
+            if u.path == "/api/plan":
+                return self._json({"ok": True, "data": P.summary()})
             if u.path == "/api/accounts":
                 return self._json({"ok": True, "data": D.accounts()})
             if u.path == "/api/pool":
@@ -359,6 +362,11 @@ class Handler(BaseHTTPRequestHandler):
                                        str(body.get("source") or ""))
                 return self._json({"ok": changed,
                                    "message": "已更新" if changed else "没有这个频道"})
+            if u.path == "/api/plan/params":
+                try:
+                    return self._json({"ok": True, "data": P.set_params(body)})
+                except P.PlanError as exc:
+                    return self._json({"ok": False, "message": str(exc)}, 400)
             if u.path == "/api/account/login":
                 ok, msg = _LOGIN.start(str(body.get("label") or ""))
                 return self._json({"ok": ok, "message": msg}, 200 if ok else 409)

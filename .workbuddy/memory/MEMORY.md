@@ -9,6 +9,24 @@
 - **静默瘫痪同源**：`PAN_INTRO_XUNLEI_DIR` 空 ⇒ `_intro_ids()` 空 ⇒ `share_existing` 拒建链，日志一整片「建链失败: 简介取不到」，看着像没素材，实际是配置空。
 - 「白天发不出去」不是铁律（10-14 白天限流是迅雷建链全失败撞的；修好后白天 ok=5、限流 0）。
 - 节奏：每日 **8 轮**（北京 00/03/06/09/12/15/18/21，计划任务 `qqqindao-daily`，轮内 30s/条），**不并发**（`IgnoreNew` + `PT2H`，别为"并发"改频率），`WakeToRun=true`，**没有开机自启**。
+  · 改频率只有一条正路：`powershell -File tools\install-daily-task.ps1 -Rounds N -Window "起-止"`（均匀铺开、会重建触发器）；
+    当前这份 = `-Rounds 8 -Window "00:00-21:00"`（21h/7步=3h）。`-Uninstall` 注销。
+  · 每轮目标 `.env`：`DAILY_ROLLOUT_TARGETS=10`（默认 15）、`DAILY_ROLLOUT_PER=1`、`PUBLISH_DAILY_LIMIT=3`（**代码默认 5，别照默认值判断现状**）。
+  · ⚠️ 界面「最近轮次」标题旁「每 3 小时一轮 · 8 轮/天」以前是**写死的静态文案**，改了计划任务它不会变。
+    现在已改成从计划任务读（`webui/plan.py`，`#schedTip` 由 `/api/plan` 填）。别再在 HTML 里写死这类数字。
+  · `Get-ScheduledTaskInfo` 的 `LastTaskResult` 会说话：`0` 正常，`3221225786`(0xC000013A) = 进程被终止（关控制台/被杀）。
+
+## 运行计划面板（`webui/plan.py`，2026-10-17）
+
+- 读计划任务**直接解析任务 XML**（`C:\Windows\System32\Tasks\qqqindao-daily`，UTF-16 可读），
+  不起 PowerShell/schtasks：普通用户可读、无编码来回转、失败能说清。
+- 🚨 **XML 里的 `StartBoundary` 是 UTC**（`2026-10-15T16:00:00Z` = 东八区 00:00）。按字符截取会整整差 8 小时。
+  必须 `fromisoformat(v.replace("Z","+00:00")).astimezone()`；`0001-01-01` 与空值跳过（否则凭空多一轮）。
+- 「今天跑过几轮」以 `run.log` 的 `===== run at ... =====` 为准，不看结果码。
+  **跑完的标志是走到「存活巡检」**（最后一阶段）——用"有没有投放段"判断会把死在投放里的算成跑完。
+- 改参数：`envfile.update_values` 写 `.env` **同时**写 `os.environ`（`load_dotenv` 不覆盖已有的）。
+  先全量校验再落盘：任何一项越界就一个都不写。缺失的键会被**追加**成显式值（如 `DAILY_JOIN_LIMIT=10`），无害。
+- 轮次频率仍只能改计划任务（界面只读展示）：`install-daily-task.ps1 -Rounds N -Window "起-止"`。
 
 ## 网盘层（简介 / 夸克原图 / 去引流）
 

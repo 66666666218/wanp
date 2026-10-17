@@ -80,6 +80,10 @@ python -m pytest tests/ -q     # 464 项测试
   机器上没有 WebView2 时会先提示、再自动退回用浏览器打开
 
 - **看板**：今日发帖 / 今日存活率 / 投放池 / 黑名单 / 可发版块 / 语料
+- **运行计划**：一天跑几轮、下次几点、今天哪几轮跑过/中断/还没到（读的是计划任务的真实触发器），
+  以及**每轮投放几个频道 · 每个频道每轮几条 · 每个频道每天上限 · 每天最多入群几个** ——
+  改完点保存即生效（写 `.env` 的同时写进本进程，不用重启）。
+  注意：**轮次频率本身不在这里改**，那是 Windows 计划任务（见下面的重设命令）。
 - **轮次**：最近 8 轮的成功 · 限流 · 拉黑 · 未入群 · 退役，以及**按号**分布
 - **投放池**：来源（我方加入 / 仅同步发现 / 历史）、人数、存活率，可一键移出/放回
 - **加号（扫码登录）**：发帖号面板右上角「+ 扫码登录新号」——
@@ -101,7 +105,10 @@ python -m pytest tests/ -q     # 464 项测试
 ```bash
 .venv-clean/Scripts/python.exe tools/build_app.py   # 重新打 exe（干净环境，PyInstaller 装在这份 venv 里）（需 pyinstaller）
 .venv-setup/Scripts/python.exe tools/make_installer.py --desktop   # 打安装包（见下）→ dist/QQ频道运营台-安装包.exe
-python -m qqdrive.webui --port 8765   # 源码模式直接起服务
+python -m qqdrive.webui --port 8765   # 源码模式直接起服务（默认开窗口，--browser / --no-browser 可切）
+
+powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Rounds 8 -Window "00:00-21:00"   # 改轮次频率（当前就是 8 轮 / 每 3 小时）
+powershell -ExecutionPolicy Bypass -File tools\install-daily-task.ps1 -Uninstall                          # 注销计划任务
 ```
 
 > **绿色版口径**：exe 放在哪个目录，就以哪个目录为数据根（`.env` / `config/` / `data/`）。

@@ -301,6 +301,30 @@ def main() -> int:
                                        for k in ("投放池", "查不到", "号池", "token")), 30000),
                   "「查缺口」有明确反馈", pg.inner_text("#joinMsg")[:80])
 
+        print("\n— 运行计划（只读：绝不点「保存」）—")
+        # ⚠️ 这一段**绝不点**「保存」：那会真的改写 .env 里的投放参数。
+        #    只验：面板在、时间点数量/文案跟接口一致、参数框的个数与上下限。
+        check(pg.locator("#planChips").is_visible() and pg.locator("#planParams").is_visible(),
+              "「运行计划」面板在首屏（时间点 + 参数）")
+        plan = pg.evaluate("() => fetch('/api/plan').then(r => r.json())")
+        sched = (plan.get("data") or {}).get("schedule") or {}
+        n_chip = pg.evaluate("() => document.querySelectorAll('#planChips .chip').length")
+        if sched.get("installed"):
+            check(n_chip >= sched.get("rounds", 0),
+                  "时间点个数对得上计划任务的轮数",
+                  f"{n_chip} 个 chip / 计划 {sched.get('rounds')} 轮")
+            check(bool(sched.get("times")), "读到了真实触发器时间", ",".join(sched.get("times") or []))
+            check("下次" in pg.inner_text("#planNext") or "今天跑完" in pg.inner_text("#planNext"),
+                  "显示了下一次运行时间", pg.inner_text("#planNext")[:40])
+        else:
+            check("计划任务" in pg.inner_text("#planChips") or "没找到" in pg.inner_text("#planChips"),
+                  "没装计划任务时说清了原因", pg.inner_text("#planChips")[:60])
+        n_in = pg.evaluate("() => document.querySelectorAll('#planParams input').length")
+        check(n_in >= 3, "参数框都在（每轮目标 / 每频道上限等）", f"{n_in} 个")
+        check("每天" in pg.inner_text("#schedTip") or pg.inner_text("#schedTip") == "",
+              "「最近轮次」标题旁的轮数是真数据（不是写死文案）",
+              pg.inner_text("#schedTip")[:40])
+
         print("\n— 空状态与错误处理 —")
         # 下面这条是**故意**不戴令牌的：它招来的 403 / console.error 是预期结果，
         # 不能算进「全程无异常」，否则这套回归永远显示 1 项失败、真 bug 会被掩盖。

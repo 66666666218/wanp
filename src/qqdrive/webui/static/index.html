@@ -145,6 +145,26 @@
   .grpprev{margin-top:6px;background:#0b0e13;border:1px solid var(--line);border-radius:9px;
            padding:10px 12px;white-space:pre-wrap;word-break:break-all;color:#c7cedb;font-size:12px}
   .grpprev.off{color:var(--dim2)}
+  /* 运行计划 */
+  .chips{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:13px}
+  .chip{font-size:11.5px;padding:3px 9px;border-radius:20px;border:1px solid var(--line);
+        background:var(--panel2);color:var(--dim);font-variant-numeric:tabular-nums}
+  .chip.done{color:var(--ok);border-color:rgba(62,207,142,.3);background:rgba(62,207,142,.1)}
+  .chip.cut{color:var(--warn);border-color:rgba(242,181,68,.32);background:rgba(242,181,68,.1)}
+  .chip.missed{color:var(--bad);border-color:rgba(255,95,109,.3);background:rgba(255,95,109,.08)}
+  .chip.later{opacity:.42}
+  .chip.next{box-shadow:0 0 0 2px rgba(76,141,255,.3);color:var(--acc);border-color:rgba(76,141,255,.45)}
+  .plgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:10px}
+  .plitem{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:9px 11px}
+  .plitem .k{color:var(--dim);font-size:11px;margin-bottom:6px}
+  .plitem .row{display:flex;align-items:center;gap:6px}
+  .plitem input{width:64px;background:var(--bg);border:1px solid var(--line);border-radius:7px;
+                color:var(--txt);padding:4px 7px;font:inherit;font-variant-numeric:tabular-nums}
+  .plitem input:focus{outline:none;border-color:var(--acc)}
+  .plitem .u{color:var(--dim2);font-size:11px}
+  .planfoot{display:flex;align-items:center;gap:10px;margin-top:12px;font-size:11.5px;color:var(--dim2)}
+  .planfoot .msg.ok{color:var(--ok)}
+  .planfoot .msg.bad{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -168,9 +188,26 @@
   <div id="notes" class="hide" style="margin-top:16px;padding:11px 14px;border:1px solid rgba(242,181,68,.35);background:rgba(242,181,68,.08);border-radius:10px;color:var(--warn);font-size:12.5px;line-height:1.7"></div>
   <div class="cards" id="cards"></div>
 
+  <div class="panel" style="margin-bottom:14px">
+    <div class="ph">运行计划<span class="tip" id="planTip">读计划任务…</span>
+      <span class="sp"></span>
+      <span class="tip" id="planNext"></span>
+    </div>
+    <div class="pb">
+      <div class="chips" id="planChips"><span class="chip">加载中…</span></div>
+      <div class="plgrid" id="planParams"></div>
+      <div class="planfoot">
+        <span class="msg" id="planMsg">改完点保存，下一轮开始按新数字跑（不用重启）。</span>
+        <span class="sp"></span>
+        <button class="sm" id="planReload">重新读取</button>
+        <button class="sm primary" id="planSave">保存</button>
+      </div>
+    </div>
+  </div>
+
   <div class="grid2">
     <div class="panel">
-      <div class="ph">最近轮次<span class="tip">每 3 小时一轮 · 8 轮/天</span>
+      <div class="ph">最近轮次<span class="tip" id="schedTip"></span>
         <span class="sp"></span>
         <span class="tip" id="roundsTip"></span>
       </div>
@@ -525,6 +562,10 @@ function loginPoll() {
 
 /* ---------- 群引流：事件 ---------- */
 $("#grpSave").onclick = grpSave;
+$("#planSave").onclick = planSave;
+$("#planReload").onclick = () => {
+  loadPlan().then(() => planSay("已重新读取计划任务", "ok")).catch(e => planSay(e.message, "bad"));
+};
 $("#grpClear").onclick = grpClear;
 $("#grpDrop").onclick = () => $("#grpFile").click();
 $("#grpFile").onchange = e => grpUpload(e.target.files && e.target.files[0]);
@@ -1085,6 +1126,100 @@ async function grpClear() {
   } finally { btn.disabled = false; }
 }
 
+/* ---------- 运行计划 ---------- */
+let PLAN_DATA = null;
+const PLAN_UNIT = {targets:"个频道/轮", per:"条/频道/轮", limit:"条/频道/天", join_limit:"个频道/天"};
+
+function planSay(text, cls) {
+  const el = $("#planMsg");
+  el.className = "msg" + (cls ? " " + cls : "");
+  el.textContent = text;
+}
+
+/* 触发器之间的间隔：均匀才显示（"3 小时一轮"），不均匀就不猜 */
+function planGap(times) {
+  if (!times || times.length < 2) return "";
+  const mins = times.map(t => parseInt(t.slice(0,2),10)*60 + parseInt(t.slice(3),10));
+  const gaps = mins.slice(1).map((m,i) => m - mins[i]);
+  if (!gaps.every(g => g === gaps[0])) return "";
+  return gaps[0] % 60 === 0 ? (gaps[0]/60) + " 小时一轮" : gaps[0] + " 分钟一轮";
+}
+
+function planRender(d) {
+  const s = d.schedule, p = d.progress, ps = d.params;
+
+  /* 「最近轮次」标题旁那句以前是写死的「每 3 小时一轮 · 8 轮/天」——
+     改成从计划任务读，改了任务这里跟着变 */
+  const gap = planGap(s.times);
+  $("#schedTip").textContent = s.installed ? ("每天 " + s.rounds + " 轮" + (gap ? " · " + gap : "")) : "";
+  const cut = (p.planned || []).filter(x => x.state === "cut").length;
+  $("#planTip").textContent = s.installed
+    ? ("每天 " + s.rounds + " 轮 · 今日已跑 " + p.ran + "/" + p.planned_count
+       + (cut ? "（其中 " + cut + " 轮中断）" : ""))
+    : "没有计划任务";
+
+  const n = s.next || {};
+  if (s.installed && n.at) {
+    $("#planNext").innerHTML = n.today
+      ? `下次 <b style="color:var(--acc)">${n.at}</b>（${n.in_min} 分钟后）`
+      : `今天跑完了 · 明天 <b style="color:var(--acc)">${n.at}</b>`;
+  } else {
+    $("#planNext").textContent = "";
+  }
+
+  if (!s.installed) {
+    $("#planChips").innerHTML = `<span class="chip missed">${esc(s.note || "没有计划任务")}</span>`;
+  } else {
+    const chips = p.planned.map(x => {
+      const cls = x.state === "done" ? "done" : x.state === "cut" ? "cut"
+                : x.state === "missed" ? "missed" : "later";
+      const next = (n.today && n.at === x.time) ? " next" : "";
+      const tail = x.state === "done" ? ` ✓${x.ok}` : x.state === "cut" ? " 中断"
+                 : x.state === "missed" ? " 没跑" : "";
+      const title = x.state === "done"
+        ? `成功 ${x.ok} · 限流 ${x.rate_limited} · 拉黑 ${x.blocked} · 未入群 ${x.not_joined}`
+        : x.state === "cut" ? "跑到一半被中断（关窗口 / 被杀）"
+        : x.state === "missed" ? "计划里有，但没跑起来" : "还没到时间";
+      return `<span class="chip ${cls}${next}" title="${esc(title)}">${x.time}${tail}</span>`;
+    }).join("");
+    const extra = (p.extra || []).map(t =>
+      `<span class="chip done" title="不在计划表里（手动补跑）">${t} 补</span>`).join("");
+    $("#planChips").innerHTML = chips + extra;
+  }
+
+  /* 输入框：用户正在改（值和服务端不一样）就别重刷，免得把人家的输入冲掉 */
+  const boxes = [...document.querySelectorAll("#planParams input")];
+  const dirty = boxes.some(b => b.value !== String(ps.values[b.dataset.k]));
+  if (!dirty) {
+    $("#planParams").innerHTML = Object.keys(ps.values).map(k => `
+      <div class="plitem">
+        <div class="k">${esc(ps.labels[k] || k)}</div>
+        <div class="row"><input data-k="${k}" type="number" value="${ps.values[k]}"
+             min="${ps.bounds[k][0]}" max="${ps.bounds[k][1]}">
+          <span class="u">${PLAN_UNIT[k] || ""}</span></div>
+      </div>`).join("");
+  }
+}
+
+async function loadPlan() {
+  PLAN_DATA = await api("/api/plan");
+  planRender(PLAN_DATA);
+}
+
+async function planSave() {
+  const body = {};
+  document.querySelectorAll("#planParams input").forEach(i => { body[i.dataset.k] = i.value; });
+  const btn = $("#planSave");
+  btn.disabled = true; planSay("保存中…");
+  try {
+    const ps = await api("/api/plan/params", {method: "POST", body});
+    if (PLAN_DATA) { PLAN_DATA.params = ps; planRender(PLAN_DATA); }
+    planSay("已保存，下一轮开始按新数字跑", "ok");
+  } catch (e) {
+    planSay(e.message, "bad");
+  } finally { btn.disabled = false; }
+}
+
 /* ---------- 启停 ---------- */
 async function boot() {
   try {
@@ -1101,7 +1236,7 @@ async function boot() {
     return;
   }
   await Promise.all([loadOverview(), loadRounds(), loadAccounts(), loadPool(), loadGroup(),
-                     joinAccounts()]);
+                     joinAccounts(), loadPlan()]);
   checkRunning();
   // 刷新页面时可能正有一个补入频道在跑（后台线程不受页面影响）—— 接上它的进度
   joinTick().then(d => { if (d && d.running) joinStartPoll(); }).catch(() => {});
@@ -1110,6 +1245,8 @@ async function boot() {
 setInterval(() => { $("#clock").textContent = new Date().toLocaleTimeString("zh-CN"); }, 1000);
 setInterval(() => { loadOverview().catch(()=>{}); loadAccounts().catch(()=>{}); }, 8000);
 setInterval(() => loadRounds().catch(()=>{}), 15000);
+// 计划与「下次几点」会随时间变（60 秒刷一次就够，别每秒动）
+setInterval(() => loadPlan().catch(()=>{}), 60000);
 logTimer = setInterval(() => { if (!$("#pane-log").classList.contains("hide")) loadFileLog(); }, 4000);
 boot();
 
