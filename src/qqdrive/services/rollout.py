@@ -64,6 +64,13 @@ class RolloutStats:
     #: ⚠️ 单列一项、且**不并入 blocked** —— 二者在日志里长得一模一样，
     #: 混在一起就会把"该去补入群"误读成"版块不可发"（2026-10-16 实测误读）。
     not_joined: int = 0
+    #: 「账号被封禁」次数 —— **这个号在这个版块里被封了**。
+    #:
+    #: ⚠️ 同样单列、不并入 `blocked`：版块本身是好的（换号可能还能发），
+    #: 拉黑版块会把"能发的版块"永久扔掉；也**不并入 `fail`**（它不是网络抖动
+    #: 那种可重试的失败，换个资源重试没用）。2026-10-18 发现它一直藏在 fail 里，
+    #: 轮次表上完全看不见 —— 那天 16 次封禁，一条都没人注意到。
+    banned: int = 0
     fail: int = 0
     pool: int = 0
     targets: int = 0
@@ -71,7 +78,7 @@ class RolloutStats:
     def as_dict(self) -> dict[str, int]:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
                 "rejected": self.rejected, "rate_limited": self.rate_limited,
-                "not_joined": self.not_joined,
+                "not_joined": self.not_joined, "banned": self.banned,
                 "fail": self.fail, "pool": self.pool, "targets": self.targets}
 
 
@@ -205,8 +212,20 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                     await asyncio.sleep(wait)
                 continue                     # ⚠️ 不推进 pi：这条资源还没发出去
             else:
-                stats.fail += 1
-                log(f"   ❌ {draft.title[:22]}  {res.error[:52]}")
+                err = res.error or ""
+                # ★ 「账号被封禁」= **这个号在这个版块里被封**，不是"版块不可发"、
+                #   也不是限流：换个号可能还能发。所以三件事都要做对 ——
+                #   不拉黑版块（会永久扔掉一个能发的版块）、不当作可重试的普通失败
+                #   （换素材重试是纯浪费）、**单列计数 + 单独标记**。
+                #   2026-10-18 踩：这行原来不带号名，一天 16 次封禁一条都查不出是哪个号
+                #   （`ok` 那行有 `[主号]`，失败那行没有），只能靠猜。
+                who = f"[{res.account}] " if res.account else ""
+                if "账号被封禁" in err:
+                    stats.banned += 1          # 不并入 fail：它不是可重试的失败
+                    log(f"   🚷 {who}{draft.title[:22]}  {err[:52]}")
+                else:
+                    stats.fail += 1
+                    log(f"   ❌ {who}{draft.title[:22]}  {err[:52]}")
                 if app.publisher.tripped(t.guild_id, t.channel_id):
                     log("   [熔断] 该目标连续失败达上限，跳过")
                     await asyncio.sleep(gap)
@@ -214,6 +233,9 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 pi += 1                      # 失败不算"已发"，换下一个资源
                 await asyncio.sleep(gap)
         log("")
+    log(f"[投放小结] 目标 {stats.targets} · 成功 {stats.ok} · 封禁 {stats.banned} · "
+        f"未入群 {stats.not_joined} · 限流 {stats.rate_limited} · 拉黑 {stats.blocked} · "
+        f"其它失败 {stats.fail}")
     return stats
 
 

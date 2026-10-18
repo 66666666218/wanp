@@ -870,3 +870,46 @@ def test_rollout_treats_plain_failure_as_retry_with_next_resource(
     _run(R.rollout(app, [Target("甲", "G1", "C1")], per=2))
 
     assert len(tried) == 3, "普通失败要换资源；到熔断上限才停"
+
+
+def test_rollout_counts_account_ban_separately(store: Store, monkeypatch) -> None:
+    """「账号被封禁」必须**单列**，而且日志里要带号名。
+
+    这是"号在这个版块里被封"，不是"版块不可发"（换号可能还能发 ⇒ 不能拉黑版块），
+    也不是网络抖动那种可重试的失败（换素材重试没用）。
+    2026-10-18 实测：一天 16 次封禁全藏在 `fail` 里，轮次表上一点看不出来；
+    而且 ❌ 那行不带号名，根本查不出是哪个号被封的（`✅` 那行是带的）。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(3)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    seen: list[str] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, account="二号",
+                                 error="ChannelError: 账号被封禁，无法发帖")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=1, log=seen.append))
+
+    assert stats.banned >= 1, "封禁要单独计数"
+    assert stats.fail == 0, "封禁不能混进「其它失败」—— 那个数是可重试的意思"
+    assert stats.blocked == 0, "更不能当拉黑：版块是好的，换号可能还能发"
+    assert any("🚷" in ln and "[二号]" in ln for ln in seen), \
+        "日志必须带号名（否则查不出是哪个号被封）"
+    assert any("投放小结" in ln for ln in seen), "每轮要有一行小结，别让人自己去数"
