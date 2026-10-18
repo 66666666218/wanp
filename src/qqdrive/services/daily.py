@@ -318,7 +318,8 @@ class DailyRunner:
     JOIN_PER_ROUND = 3
 
     def pick_targets(self, limit: int,
-                     exclude: set[tuple[str, str]] | None = None) -> list[Target]:
+                     exclude: set[tuple[str, str]] | None = None,
+                     exclude_guilds: set[str] | None = None) -> list[Target]:
         """挑本轮要投的目标。
 
         两个来源，按可信度排：
@@ -331,10 +332,15 @@ class DailyRunner:
         Args:
             exclude: 本轮已经选过的目标 —— 用于**替补**（某个目标这轮发不出去，
                 换一个顶上；见 `_rollout`）。不排除的话会把自己又选回来。
+            exclude_guilds: 本轮已经证明发不出去的**频道** —— 连它的其它版块
+                一起跳过。2026-10-18 18:00 实测：一个频道里 6 个版块全报
+                「当前暂无权限」，替补挨个撞了一遍（白烧 6 次调用 + 3 分钟）。
+                版块不可发多半是**整个频道**的权限设置，不是单个版块。
         """
         store = self._app.store
         cap = self._app.config.publish.daily_limit
         skip_keys = exclude or set()
+        skip_guilds = exclude_guilds or set()
         #: (guild, channel) -> 连续失败次数。只用来跳过「反复被封」的版块。
         fails = {(r["guild_id"], r["channel_id"]): int(r.get("fail_count") or 0)
                  for r in store.list_targets()}
@@ -352,9 +358,10 @@ class DailyRunner:
             return store.published_today(gid, cid) >= cap
 
         def _bad(gid: str, cid: str) -> bool:
-            """不能用：本轮已选过 / 已拉黑 / 今天发满 / 反复被封（见 MAX_TARGET_FAILS）。"""
+            """不能用：本轮已选过 / 整频道已废 / 已拉黑 / 今天发满 / 反复被封。"""
             key = (gid, cid)
-            if key in seen or key in skip_keys or store.is_blocked(*key) or _spent(*key):
+            if (gid in skip_guilds or key in seen or key in skip_keys
+                    or store.is_blocked(*key) or _spent(*key)):
                 return True
             if fails.get(key, 0) >= self.MAX_TARGET_FAILS:
                 dropped.add(key)
@@ -410,9 +417,16 @@ class DailyRunner:
         #   实测背景：12:00 那轮 10 个目标里 5 个「账号被封禁」⇒ 只发出 5 条，
         #   而池子里还有 80 多个没试过的频道在排队。
         used = {(t.guild_id, t.channel_id) for t in targets}
+        #: 本轮已经证明发不出去的**频道** —— 连它的其它版块一起跳过。
+        #: 2026-10-18 18:00 实测：一个频道里 6 个版块全报「当前暂无权限」，
+        #: 替补挨个撞了一遍（白烧 6 次调用 + 3 分钟），日志里还是同一个频道名。
+        dead_guilds: set[str] = set()
 
-        def _spare() -> Target | None:
-            more = self.pick_targets(1, exclude=used)
+        def _spare(died: Any = None) -> Target | None:
+            gid = getattr(died, "guild_id", "") if died is not None else ""
+            if gid:
+                dead_guilds.add(gid)
+            more = self.pick_targets(1, exclude=used, exclude_guilds=dead_guilds)
             if not more:
                 return None
             used.add((more[0].guild_id, more[0].channel_id))

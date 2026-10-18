@@ -101,7 +101,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   max_rate_hits: int = MAX_RATE_HITS,
                   source: Any = None, intro: str = "",
                   group_invite: str = "",
-                  spare: Callable[[], Target | None] | None = None,
+                  spare: Callable[[Target], Target | None] | None = None,
                   max_sub: int = 0,
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
@@ -110,7 +110,8 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     都由 `Publisher` 负责，本函数只负责"换下一个资源 / 换下一个目标"的编排。
 
     Args:
-        spare: **替补目标**的来源（可调用，返回 None 表示池子空了）。
+        spare: **替补目标**的来源（可调用，参数是"刚废掉的那个目标"，
+            返回 None 表示池子空了）。
             某个目标这轮一条都没发出去、且原因是"这个目标废了"
             （被封禁 / 未入群 / 版块拉黑）时，用它拎一个顶上。
             2026-10-18 加：12:00 那轮 10 个目标里 5 个被封禁 ⇒ 只发出 5 条，
@@ -274,7 +275,10 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         #   ⚠️ 限流/普通失败**不补**（换目标只会撞更多墙，见 `_SUBSTITUTE_ON`）。
         if (got == 0 and dead in _SUBSTITUTE_ON and spare is not None
                 and subs < max_sub and pi < len(pool)):
-            nt = spare()
+            # ⚠️ 把"死掉的这个目标"传回去：调用方据此把它**整个频道**排除
+            #   （而不是只排除这一个版块 —— 同一频道里换下一个版块再撞一遍，
+            #    2026-10-18 18:00 白烧了 6 次调用）。
+            nt = spare(t)
             if nt is not None:
                 subs += 1
                 stats.substituted += 1

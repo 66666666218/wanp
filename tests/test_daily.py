@@ -1100,7 +1100,7 @@ def test_rollout_substitutes_a_dead_target(store: Store, monkeypatch) -> None:
     spares = iter([Target("替补", "GOOD", "C2")])
     seen: list[str] = []
     stats = _run(R.rollout(app, [Target("坏的", "DEAD", "C1")], per=1,
-                           spare=lambda: next(spares, None), max_sub=2,
+                           spare=lambda _t=None: next(spares, None), max_sub=2,
                            log=seen.append))
 
     assert stats.banned == 1 and stats.substituted == 1
@@ -1138,7 +1138,7 @@ def test_rollout_does_not_substitute_on_rate_limit(store: Store, monkeypatch) ->
     app.publisher = _Pub()
     called: list[int] = []
     stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=1, max_rate_hits=1,
-                           spare=lambda: called.append(1), max_sub=2))
+                           spare=lambda _t=None: called.append(1), max_sub=2))
 
     assert stats.rate_limited == 1
     assert stats.substituted == 0
@@ -1173,8 +1173,63 @@ def test_rollout_substitution_is_capped(store: Store, monkeypatch) -> None:
     app.publisher = _Pub()
     spares = iter([Target("替补1", "G2", "C2"), Target("替补2", "G3", "C3")])
     stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=1,
-                           spare=lambda: next(spares, None), max_sub=1))
+                           spare=lambda _t=None: next(spares, None), max_sub=1))
 
     assert stats.not_joined == 2, "原来那个 + 一个替补，都发不出去"
     assert stats.substituted == 1, "上限 1 就只补一个"
+
+
+def test_rollout_substitution_gets_the_dead_target(store: Store,
+                                                   monkeypatch) -> None:
+    """替补回调要收到"刚废掉的那个目标" —— 不然调用方没法排除**整个频道**。
+
+    2026-10-18 18:00 实测：一个频道里 6 个版块全报「当前暂无权限」，
+    替补挨个撞了一遍（6 次调用 + 3 分钟），日志里还是同一个频道名。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, blocked=True,
+                                 error="当前暂无权限")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    seen: list[str] = []
+
+    def _spare(died=None):
+        seen.append(died.guild_id if died is not None else "")
+        return None
+
+    _run(R.rollout(app, [Target("甲", "DEAD", "C1")], per=1, spare=_spare, max_sub=3))
+
+    assert seen == ["DEAD"], "替补回调要拿到死掉目标的 guild_id"
+
+
+def test_pick_targets_can_exclude_a_whole_guild(store: Store) -> None:
+    """整频道排除：替补时只要这个频道里有一个版块报「暂无权限」，
+    它的其它版块也不再试（否则同一句话要撞 6 次）。"""
+    store.mark_target_ok("BAD", "C1", name="坏频道1")
+    store.mark_target_ok("BAD", "C2", name="坏频道2")
+    store.mark_target_ok("GOOD", "C9", name="好频道")
+
+    got = DailyRunner(_FakeApp(store)).pick_targets(10, exclude_guilds={"BAD"})
+
+    assert [t.guild_id for t in got] == ["GOOD"]
+
 
