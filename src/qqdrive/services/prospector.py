@@ -72,6 +72,19 @@ PAN_HINTS = ("夸克", "百度网盘", "百度云", "迅雷", "阿里云盘", "�
              "UC网盘", "115", "天翼", "网盘")
 
 
+#: 加群被平台挡下、且**根因在账号**的措辞 —— 换号可能就能加，绝不是"这个频道加不了"。
+#:
+#: 2026-10-18 15:00 实测：一次性加 10 个，除 1 个满员外，**9 个全报
+#: `账号被封禁，无法加入频道`**；而同一批号发帖是好的 ⇒ 是"加人"这个动作被限，
+#: 跟具体频道无关。所以：换号重试；全被限就本轮停手，别把额度烧在同一堵墙上。
+_ACCOUNT_BANNED_HINTS = ("账号被封禁",)
+
+
+def is_account_ban_error(msg: str) -> bool:
+    """这条加群失败是不是"这个号现在不能加人"（而不是"这个频道加不进"）。"""
+    return any(h in (msg or "") for h in _ACCOUNT_BANNED_HINTS)
+
+
 class Prospector:
     """纳新器。"""
 
@@ -261,20 +274,48 @@ class Prospector:
 
         log(f"   待加入 {len(todo)} 个（上限 {limit}）")
         ok = bad = 0
+        #: 还能拿来加群的号 —— 撞「账号被封禁」就把它划掉、换下一个。
+        #: 单号/没配号池时是 `[("", None)]`，走 client 自己的 token，行为与以前一致。
+        joiners = list(self._account_views())
+
+        def _join(gid: str, token: str | None):
+            if token:
+                return self._client.call_as(token, "join-guild", {"guild_id": gid})
+            return self._client.call("join-guild", {"guild_id": gid})
+
         for c in todo:
-            try:
-                await self._client.call("join-guild", {"guild_id": c.guild_id})
-                ok += 1
-                # ⚠️ 走 mark_joined 而不是 upsert_channel —— 它会顺带写 `joined_at`，
-                #    而那是「每天最多加几个」的唯一依据（见 Store.joined_today）。
-                self._store.mark_joined(c.guild_id)
-                log(f"   ✅ 加入 {c.name or c.guild_id}")
-            except QQDriveError as exc:
-                bad += 1
-                msg = str(exc)
-                self._store.record_join_error(c.guild_id, msg)
-                mark = "（永久，以后不再试）" if is_permanent_join_error(msg) else ""
-                log(f"   ❌ 加入失败 {c.name or c.guild_id}: {msg[:60]}{mark}")
+            while True:
+                label, token = joiners[0]
+                who = label or "当前号"
+                try:
+                    await _join(c.guild_id, token)
+                except QQDriveError as exc:
+                    msg = str(exc)
+                    if is_account_ban_error(msg):
+                        # ★ 加群撞「账号被封禁」不是"这个频道加不了"，是**这个号现在
+                        #   不能加人**（2026-10-18 15:00 实测：10 个里 9 个全报这句，
+                        #   而同一批号发帖是好的）。所以：先换号，绝不记在频道账上
+                        #   （记了就等于把 9 个好频道标成"试过、加不进"，明天排到最后）。
+                        if len(joiners) > 1:
+                            joiners.pop(0)
+                            log(f"   🔁 加群被限（{who}）：{msg[:42]} ⇒ 换下一个号继续")
+                            continue
+                        log(f"   ⛔ {who} 加群被限（{msg[:42]}）—— "
+                            f"本轮停止加群，剩下的额度留到下一轮（别硬撞）")
+                        return ok, bad
+                    bad += 1
+                    self._store.record_join_error(c.guild_id, msg)
+                    mark = "（永久，以后不再试）" if is_permanent_join_error(msg) else ""
+                    log(f"   ❌ 加入失败 {c.name or c.guild_id}: {msg[:60]}{mark}")
+                    break
+                else:
+                    ok += 1
+                    # ⚠️ 走 mark_joined 而不是 upsert_channel —— 它会顺带写 `joined_at`，
+                    #    而那是「每天最多加几个」的唯一依据（见 Store.joined_today）。
+                    self._store.mark_joined(c.guild_id)
+                    log(f"   ✅ 加入 {c.name or c.guild_id}"
+                        + (f"（{who}）" if label else ""))
+                    break
         return ok, bad
 
     async def refresh_boards(self, guild_ids: list[str], *,

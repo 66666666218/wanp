@@ -106,6 +106,45 @@ def test_multi_round_robins_instead_of_draining_one(fake_make) -> None:
     assert len(out) > 0
 
 
+def test_multi_spreads_quota_five_per_pan(monkeypatch) -> None:
+    """need=15 / 3 个盘 ⇒ 每个盘各取 5。
+
+    2026-10-18 改：上限原来是 3 ⇒ 一轮只能凑 **9 条**（3 盘 × 3），
+    而每轮目标是 10 个 ⇒ 第 10 个目标永远没有素材、替补也补不上
+    （15:00 那轮实测：备选池 9 条 / 目标 10 个 / 成功 9）。
+    """
+    asked: dict[str, list[int]] = {}
+
+    class _Src:
+        """每次调用都给**新**素材（真源就是这样，重复的会被跨盘去重掉）。
+
+        ⚠️ 名字不能带 latin 编号：`dedupe_key("ck-1-0")` 归一化后就是 `"0"`，
+        三个盘的素材会全被去重掉一行（第一版测试就是这么写错的）。
+        """
+
+        def __init__(self, ck: str) -> None:
+            self.ck, self.i = ck, 0
+            self.tag = {"ck-1": "甲", "ck-2": "乙", "ck-3": "丙"}[ck]
+            asked[ck] = []
+
+        def pool(self, need, *, log=None, skip_keys=None, skip_dedupe=None):
+            asked[self.ck].append(need)
+            out = [_res(f"{self.tag}{j}") for j in range(self.i, min(self.i + need, 10))]
+            self.i += len(out)
+            return out
+
+    monkeypatch.setattr(multi, "make_source",
+                        lambda pan, cfg, sp, *, cookie="", **kw: _Src(cookie))
+    src = multi.MultiSource(combos=_combos(("quark-own", "a", "ck-1"),
+                                           ("quark-own", "b", "ck-2"),
+                                           ("quark-own", "c", "ck-3")))
+
+    out = src.pool(15)
+
+    assert len(out) == 15, "15 条要一次铺满，不用转第二圈"
+    assert all(v[0] == 5 for v in asked.values()), "三个盘各取 5，别让单号取满"
+
+
 def test_multi_skips_broken_account_and_continues(fake_make) -> None:
     """一个号炸了 → 换下一个，**不是放弃整批**。"""
     made, plan = fake_make

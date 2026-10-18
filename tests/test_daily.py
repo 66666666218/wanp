@@ -712,6 +712,75 @@ def test_daily_join_uses_fresh_plus_historical_pan_channels(store: Store,
     assert "OLD_STUDY" not in ids, "★ 「资源/分享」这类泛词不算 —— 它们不产网盘链"
 
 
+class _JoinAcc:
+    """只给 `_account_views()` 用的假账号（它只要求 `.label` 和 `.secret()`）。"""
+
+    def __init__(self, label: str, token: str) -> None:
+        self.label, self._token = label, token
+
+    def secret(self) -> str:
+        return self._token
+
+
+class _JoinPool:
+    def __init__(self, accs: list[_JoinAcc]) -> None:
+        self.accounts = accs
+
+
+class _JoinClient:
+    """加群用的假通道：`banned` 里的 token 一加就报「账号被封禁」。"""
+
+    def __init__(self, banned: set[str], accs: list[_JoinAcc]) -> None:
+        self.banned = banned
+        self.account_pool = _JoinPool(accs)
+        self.used: list[str] = []
+
+    async def call(self, action: str, args: dict):
+        self.used.append("(当前号)")
+        return {}
+
+    async def call_as(self, token: str, action: str, args: dict):
+        from qqdrive.core.errors import ChannelError
+
+        self.used.append(token)
+        if token in self.banned:
+            raise ChannelError("账号被封禁，无法加入频道")
+        return {}
+
+
+def test_join_switches_account_when_banned(store: Store) -> None:
+    """★ 加群撞「账号被封禁」= **这个号现在不能加人** ⇒ 先换号，不是"这个频道加不了"。
+
+    2026-10-18 15:00 实测：一次加 10 个，除 1 个满员外 **9 个全报这句**，
+    而同一批号发帖是好的 ⇒ 与频道无关。当时没有换号，10 个额度全烧在同一个号上。
+    """
+    store.upsert_channel(Channel(guild_id="G1", name="夸克网盘资源分享", joined=False))
+    store.upsert_channel(Channel(guild_id="G2", name="百度网盘社区", joined=False))
+    client = _JoinClient({"tok-a"}, [_JoinAcc("主号", "tok-a"), _JoinAcc("二号", "tok-b")])
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=5))
+
+    assert (ok, bad) == (2, 0), "换号之后两个都该加进去"
+    assert client.used[:2] == ["tok-a", "tok-b"], "第一个号被限就换第二个"
+    assert store.get_channel("G1").joined is True
+    for c in store.list_channels():
+        assert not c.join_error, "★ 账号问题不能记在频道账上（明天会把好频道排到最后）"
+
+
+def test_join_stops_round_when_every_account_is_banned(store: Store) -> None:
+    """所有号都被限 ⇒ 本轮停手，**不要拿后面 9 个频道继续硬撞**。"""
+    for i in range(5):
+        store.upsert_channel(Channel(guild_id=f"G{i}", name=f"网盘资源{i}", joined=False))
+    client = _JoinClient({"tok-a", "tok-b"},
+                         [_JoinAcc("主号", "tok-a"), _JoinAcc("二号", "tok-b")])
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=5))
+
+    assert (ok, bad) == (0, 0)
+    assert client.used == ["tok-a", "tok-b"], "只该为**第一个**频道各试一个号就收手"
+    assert all(not c.join_error for c in store.list_channels())
+
+
 def test_join_guild_arg_is_uint64_guild_id() -> None:
     """实测踩过：写成 `guildId` 会被服务端 schema 挡回来，
     报 `Error at "/uint64GuildId": property "uint64GuildId" is missing`，

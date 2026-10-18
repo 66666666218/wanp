@@ -237,7 +237,13 @@ class DailyRunner:
         if budget <= 0:
             self._log(f"   （今日已加入 {used}/{self._cfg.join_limit} 个，额度用尽）")
             return
-        self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，本轮额度 {budget}")
+        if budget > self.JOIN_PER_ROUND:
+            # 摊到后面几轮，别在一轮里把额度打光（见 JOIN_PER_ROUND 的实测教训）
+            self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，"
+                      f"本轮最多加 {self.JOIN_PER_ROUND} 个（额度 {budget} 摊到整天）")
+            budget = self.JOIN_PER_ROUND
+        else:
+            self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，本轮额度 {budget}")
         # ★ 候选 = **本轮新发现的** ∪ **库里躺着没加的网盘类频道**（2026-10-18 加）。
         #   只取前者的话：关键词搜索结果几乎不翻新 ⇒ 实测连着几天「0 个是新的」，
         #   入群额度天天 0/10 用不掉，而池子只出不进（退役/拉黑一直在减）。
@@ -304,6 +310,12 @@ class DailyRunner:
     #: 不受待见**，继续投只是每天烧掉 8 次调用 —— 换别的频道更划算。
     #: 台账里 `fail_count` 会在下一次发成功时清零（`mark_target_ok`），不是永久拉黑。
     MAX_TARGET_FAILS = 3
+
+    #: 一轮最多真加几个频道 —— 每天总额度仍然由 `DAILY_JOIN_LIMIT` 管，
+    #: 这一条只负责**摊开**：8 轮 × 3 也够用满 10，但不会在 15:00 那一轮
+    #: 一口气加 10 个。2026-10-18 实测的教训：一次加 10 个，9 个当场报
+    #: 「账号被封禁，无法加入频道」—— 那是"加人"这个动作被风控，与频道无关。
+    JOIN_PER_ROUND = 3
 
     def pick_targets(self, limit: int,
                      exclude: set[tuple[str, str]] | None = None) -> list[Target]:
