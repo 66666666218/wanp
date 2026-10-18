@@ -144,6 +144,66 @@ def test_pick_targets_respects_limit(store: Store) -> None:
     assert len(DailyRunner(_FakeApp(store)).pick_targets(2)) == 2
 
 
+# --- 轮内替补 + 反复被封先放一放（2026-10-18）---
+
+def test_pick_targets_can_exclude_this_rounds_picks(store: Store) -> None:
+    """替补要靠它：不排除本轮已选过的，替补就会把同一个目标又拎回来（原地打转）。"""
+    for i in range(4):
+        store.mark_target_ok(f"G{i}", "C1")
+    runner = DailyRunner(_FakeApp(store))
+
+    first = runner.pick_targets(2)
+    used = {(t.guild_id, t.channel_id) for t in first}
+    rest = runner.pick_targets(2, exclude=used)
+
+    assert len(rest) == 2
+    assert not ({(t.guild_id, t.channel_id) for t in rest} & used)
+
+
+def test_pick_targets_skips_repeatedly_banned_boards(store: Store) -> None:
+    """连续 `MAX_TARGET_FAILS` 次「账号被封禁」的版块先不投。
+
+    一天 8 轮，每轮都去撞一个"我们这个号池在它那儿不受待见"的版块，
+    等于每天固定烧掉 8 次写调用 —— 换别的频道更划算。
+    """
+    store.mark_target_ok("G1", "C1", name="老被封")
+    store.mark_target_ok("G2", "C2", name="好好的")
+    for _ in range(DailyRunner.MAX_TARGET_FAILS):
+        store.mark_target_fail("G1", "C1")
+
+    got = DailyRunner(_FakeApp(store)).pick_targets(10)
+
+    assert [t.guild_id for t in got] == ["G2"]
+
+
+def test_success_clears_the_ban_cooldown(store: Store) -> None:
+    """发成功一次就清零 —— 这是"先放一放"，不是"永久拉黑"。"""
+    store.mark_target_ok("G1", "C1")
+    for _ in range(DailyRunner.MAX_TARGET_FAILS):
+        store.mark_target_fail("G1", "C1")
+    assert DailyRunner(_FakeApp(store)).pick_targets(10) == []
+
+    store.mark_target_ok("G1", "C1")          # 又发成功了
+
+    assert [t.guild_id for t in DailyRunner(_FakeApp(store)).pick_targets(10)] == ["G1"]
+
+
+def test_fail_only_rows_do_not_jump_the_queue(store: Store) -> None:
+    """只失败过的记账行（ok_count=0）不能被当成"发成功过"插到最前面。
+
+    `mark_target_fail` 会建行（`channel` 表里没有的版块也得记下来），
+    这些行的 state 也是 'ok'，但它们**从没发成功过** —— 排到优先队列里当靶子，
+    就会把真正验证过的目标挤掉。
+    """
+    store.upsert_channel(Channel(guild_id="G2", name="新频道", joined=True))
+    store.upsert_boards([Board(guild_id="G2", channel_id="C2", name="版块")])
+    store.mark_target_fail("G1", "C1")        # 只失败过，没成功过
+
+    got = DailyRunner(_FakeApp(store)).pick_targets(10)
+
+    assert [t.guild_id for t in got] == ["G2"]
+
+
 # --- 阶段隔离 ---
 
 def test_broken_stage_does_not_stop_the_rest(store: Store) -> None:
@@ -512,7 +572,7 @@ def test_join_budget_is_daily(store: Store, monkeypatch) -> None:
     store.upsert_channel(Channel(guild_id="DONE", joined=True))
     store.mark_joined("DONE", ts=int(time.time()))     # 今天已加 1 个
     for i in range(5):
-        store.upsert_channel(Channel(guild_id=f"NEW{i}", joined=False))
+        store.upsert_channel(Channel(guild_id=f"NEW{i}", name=f"网盘资源{i}", joined=False))
 
     client = _FakeClient()
     runner = DailyRunner(_FakeApp(store, client=client))
@@ -621,17 +681,35 @@ def test_join_new_unrestricted_when_none(store: Store) -> None:
     assert ok == 2
 
 
-def test_daily_join_uses_only_this_runs_discoveries(store: Store, monkeypatch) -> None:
+def test_daily_join_uses_fresh_plus_historical_pan_channels(store: Store,
+                                                           monkeypatch) -> None:
+    """入群候选 = **本轮新发现的** ∪ **库里躺着没加的网盘类频道**。
+
+    为什么要第二条（2026-10-18 加）：`discover()` 按关键词搜，同一个关键词
+    搜出来的永远是同一批 ⇒ 实测连着几天「0 个是新的」，候选集恒为空，
+    每天 10 个入群额度一个都没用掉，而池子只出不进（退役/拉黑一直在减）。
+    库里当时躺着 239 个没加入的频道，其中 38 个名字/简介带网盘品牌词。
+
+    ⚠️ 但**不能**退回"所有未加入的都加"：10-13 就是这么加进来 9 个小说群，
+    采了 212 条新帖只解析出 9 条链接。所以只认品牌词（`PAN_HINTS`）。
+    """
     monkeypatch.setenv("DAILY_JOIN_LIMIT", "10")
-    store.upsert_channel(Channel(guild_id="OLD_NEW", joined=False))   # 库里早有，但不是本轮发现的
+    store.upsert_channel(Channel(guild_id="OLD_CHAT", name="热门闲聊群", joined=False))
+    store.upsert_channel(Channel(guild_id="OLD_STUDY", name="中考高考学习资料分享",
+                                 joined=False))
+    store.upsert_channel(Channel(guild_id="OLD_PAN", name="夸克网盘资源分享", joined=False))
+    store.upsert_channel(Channel(guild_id="FRESH", name="某个新发现的站", joined=False))
     client = _FakeClient()
     runner = DailyRunner(_FakeApp(store, client=client))
     runner._fresh_ids = {"FRESH"}
-    store.upsert_channel(Channel(guild_id="FRESH", joined=False))
 
     _run(runner._join(Prospector(store, client)))
 
-    assert [c[1]["guild_id"] for c in client.calls] == ["FRESH"]
+    ids = [c[1]["guild_id"] for c in client.calls]
+    assert "FRESH" in ids, "本轮新发现的照旧要加"
+    assert "OLD_PAN" in ids, "★ 库里躺着的网盘类频道也要加 —— 否则池子只出不进"
+    assert "OLD_CHAT" not in ids, "没有品牌词的照样不加"
+    assert "OLD_STUDY" not in ids, "★ 「资源/分享」这类泛词不算 —— 它们不产网盘链"
 
 
 def test_join_guild_arg_is_uint64_guild_id() -> None:
@@ -913,3 +991,121 @@ def test_rollout_counts_account_ban_separately(store: Store, monkeypatch) -> Non
     assert any("🚷" in ln and "[二号]" in ln for ln in seen), \
         "日志必须带号名（否则查不出是哪个号被封）"
     assert any("投放小结" in ln for ln in seen), "每轮要有一行小结，别让人自己去数"
+
+
+def test_rollout_substitutes_a_dead_target(store: Store, monkeypatch) -> None:
+    """★ 目标这轮发不出去（被封禁/未入群/拉黑）⇒ 从池子里再拎一个顶上。
+
+    2026-10-18 的背景：12:00 那轮 10 个目标里 5 个「账号被封禁」⇒ 只发出 5 条，
+    而池子里还有 80 多个没试过的频道在排队。目标死了就该换，不该让这一轮少发。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    hits: list[str] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            hits.append(gid)
+            if gid == "DEAD":
+                return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                     title=draft.title, account="主号", banned=True,
+                                     error="ChannelError: 账号被封禁，无法发帖")
+            return PublishResult(ok=True, guild_id=gid, channel_id=ch,
+                                 title=draft.title, feed_id="F1", account="二号")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    spares = iter([Target("替补", "GOOD", "C2")])
+    seen: list[str] = []
+    stats = _run(R.rollout(app, [Target("坏的", "DEAD", "C1")], per=1,
+                           spare=lambda: next(spares, None), max_sub=2,
+                           log=seen.append))
+
+    assert stats.banned == 1 and stats.substituted == 1
+    assert stats.ok == 1, "替补目标顶上后要真的发出这条"
+    assert hits == ["DEAD", "GOOD"], "封禁的只碰一次（换素材没用），然后换目标"
+    assert any("↪" in ln and "顶上" in ln for ln in seen)
+    assert any("替补 1" in ln for ln in seen), "小结里要看得到替补了几个"
+
+
+def test_rollout_does_not_substitute_on_rate_limit(store: Store, monkeypatch) -> None:
+    """限流**不换目标** —— 平台在压我们，换频道只会撞更多墙。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, rate_limited=True,
+                                 error="触发限流: 操作过于频繁")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    called: list[int] = []
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=1, max_rate_hits=1,
+                           spare=lambda: called.append(1), max_sub=2))
+
+    assert stats.rate_limited == 1
+    assert stats.substituted == 0
+    assert called == [], "限流时不该去要替补"
+
+
+def test_rollout_substitution_is_capped(store: Store, monkeypatch) -> None:
+    """替补有上限 —— 不设上限会把素材池（每条都是真实转存/建链）吃干。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, account_not_joined=True,
+                                 error="当前暂无权限")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    spares = iter([Target("替补1", "G2", "C2"), Target("替补2", "G3", "C3")])
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=1,
+                           spare=lambda: next(spares, None), max_sub=1))
+
+    assert stats.not_joined == 2, "原来那个 + 一个替补，都发不出去"
+    assert stats.substituted == 1, "上限 1 就只补一个"
+

@@ -238,8 +238,19 @@ class DailyRunner:
             self._log(f"   （今日已加入 {used}/{self._cfg.join_limit} 个，额度用尽）")
             return
         self._log(f"   今日已加入 {used}/{self._cfg.join_limit}，本轮额度 {budget}")
+        # ★ 候选 = **本轮新发现的** ∪ **库里躺着没加的网盘类频道**（2026-10-18 加）。
+        #   只取前者的话：关键词搜索结果几乎不翻新 ⇒ 实测连着几天「0 个是新的」，
+        #   入群额度天天 0/10 用不掉，而池子只出不进（退役/拉黑一直在减）。
+        #   后者有品牌词过滤（见 `Prospector.pan_candidates`），不会重演 9 个小说群那次。
+        hist = {c.guild_id for c in prosp.pan_candidates()}
+        fresh = self._fresh_ids or set()
+        cand = fresh | hist
+        if not cand:
+            self._log("   （没有待加入的频道 —— 新发现 0 个，库里也没有待加的网盘类频道）")
+            return
+        self._log(f"   候选 {len(cand)} 个：本轮新发现 {len(fresh)} · 库里待加 {len(hist)}")
         ok, bad = await prosp.join_new(limit=budget, log=self._log,
-                                       only_guild_ids=self._fresh_ids)
+                                       only_guild_ids=cand)
         self.report.joined, self.report.join_failed = ok, bad
 
     async def _boards(self, prosp: Prospector) -> None:
@@ -286,7 +297,16 @@ class DailyRunner:
             # 单列一条 error，免得日报上只看到一串 0 却不知道原因。
             self._log("   ⚠️ 全部是环境错误 —— 检查本机签名服务（127.0.0.1:29341）")
 
-    def pick_targets(self, limit: int) -> list[Target]:
+    #: 同一个版块连续「账号被封禁」多少次之后就先不投它了。
+    #:
+    #: 3 次 = 约半天（一天 8 轮，每轮最多试它一次）。封禁是 号×版块 的事
+    #: （见 `publisher.is_banned_error`），一个版块连封三次说明**这个号池在它那儿
+    #: 不受待见**，继续投只是每天烧掉 8 次调用 —— 换别的频道更划算。
+    #: 台账里 `fail_count` 会在下一次发成功时清零（`mark_target_ok`），不是永久拉黑。
+    MAX_TARGET_FAILS = 3
+
+    def pick_targets(self, limit: int,
+                     exclude: set[tuple[str, str]] | None = None) -> list[Target]:
         """挑本轮要投的目标。
 
         两个来源，按可信度排：
@@ -295,11 +315,21 @@ class DailyRunner:
 
         ② 是"每天发新的频道"的入口：试成了就进 ①（`Publisher` 会自动登记），
         试失败（无权限）就进黑名单，下一轮换下一个版块。
+
+        Args:
+            exclude: 本轮已经选过的目标 —— 用于**替补**（某个目标这轮发不出去，
+                换一个顶上；见 `_rollout`）。不排除的话会把自己又选回来。
         """
         store = self._app.store
         cap = self._app.config.publish.daily_limit
+        skip_keys = exclude or set()
+        #: (guild, channel) -> 连续失败次数。只用来跳过「反复被封」的版块。
+        fails = {(r["guild_id"], r["channel_id"]): int(r.get("fail_count") or 0)
+                 for r in store.list_targets()}
         out: list[Target] = []
         seen: set[tuple[str, str]] = set()
+        #: 因「反复被封」被跳过的目标（去重：同一个 key 在两轮筛选里都可能被看到）
+        dropped: set[tuple[str, str]] = set()
 
         def _spent(gid: str, cid: str) -> bool:
             """今天这个目标已经发满了 —— 选它进来只会被护栏挡回，白占一个名额。
@@ -309,9 +339,23 @@ class DailyRunner:
             """
             return store.published_today(gid, cid) >= cap
 
+        def _bad(gid: str, cid: str) -> bool:
+            """不能用：本轮已选过 / 已拉黑 / 今天发满 / 反复被封（见 MAX_TARGET_FAILS）。"""
+            key = (gid, cid)
+            if key in seen or key in skip_keys or store.is_blocked(*key) or _spent(*key):
+                return True
+            if fails.get(key, 0) >= self.MAX_TARGET_FAILS:
+                dropped.add(key)
+                return True
+            return False
+
         for t in store.list_targets(state="ok"):
+            # ⚠️ `ok_count=0` 的行是"只失败过"的记账行（`mark_target_fail` 会建行），
+            #    不是"发成功过"的目标 —— 混进优先队列会让只失败过的版块插队。
+            if not t.get("ok_count"):
+                continue
             key = (t["guild_id"], t["channel_id"])
-            if key in seen or store.is_blocked(*key) or _spent(*key):
+            if _bad(*key):
                 continue
             seen.add(key)
             out.append(Target(name=t["name"] or t["guild_id"],
@@ -329,7 +373,7 @@ class DailyRunner:
                 continue
             for b in store.list_boards(ch.guild_id):
                 key = (b.guild_id, b.channel_id)
-                if key in seen or store.is_blocked(*key) or _spent(*key):
+                if _bad(*key):
                     continue
                 seen.add(key)
                 out.append(Target(name=ch.name or ch.guild_id,
@@ -337,6 +381,9 @@ class DailyRunner:
                 break
             if len(out) >= limit:
                 break
+        if dropped and not skip_keys:
+            self._log(f"   （跳过 {len(dropped)} 个反复被封禁的版块 —— "
+                      f"连续 {self.MAX_TARGET_FAILS} 次「账号被封禁」就先不投它）")
         return out
 
     async def _rollout(self) -> None:
@@ -346,6 +393,18 @@ class DailyRunner:
             return
         self._log(f"   目标 {len(targets)} 个：" +
                   ", ".join(f"{t.name[:12]}" for t in targets[:8]))
+        # ★ 轮内替补（2026-10-18 加）：某个目标这轮发不出去（被封禁/未入群/拉黑），
+        #   就从池子里再拎一个顶上，别让这一轮白白少发几条。
+        #   实测背景：12:00 那轮 10 个目标里 5 个「账号被封禁」⇒ 只发出 5 条，
+        #   而池子里还有 80 多个没试过的频道在排队。
+        used = {(t.guild_id, t.channel_id) for t in targets}
+
+        def _spare() -> Target | None:
+            more = self.pick_targets(1, exclude=used)
+            if not more:
+                return None
+            used.add((more[0].guild_id, more[0].channel_id))
+            return more[0]
         # 群引流：文案 / 链接 / 二维码三种来源合成一行，**每轮只算一次**
         # （二维码要读图解码，不必每条帖子都解一遍）
         invite = self._invite_line()
@@ -363,7 +422,8 @@ class DailyRunner:
                               max_rate_hits=self._app.config.publish.max_rate_hits,
                               rate_backoff=self._app.config.publish.rate_backoff,
                               rate_backoff_max=self._app.config.publish.rate_backoff_max,
-                              source=self._build_source())
+                              source=self._build_source(),
+                              spare=_spare, max_sub=self._target_limit)
         self.report.rollout = stats.as_dict()
 
     def _invite_line(self) -> Any:

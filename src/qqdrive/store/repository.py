@@ -749,7 +749,7 @@ class Store:
                    VALUES (?,?,?,'ok',1,0,?,?)
                    ON CONFLICT(guild_id,channel_id) DO UPDATE SET
                      name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE name END,
-                     ok_count=ok_count+1, state='ok',
+                     ok_count=ok_count+1, state='ok', fail_count=0,
                      first_ok_at=CASE WHEN first_ok_at=0 THEN excluded.first_ok_at
                                       ELSE first_ok_at END,
                      last_ok_at=excluded.last_ok_at""",

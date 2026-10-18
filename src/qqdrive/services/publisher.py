@@ -360,6 +360,10 @@ class Publisher:
                         continue          # 换号在循环开头做，这里不用自己 rotate
                     # 每个号都封了 —— 换素材重试也是白费，但不拉黑
                     res.banned = True
+                    # ★ 记账：连续几次「全号被封」之后，`daily.pick_targets` 会先不投它
+                    #   （见 `DailyRunner.MAX_TARGET_FAILS`）。这不是拉黑 —— 下次发成功
+                    #   `mark_target_ok` 会把 fail_count 清零，它自然会回到投放池。
+                    self._store.mark_target_fail(guild_id, channel_id)
                     res.error += (f"（⚠️ {tries} 个号都被封禁 ⇒ 未拉黑；"
                                   f"该版块这一轮先放一放）")
                     self._bump(guild_id, channel_id)

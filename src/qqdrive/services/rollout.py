@@ -71,6 +71,8 @@ class RolloutStats:
     #: 那种可重试的失败，换个资源重试没用）。2026-10-18 发现它一直藏在 fail 里，
     #: 轮次表上完全看不见 —— 那天 16 次封禁，一条都没人注意到。
     banned: int = 0
+    #: 顶替上来的**替补目标**数（某个目标这轮发不出去，换池子里另一个顶上）。
+    substituted: int = 0
     fail: int = 0
     pool: int = 0
     targets: int = 0
@@ -79,7 +81,15 @@ class RolloutStats:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
                 "rejected": self.rejected, "rate_limited": self.rate_limited,
                 "not_joined": self.not_joined, "banned": self.banned,
+                "substituted": self.substituted,
                 "fail": self.fail, "pool": self.pool, "targets": self.targets}
+
+
+#: 命中这些情况时「这个目标这一轮已经废了」⇒ 值得**换一个目标**顶上。
+#:
+#: ⚠️ 不含 `fail`（网络抖动，换目标也未必好，且可能只是这一条素材的问题）
+#:    与 `rate_limited`（平台在压我们，换频道只会撞更多墙）。
+_SUBSTITUTE_ON = "blocked", "not_joined", "banned"
 
 
 async def rollout(app: Any, targets: list[Target], *, per: int = 3,
@@ -91,11 +101,21 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                   max_rate_hits: int = MAX_RATE_HITS,
                   source: Any = None, intro: str = "",
                   group_invite: str = "",
+                  spare: Callable[[], Target | None] | None = None,
+                  max_sub: int = 0,
                   log: LogFn | None = None) -> RolloutStats:
     """对一批目标成批投放。
 
     逐目标推进，每个目标最多成功 `per` 条；去重 / 黑名单 / 熔断 / 配额
     都由 `Publisher` 负责，本函数只负责"换下一个资源 / 换下一个目标"的编排。
+
+    Args:
+        spare: **替补目标**的来源（可调用，返回 None 表示池子空了）。
+            某个目标这轮一条都没发出去、且原因是"这个目标废了"
+            （被封禁 / 未入群 / 版块拉黑）时，用它拎一个顶上。
+            2026-10-18 加：12:00 那轮 10 个目标里 5 个被封禁 ⇒ 只发出 5 条，
+            而池子里还有 80 多个没试过的频道在排队。
+        max_sub: 最多替补几个（防止素材池被吃干）。
     """
     log = log or (lambda _m: None)
     stats = RolloutStats(targets=len(targets))
@@ -143,9 +163,17 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     gap = app.config.publish.gap_seconds
     pi = 0
     rate_hits = 0
-    for t in targets:
+    #: 进行中的目标队列 —— 用 list 而不是迭代器，替补可以直接 append 进来。
+    queue = list(targets)
+    subs = 0
+    ti = 0
+    while ti < len(queue):
+        t = queue[ti]
+        ti += 1
         log(f"--- {t.name} ({t.guild_id}/{t.channel_id}) ---")
         got = 0
+        #: 这个目标"这轮已经废了"的原因（见 `_SUBSTITUTE_ON`）；空串 = 不是目标的问题
+        dead = ""
         while got < per and pi < len(pool):
             r = pool[pi]
             draft = compose(r.name, r.share_url, r.passcode, style=style,
@@ -178,6 +206,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
             elif res.blocked:
                 stats.blocked += 1
                 log(f"   ⛔ {res.error[:60]}")
+                dead = "blocked"
                 await asyncio.sleep(gap)     # blocked 是**平台**回的，占它的写配额
                 break                        # 整个目标不可发，换下一个目标
             elif res.account_not_joined:
@@ -185,6 +214,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 #   但**不记黑名单**：版块是好的，号补齐入群就能发。
                 stats.not_joined += 1
                 log(f"   🔑 {res.error[:100]}")
+                dead = "not_joined"
                 break                        # 换下一个目标
             elif res.rate_limited:
                 # ★ **平台在说"太频繁了" —— 必须真退避，而且不能一直撞。**
@@ -223,6 +253,11 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 if res.banned or "账号被封禁" in err:
                     stats.banned += 1          # 不并入 fail：它不是可重试的失败
                     log(f"   🚷 {who}{draft.title[:22]}  {err[:52]}")
+                    # ★ 走到这里说明**号池里每个号都被这个版块封了**（换号重试已经
+                    #   在 `Publisher` 里做过）⇒ 换素材也是同一批号、还会被封。
+                    #   所以别再烧素材和 40 秒间隔，直接换目标。
+                    dead = "banned"
+                    break
                 else:
                     stats.fail += 1
                     log(f"   ❌ {who}{draft.title[:22]}  {err[:52]}")
@@ -233,9 +268,23 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 pi += 1                      # 失败不算"已发"，换下一个资源
                 await asyncio.sleep(gap)
         log("")
+        # ★ 轮内替补：这个目标一条都没发出去、且原因在目标本身（封禁/未入群/拉黑）
+        #   ⇒ 从池子里再拎一个顶上，别让这一轮白白少发几条。
+        #   ⚠️ 素材池空了就别补了（补上来也没东西可发）；
+        #   ⚠️ 限流/普通失败**不补**（换目标只会撞更多墙，见 `_SUBSTITUTE_ON`）。
+        if (got == 0 and dead in _SUBSTITUTE_ON and spare is not None
+                and subs < max_sub and pi < len(pool)):
+            nt = spare()
+            if nt is not None:
+                subs += 1
+                stats.substituted += 1
+                log(f"   ↪ {t.name[:14]} 这轮发不出去（{dead}）⇒ 换 "
+                    f"{(nt.name or nt.guild_id)[:14]} 顶上")
+                queue.append(nt)
     log(f"[投放小结] 目标 {stats.targets} · 成功 {stats.ok} · 封禁 {stats.banned} · "
         f"未入群 {stats.not_joined} · 限流 {stats.rate_limited} · 拉黑 {stats.blocked} · "
-        f"其它失败 {stats.fail}")
+        f"其它失败 {stats.fail}"
+        + (f" · 替补 {stats.substituted}" if stats.substituted else ""))
     return stats
 
 

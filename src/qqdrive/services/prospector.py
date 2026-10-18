@@ -62,6 +62,16 @@ def is_permanent_join_error(msg: str) -> bool:
     return any(h in (msg or "") for h in _PERMANENT_JOIN_ERRORS)
 
 
+#: 名字/简介里带这些词 ⇒ 大概率**产网盘资源**的频道（我们要的就是这种）。
+#:
+#: 为什么不用"人数多"排：2026-10-13 实测踩过 —— 按人数取前 10 个，加进来 **9 个小说群**，
+#: 采了 212 条新帖只解析出 9 条链接（还全是非网盘链），白占入群额度。
+#: 只认**网盘品牌词**，不认"资源/分享/资料"这类泛词 —— 泛词命中一大堆"中考学习资料分享"，
+#: 看着像资源群，其实一条网盘链接都不产。
+PAN_HINTS = ("夸克", "百度网盘", "百度云", "迅雷", "阿里云盘", "阿里网盘",
+             "UC网盘", "115", "天翼", "网盘")
+
+
 class Prospector:
     """纳新器。"""
 
@@ -184,6 +194,30 @@ class Prospector:
                     new += 1
             log(f"   搜索「{kw}」: {len(hits)} 个命中，其中 {new} 个是新的")
         return fresh
+
+    def pan_candidates(self) -> list[Channel]:
+        """**库里早就有、但一直没去加**的网盘类频道（名字/简介带品牌词）。
+
+        ⭐ 这是 2026-10-18 补的：`discover()` 按关键词搜，而同一个关键词搜出来的
+        永远是同一批（搜索结果基本不翻新）⇒ 实测**一连几天「0 个是新的」**，
+        于是 `_join` 的候选集恒为空、每天 10 个入群额度**一个都没用掉**
+        （装机 15 天，池子只出不进）。而库里躺着 200 多个没加入的频道 ——
+        其中 38 个名字/简介带网盘品牌词，正是该加的。
+
+        ⚠️ 仍然只取**品牌词**命中的（见 `PAN_HINTS`），不是"所有未加入的" ——
+        10-13 那 9 个小说群的教训不能重演。
+        ⚠️ 永久加不进去的（满员/封禁/答题）不返回来，别烧额度。
+        """
+        out: list[Channel] = []
+        for c in self._store.list_channels():
+            if c.joined:
+                continue
+            if is_permanent_join_error(c.join_error):
+                continue
+            text = f"{c.name or ''} {c.profile or ''}"
+            if any(h in text for h in PAN_HINTS):
+                out.append(c)
+        return out
 
     async def join_new(self, *, limit: int = 10, log: LogFn | None = None,
                        only_guild_ids: set[str] | None = None) -> tuple[int, int]:
