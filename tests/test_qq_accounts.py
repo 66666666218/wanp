@@ -475,3 +475,110 @@ async def test_publish_gives_up_without_blocking_when_no_account_joined(tmp_path
         assert not store.is_blocked("G", "C"), "★ 版块是好的，不能拉黑"
     finally:
         store.close()
+
+
+# ---------- 「账号被封禁」= 号×版块，换号重试（2026-10-18）----------
+
+class _BanAwareClient(BaseChannelClient):
+    """按号判封禁：`banned` 里的号发帖就抛「账号被封禁，无法发帖」。"""
+
+    name = "ban-aware"
+
+    def __init__(self, pool, banned_labels: set[str]) -> None:
+        self.account_pool = pool
+        self.banned_labels = banned_labels
+        self.publish_calls = 0
+        self.used: list[str] = []
+
+    async def call(self, action, arguments):
+        who = self.account_pool.current().label if self.account_pool else ""
+        self.used.append(who)
+        self.publish_calls += 1
+        if who in self.banned_labels:
+            raise ChannelError("账号被封禁，无法发帖")
+        return {"feed_id": f"F{self.publish_calls}", "share_url": "https://x"}
+
+
+@pytest.mark.asyncio
+async def test_publish_switches_account_when_banned(tmp_path):
+    """★ 一个号在这个版块被封 ⇒ **换号重发同一条**，不换素材、不拉黑。
+
+    2026-10-18 定案：封禁是「号×版块」的事（同一目标连换 3 个素材仍连封 3 次；
+    另一目标"换素材后成功"其实是轮换把号换掉了）。所以正确的动作是换号。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    first_label = pool.rotate().label          # publish 里第一次也是先 rotate
+    pool.rotate()                              # 转回去，保持起点一致
+    fake = _BanAwareClient(pool, {first_label})
+    notices: list[str] = []
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99),
+                        log=notices.append)
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is True, "第二个号是好的 ⇒ 必须发出去"
+        assert r.banned is False, "救回来了就不算封禁失败"
+        assert fake.publish_calls == 2, "被封的那个号 + 换上的那个号，各一次"
+        assert r.account == fake.used[-1], "记下来的号要是真正发出去的那个"
+        assert not store.is_blocked("G", "C"), "★ 版块是好的，绝不能拉黑"
+        assert any("被封禁" in n and first_label in n for n in notices), \
+            "日志要写清是哪个号被封、正在换号"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_marks_banned_when_no_account_escapes(tmp_path):
+    """所有号都封 ⇒ `banned=True`、**不拉黑**、错误文案自解释。"""
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    fake = _BanAwareClient(pool, {a.label for a in pool.accounts})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is False
+        assert r.banned is True
+        assert r.blocked is False, "封禁不是版块不可发"
+        assert fake.publish_calls == len(pool.accounts), "每个号各试一次"
+        assert "未拉黑" in r.error
+        assert not store.is_blocked("G", "C")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_single_account_banned_keeps_old_behaviour(tmp_path):
+    """单号（没有号池）时封禁 ⇒ 一次调用即返回，只是多了 `banned` 标记。
+
+    单号部署的调用次数必须与加这个功能之前逐字一致 —— 没号可换，重试是空转。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    fake = _BanAwareClient(None, {""})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is False and r.banned is True
+        assert fake.publish_calls == 1, "单号没有换号的余地，不许重试"
+        assert r.account == ""
+        assert not store.is_blocked("G", "C")
+    finally:
+        store.close()
+

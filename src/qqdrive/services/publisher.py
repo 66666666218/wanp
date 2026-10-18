@@ -82,6 +82,13 @@ class PublishResult:
     #:    补齐入群就能发。2026-10-16 实测：轮换把两个未入群的号推上来，
     #:    21:14–21:20 一轮**误拉黑 9 个好版块**，之后这些版块再也不会被选中。
     account_not_joined: bool = False
+    #: True = **这个号在这个版块里被封了**（`账号被封禁，无法发帖`）。
+    #:
+    #: ⚠️ 三个"不许"：不许拉黑版块（版块是好的，换个号就能发）、
+    #:    不许当可重试的普通失败（换素材重试还是同一个号、还是封）、
+    #:    不许并进 `blocked`（日志里两者长得一模一样，混了就会误读成"版块废了"）。
+    #:    多号时先换号重试，全部号都封才落到这里。2026-10-18 定。
+    banned: bool = False
     #: 这条**实际是哪个号发出去的**（多号轮换时才有意义）。
     #:
     #: ⚠️ 必须记下来：否则"轮换到底有没有生效"只能靠推断 ——
@@ -98,6 +105,7 @@ class PublishResult:
                 "post_share_url": self.share_url, "account": self.account,
                 "duplicated": self.duplicated, "blocked": self.blocked,
                 "account_not_joined": self.account_not_joined,
+                "banned": self.banned,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
 
 
@@ -116,6 +124,18 @@ _NO_PERMISSION_HINTS = (
 def is_permission_error(msg: str) -> bool:
     """这条错误是否意味着"该版块永久发不了"。"""
     return any(h in (msg or "") for h in _NO_PERMISSION_HINTS)
+
+
+#: 「这个号在这个版块里被封了」的错误特征 —— 换号可能还能发。
+#:
+#: 2026-10-18 从 `docs`/日志里实到的原文：`ChannelError: 账号被封禁，无法发帖`。
+#: ⚠️ 别往里加"禁言"这类没实测过的词：判错的代价是把好版块/好号永久废掉。
+_BANNED_HINTS = ("账号被封禁",)
+
+
+def is_banned_error(msg: str) -> bool:
+    """这条错误是否意味着"当前这个号被封了"（≠ 版块不可发）。"""
+    return any(h in (msg or "") for h in _BANNED_HINTS)
 
 
 class PublishGuard:
@@ -326,6 +346,24 @@ class Publisher:
             except QQDriveError as exc:
                 msg = str(exc)
                 res.error = f"{type(exc).__name__}: {msg}"
+                # ★ 「账号被封禁，无法发帖」= **这个号在这个版块里被封**（2026-10-18 定案）。
+                #   版块是好的、素材也是好的 —— 换个号就能发，所以先去换号：
+                #   · 当天证据：同一目标连换 3 个素材仍连封 3 次（换素材没用）；
+                #     另一目标"换素材后成功"其实是轮换把号换掉了（每次尝试都会 rotate）。
+                #   · 反过来也**绝不能**拉黑版块 —— 那就是把能发的版块永久扔掉。
+                if is_banned_error(msg):
+                    who = self._current_account_name()
+                    if attempt + 1 < tries:
+                        if self._notice:
+                            self._notice(f"   🔁 发帖号「{who}」在 {guild_id} 被封禁，"
+                                         f"换下一个号重试")
+                        continue          # 换号在循环开头做，这里不用自己 rotate
+                    # 每个号都封了 —— 换素材重试也是白费，但不拉黑
+                    res.banned = True
+                    res.error += (f"（⚠️ {tries} 个号都被封禁 ⇒ 未拉黑；"
+                                  f"该版块这一轮先放一放）")
+                    self._bump(guild_id, channel_id)
+                    return res
                 if not is_permission_error(msg):
                     self._bump(guild_id, channel_id)
                     return res

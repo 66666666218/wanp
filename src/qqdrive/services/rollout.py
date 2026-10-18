@@ -220,7 +220,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 #   2026-10-18 踩：这行原来不带号名，一天 16 次封禁一条都查不出是哪个号
                 #   （`ok` 那行有 `[主号]`，失败那行没有），只能靠猜。
                 who = f"[{res.account}] " if res.account else ""
-                if "账号被封禁" in err:
+                if res.banned or "账号被封禁" in err:
                     stats.banned += 1          # 不并入 fail：它不是可重试的失败
                     log(f"   🚷 {who}{draft.title[:22]}  {err[:52]}")
                 else:
