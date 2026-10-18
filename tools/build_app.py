@@ -61,6 +61,21 @@ def main() -> int:
         # 这几处都是**动态 import**，PyInstaller 静态分析抓不到，必须显式声明。
         "--hidden-import", "webview.platforms.winforms",
         "--hidden-import", "webview.platforms.edgechromium",
+        # 🚨 网盘层（百度 / 迅雷）跑的是**外部项目** `REDIAN_ROOT` 里的
+        #    `app.services.{baidu,xunlei_transfer}`：运行时才 `sys.path.insert` 进去。
+        #    PyInstaller 静态分析**看不见**那两个模块，它们的依赖也就不会被带进 exe。
+        #    2026-10-18 真踩（装机第二天才发现）：每轮
+        #    「取材失败: ModuleNotFoundError: No module named 'pydantic_settings'」，
+        #    百度 + 迅雷两个源全灭 ⇒ 备选池只剩 quark 的 3 条 ⇒ 10 个目标只发出 1~2 条。
+        #    日志里没有一条 ERROR，看板上只表现为"今天发得少"，极容易当成限流。
+        #    ⚠️ 是**一串**懒加载依赖，补一个不够：取凭据那条路依次要
+        #    pydantic_settings → sqlalchemy → pyjwt → bcrypt → cryptography。
+        #    判断标准不是"能 import 模块"，而是 `xt._credentials()` 真能取到东西。
+        "--collect-all", "pydantic_settings",
+        "--collect-all", "sqlalchemy",
+        "--collect-all", "jwt",
+        "--collect-all", "bcrypt",
+        "--collect-all", "cryptography",
         # .NET 运行时装载器（ClrLoader.dll 在包里，漏了会在开窗口那一瞬间报错）
         "--collect-all", "clr_loader",
         # 明显用不到的大件，排掉能省十几 MB

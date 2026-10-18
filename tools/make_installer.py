@@ -1,6 +1,7 @@
 """打「QQ频道运营台」的**安装包**（一个 setup.exe）。
 
     python tools/make_installer.py [--no-data] [--desktop]
+    python tools/make_installer.py --data-from "D:\\qq频道\\QQ频道运营台" --desktop   # 用安装目录的真实数据
 
 产物：`dist/QQ频道运营台-安装包.exe`
   双击 → 选目录（默认 `%LOCALAPPDATA%\\QQ频道运营台`）→ 装 → 桌面/开始菜单快捷方式
@@ -15,6 +16,10 @@
 
 ⚠️ 默认**连数据一起打**，所以这个包里有网盘 cookie 和发帖号 token ——
    只该给自己换机器/备份用。要发给别人请加 `--no-data`。
+⚠️ **数据源默认是仓库，但 A 方案（2026-10-17）之后真相在安装目录**
+   （计划任务跑安装目录的 exe，仓库的 `data/` 只用于开发、会停在某个时间点）。
+   备份/换机器请务必带 `--data-from <安装目录>`，否则装出来是旧库 ——
+   那比空库更糟：看着有数据，实际少了几天的发帖记录和投放池状态。
 
 ⚠️ 打包用 `.venv-setup`（Py3.14 + PyInstaller + tkinter），不是 `.venv-clean`：
    后者是给运营台 exe 用的，里面**没有 tkinter**（安装向导要）。
@@ -115,8 +120,14 @@ def snapshot_db(src: Path, dst: Path) -> tuple[int, int]:
     return src.stat().st_size, dst.stat().st_size
 
 
-def build_payload(*, with_data: bool) -> Path | None:
-    """组 `payload.zip`（装的时候原样解到安装目录）。"""
+def build_payload(*, with_data: bool, src: Path = ROOT) -> Path | None:
+    """组 `payload.zip`（装的时候原样解到安装目录）。
+
+    `src` = 从哪儿取数据。**默认仓库，但 A 方案之后真相在安装目录**
+    （计划任务跑的是安装目录的 exe，仓库的 `data/` 只用于开发）——
+    所以换机器要备份时请显式给 `--data-from <安装目录>`，否则打出来的是
+    一份冻在某个时间点的旧库，装上去比没有更糟。
+    """
     if not with_data:
         log("· 跳过数据（--no-data）：这次只带程序")
         return None
@@ -128,7 +139,7 @@ def build_payload(*, with_data: bool) -> Path | None:
     (stage / "data").mkdir(parents=True, exist_ok=True)
     (stage / "tokens").mkdir(parents=True, exist_ok=True)
 
-    env = ROOT / ".env"
+    env = src / ".env"
     if not env.is_file():
         raise SystemExit(f"⛔ 找不到 {env} —— 没有配置的安装包装出来是空壳，先确认 .env 在")
     shutil.copy2(env, stage / ".env")
@@ -136,13 +147,13 @@ def build_payload(*, with_data: bool) -> Path | None:
 
     got = 0
     for name in CONFIG_FILES:
-        src = ROOT / "config" / name
-        if src.is_file():
-            shutil.copy2(src, stage / "config" / name)
+        f = src / "config" / name
+        if f.is_file():
+            shutil.copy2(f, stage / "config" / name)
             got += 1
     log(f"   config/*.json   {got}/{len(CONFIG_FILES)} 个")
 
-    db = ROOT / "data" / "qqdrive.db"
+    db = src / "data" / "qqdrive.db"
     if db.is_file():
         old, new = snapshot_db(db, stage / "data" / "qqdrive.db")
         log(f"   data/qqdrive.db {old // 1024 // 1024} MB → 快照 {new // 1024 // 1024} MB")
@@ -155,7 +166,7 @@ def build_payload(*, with_data: bool) -> Path | None:
     # ⚠️ `data/` 下别的东西**不要带**：那些是调试产物（`_preview_full.png`、
     #    `_qq_login_qr.png`、`platform.db`、各种 csv），装了只是垃圾。
     #    程序真正用到的只有 `data/qqdrive.db` 和 `data/daily/`。
-    daily_src = ROOT / "data" / "daily"
+    daily_src = src / "data" / "daily"
     reports = sorted(daily_src.rglob("*.md"))
     run_log = daily_src / "run.log"
     if run_log.is_file():
@@ -187,7 +198,7 @@ def build_payload(*, with_data: bool) -> Path | None:
 
 # ---------- 打包 ----------
 
-def build_setup(*, with_data: bool) -> Path:
+def build_setup(*, with_data: bool, src: Path = ROOT) -> Path:
     if not PYI.exists():
         raise SystemExit(f"⛔ 找不到 {PYI}\n   先建环境：python -m venv .venv-setup && "
                          f".venv-setup/Scripts/pip install pyinstaller pillow")
@@ -217,7 +228,7 @@ def build_setup(*, with_data: bool) -> Path:
         shutil.copy2(ico, app_dir / "app.ico")
 
     log("· 组数据包")
-    payload = build_payload(with_data=with_data)
+    payload = build_payload(with_data=with_data, src=src)
 
     # ⚠️ 不加 `--clean`：它会去批量删 `build/installer/work` 里的临时文件，
     #    文件一多就被沙箱的"批量删除闸"拦下来，报成"PyInstaller 失败"（其实没开始打包）。
@@ -254,9 +265,18 @@ def main() -> int:
     ap.add_argument("--no-data", action="store_true",
                     help="不含数据/凭据（发给别人用这个）")
     ap.add_argument("--desktop", action="store_true", help="顺手复制到桌面")
+    ap.add_argument("--data-from", default="", metavar="DIR",
+                    help="从哪个目录取 .env/config/data（默认仓库；"
+                         "A 方案之后真相在安装目录，备份请指定它）")
     args = ap.parse_args()
 
-    out = build_setup(with_data=not args.no_data)
+    src = Path(args.data_from).expanduser().resolve() if args.data_from else ROOT
+    if args.data_from:
+        if not src.is_dir():
+            raise SystemExit(f"⛔ --data-from 指向的目录不存在：{src}")
+        log(f"· 数据源 {src}")
+
+    out = build_setup(with_data=not args.no_data, src=src)
     size = out.stat().st_size
     sha = hashlib.sha256(out.read_bytes()).hexdigest()
 

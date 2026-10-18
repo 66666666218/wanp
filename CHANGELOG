@@ -1,3 +1,26 @@
+- [2026-10-18 11:55] FIX: **exe 缺网盘依赖 ⇒ 百度/迅雷素材源全灭**（装机第二天才发现，用户问"今天情况怎么样"才查出来）。
+  · 症状：今天 4 轮（00/03/06/09）全部跑完、**零限流零拉黑**，但只发出 **7 条**（昨天同期 44 条）。
+    日志里每轮都是一片 `⚠️ xunlei 取材失败 / ⚠️ baidu-own 取材失败`，每条后面跟着
+    `ModuleNotFoundError: No module named 'pydantic_settings'` —— 没有一条 ERROR 级别，
+    看板上只表现为"今天发得少"，极容易当成限流。
+  · 根因：网盘层跑的是**外部项目** `REDIAN_ROOT`（`D:/code/redian`）里的
+    `app.services.{xunlei_transfer,baidu}`，运行时才 `sys.path.insert` 进去。
+    PyInstaller 静态分析**看不见**那两个模块，它们的依赖自然不会进 exe。
+    A 方案之前没事 —— 因为计划任务跑的是 `daily.bat`，用的是仓库 python（依赖齐全）。
+    **换到 exe 那天就埋下了，第二天才发作。**
+  · 而且不是缺一个：取凭据那条路是**一串**懒加载，补一个冒下一个 ——
+    `pydantic_settings` → `sqlalchemy` → `pyjwt` → `bcrypt` → `cryptography`。
+    判断标准不能停在"能 import 模块"，要用 `xt._credentials()` 真取到东西才算通。
+  · 修法：`.venv-clean` 装上这五个，`build_app.py` 里逐个 `--collect-all`（都是动态可达，
+    必须显式声明）。exe 21.2 → 34.1 MB（+12.9 MB，全是这些依赖）。
+  · 验证（临时目录 `--daily --dry-run --stages rollout`，`dry_run` 只跳过发布、取材照跑）：
+    修前 `取材分布：quark-own/env 3`、备选池 **3 条**；修后
+    `取材分布：xunlei 3 / quark-own/env 3 / baidu-own/百度一号 3`、备选池 **9 条**，取材失败 0 行。
+  · `make_installer.py` 加 `--data-from <目录>`：**A 方案之后真相在安装目录**，
+    默认从仓库取数据会打出一份旧库（比空库更糟：看着有数据、其实少了几天的记录）。
+    本次用 `--data-from "D:\qq频道\QQ频道运营台"` 重打 → 51.8 MB，已放桌面。
+  · 教训：**"今天发得少"要先看素材源，不是先看限流**。现在日志里每个源失败一次就会留一行
+    `⚠️ <源> 取材失败：<原因>`，这行是判断"我方坏了"还是"平台不给"的第一个岔路口。
 - [2026-10-17 18:45] FEAT: **装完之后只有一套数据** —— 计划任务改成跑安装目录的程序（`QQ频道运营台.exe --daily`）。
   · 起因（这是个一直在流血的问题）：计划任务的动作是仓库里的 `tools\daily.bat`，而**界面装在**
     `D:\qq频道\QQ频道运营台`。于是同一台机器上长出两套 `data/`：仓库那份每轮都在长（含 18:00 那轮，
