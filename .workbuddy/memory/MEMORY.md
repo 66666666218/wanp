@@ -4,6 +4,14 @@
 
 ## 排障顺序（先看这里）
 
+- **「今天发得少」先查素材源，别先怀疑限流**（2026-10-18 踩，装机第二天才发现）：
+  日志里找 `⚠️ <源> 取材失败`，再找 `取材分布：` 那行。只剩 `quark-own` ⇒ 我方坏了。
+  A 方案换 exe 后，百度/迅雷跑的是**外部** `REDIAN_ROOT` 里 `app.services.*`（运行时才
+  `sys.path.insert`），PyInstaller 看不见 ⇒ 依赖不进包。**是一串懒加载，补一个冒下一个**：
+  `pydantic_settings → sqlalchemy → pyjwt → bcrypt → cryptography`；`build_app.py` 里逐个
+  `--collect-all`。判断标准不是"能 import"，是 `xt._credentials()` 真取到凭据。
+  症状极隐蔽：四轮全 `跑完`、零限流零拉黑，只有成功数从 8 跌到 2。
+
 - **`ok=0` 三步查**：① `not_joined`/入群覆盖（`python -m qqdrive qq-accounts --joins`）② 建链失败按原因分组（我方配置标 🔥）③ 才是 `rate_limited`。
   误判史：783 次「简介取不到」当成白天限流（真因 `PAN_INTRO_XUNLEI_DIR` 空）；10 条「暂无权限」当成版块不可发（真因号没入群）。**跳过①②只看③＝据此改错好几轮频率。**
 - **静默瘫痪同源**：`PAN_INTRO_XUNLEI_DIR` 空 ⇒ `_intro_ids()` 空 ⇒ `share_existing` 拒建链，日志一整片「建链失败: 简介取不到」，看着像没素材，实际是配置空。
@@ -103,6 +111,7 @@
 - 打包必须带：`--windowed`、`--icon assets/app.ico`、`--hidden-import webview.platforms.winforms`、
   `--collect-all clr_loader`（.NET 运行时是动态找 `ClrLoader.dll`，静态分析抓不到）。
   漏 `clr_loader` 的症状是开窗口那一瞬间报错。exe 21 MB（比 console 版只大 1.3 MB）。
+  网盘那五个 redian 依赖也要 `--collect-all`（见上面排障第 1 条）⇒ 现在 **34 MB**。
 - 降级不崩：没 pywebview / 没 WebView2 运行时 → 说清原因 → 退回系统浏览器。启动失败改弹 `MessageBoxW`
   （窗口模式下 `input()` 没人看得见）。
 - 窗口用户数据在 `data/webview/EBWebView`（存在即证明 WebView2 真跑起来了）；删了会重建。
@@ -160,6 +169,9 @@
   ⚠️ **`run.log` 才是「轮次表」的数据源**，日报 `.md` 只有几百字节；只带 .md ⇒ 轮次表 0 行（踩过）。
   ⚠️ `data/` 下别的一律不带（`_preview_full.png`/`_qq_login_qr.png`/`platform.db`/`*.csv` 都是调试产物）。
 - `~/.qqdrive/token*` **已存在不覆盖**（可能比包里新）；覆盖安装只换 exe，**勾了才动数据**。
+- 🚨 **`--data-from <目录>`**（2026-10-18 加）：默认从**仓库**取数据，而 A 方案之后真相在安装目录
+  （仓库 `data/` 停在切换那天）⇒ 打出来的是"看着有数据、其实少几天记录"的旧库，比空库更糟。
+  备份/换机器一律 `--data-from "D:\qq频道\QQ频道运营台" --desktop`。
 - 🚨 `--windowed` 打包后 **`sys.stdout` 是 `None`**，`print()` 抛 `AttributeError` ⇒ 静默装（`--install`）的回执写 JSON 文件（`--json`，默认临时目录）。查回执别看 stdout（GBK 乱码）。
 - 快捷方式/卸载都靠 **PowerShell**：中文路径**不能**塞 `-Command`，落 **UTF-8 BOM** 的 `.ps1` 再 `-File`。
 - 卸载：`uninstall.bat`（HKCU 卸载项 → 控制面板可见）→ 删 lnk + 注册表键 → 问"数据也删吗"，`n` 只删程序留 `.env`/`config`/`data`。
