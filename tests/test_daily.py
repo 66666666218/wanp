@@ -1313,3 +1313,358 @@ def test_join_switches_account_when_frozen(store: Store) -> None:
     for c in store.list_channels():
         assert not c.join_error, "★ 账号问题不能记在频道账上"
 
+def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
+                                                                monkeypatch) -> None:
+    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+
+    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
+    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
+    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
+
+    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
+    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)   # 上次是活的
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
+    assert stat.get("查不到(未覆盖)") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
+
+
+def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
+    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("呀，来晚了，数据已被删除")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 0, "确认已删就该记 0"
+
+
+def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
+    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
+
+    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
+    而且要多花几十分钟 —— 停手是最省的选择。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    for i in range(60):
+        store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
+                             feed_id=f"F{i}")
+        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
+
+    calls = {"n": 0}
+
+    class _Client:
+        async def call(self, action, args):
+            calls["n"] += 1
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    seen: list[str] = []
+    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
+
+    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
+    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
+    rows = store._conn.execute(
+        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
+    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+
+def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
+                                                                monkeypatch) -> None:
+    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+
+    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
+    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
+    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
+
+    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
+    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)   # 上次是活的
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
+    assert stat.get("查不到(未覆盖)") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
+
+
+def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
+    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("呀，来晚了，数据已被删除")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 0, "确认已删就该记 0"
+
+
+def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
+    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
+
+    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
+    而且要多花几十分钟 —— 停手是最省的选择。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    for i in range(60):
+        store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
+                             feed_id=f"F{i}")
+        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
+
+    calls = {"n": 0}
+
+    class _Client:
+        async def call(self, action, args):
+            calls["n"] += 1
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    seen: list[str] = []
+    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
+
+    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
+    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
+    rows = store._conn.execute(
+        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
+    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+
+def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
+                                                                monkeypatch) -> None:
+    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+
+    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
+    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
+    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
+
+    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
+    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
+    assert stat.get("查不到(未覆盖)") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
+
+
+def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
+    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("呀，来晚了，数据已被删除")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 0, "确认已删就该记 0"
+
+
+def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
+    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
+
+    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
+    而且要多花几十分钟 —— 停手是最省的选择。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    for i in range(60):
+        store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
+                             feed_id=f"F{i}")
+        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
+
+    calls = {"n": 0}
+
+    class _Client:
+        async def call(self, action, args):
+            calls["n"] += 1
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    seen = []
+    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
+
+    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
+    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
+    rows = store._conn.execute(
+        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
+    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+
+def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
+                                                                monkeypatch) -> None:
+    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+
+    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
+    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
+    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
+
+    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
+    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
+    assert stat.get("查不到(未覆盖)") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
+
+
+def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
+    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("呀，来晚了，数据已被删除")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    stat = _run(R.check_alive(app, gap=0))
+
+    assert stat.get("已删") == 1
+    alive = store._conn.execute(
+        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
+    assert alive == 0, "确认已删就该记 0"
+
+
+def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
+    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
+
+    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
+    而且要多花几十分钟 —— 停手是最省的选择。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    for i in range(60):
+        store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
+                             feed_id=f"F{i}")
+        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
+
+    calls = {"n": 0}
+
+    class _Client:
+        async def call(self, action, args):
+            calls["n"] += 1
+            raise ChannelError("请求失败，请稍后重试")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    seen = []
+    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
+
+    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
+    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
+    rows = store._conn.execute(
+        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
+    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"

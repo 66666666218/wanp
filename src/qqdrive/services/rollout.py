@@ -27,6 +27,25 @@ LogFn = Callable[[str], None]
 #: 巡检已发帖时的间隔（秒）—— 读接口 0.4 QPS 是可持续的，2 秒很宽裕。
 ALIVE_GAP = 2.0
 
+#: 帖子**真的没了**的特征 —— 只有命中这些才算「已删」。
+#:
+#: 2026-10-20 实测原文：`ChannelError: 呀，来晚了，数据已被删除`。
+#: 只有这一句（以及"不存在/已被屏蔽"这类同义句）是**平台对帖子的回答**。
+_DEAD_HINTS = ("已被删除", "不存在", "已被屏蔽", "内容违规", "已被删除或屏蔽")
+
+#: 这次**根本没问到**的特征 —— 不是帖子的答案，是接口/账号的问题。
+#:
+#: ⚠️ 绝对不能记成「已删」。2026-10-20 18:00 那轮就是这么错的：
+#: 原实现 `except QQDriveError: alive = False` —— 任何错误都算"已删"，
+#: 于是 `请求失败，请稍后重试`（临时抖动，重试就好）和 `账号被冻结`
+#: 全被写成了"帖子已被删"。200 条里被判 180 条已删（存活率 10%），
+#: 复核 12 条发现 **4 条是误判**（真删 8 条）⇒ 误判率约 1/3。
+#:
+#: 后果比"数字难看"严重得多：`retire_dead_targets` 拿这张表算存活率，
+#: 存活率 < 30% 就**永久退役**那个频道 —— 一轮坏数据能把投放池清空。
+_TRANSIENT_HINTS = ("请稍后重试", "操作过于频繁", "请求失败", "超时", "timeout",
+                    "账号被冻结", "账号被封禁", "网络", "连接")
+
 #: 撞到写限流后的**首次**退避秒数，之后翻倍。
 #:
 #: 实测（2026-10-13 17:00 那轮）：`PUBLISH_GAP_SECONDS=30` 的**固定**间隔已经不够 ——
@@ -331,7 +350,23 @@ async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
         try:
             await app.client.call("get-feed-detail", {"feed_id": fid, "guild_id": gid})
             stat["存活"] += 1
-        except QQDriveError:
+        except QQDriveError as exc:
+            msg = str(exc)
+            if not any(h in msg for h in _DEAD_HINTS):
+                # ★ **没问到答案，就什么结论都不下。**
+                #   不写 `record_survival`：那条帖子的旧结论原样保留。
+                #   写 0 等于替平台宣布"这帖没了"，而这个判断会一路传到
+                #   `retire_dead_targets` 去**永久下架**一个频道（见 _TRANSIENT_HINTS 说明）。
+                stat["查不到(未覆盖)"] += 1
+                # 查不到的比例过半 ⇒ 这轮巡检整体不可信（多半是号被冻/接口在限）。
+                # 继续跑只会把剩下的记录也糟蹋掉，而且要多花几十分钟。
+                if i >= 20 and stat["查不到(未覆盖)"] > i * 0.5:
+                    log(f"   ⛔ 已查 {i} 条，其中 {stat['查不到(未覆盖)']} 条查不到 "
+                        f"（过半）—— 本轮巡检不可信，就此中止，不覆盖已有结论")
+                    log(f"[巡检完成] {dict(stat)}")
+                    return dict(stat)
+                await asyncio.sleep(gap)
+                continue
             alive = False
             stat["已删"] += 1
         app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
