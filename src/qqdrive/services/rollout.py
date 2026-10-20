@@ -71,6 +71,11 @@ class RolloutStats:
     #: 那种可重试的失败，换个资源重试没用）。2026-10-18 发现它一直藏在 fail 里，
     #: 轮次表上完全看不见 —— 那天 16 次封禁，一条都没人注意到。
     banned: int = 0
+    #: 发帖号被**平台冻结**（`账号被冻结，无法发帖`）的次数 —— 与 `banned` 分开：
+    #: `banned` 是号 × 版块（换号还能发），`frozen` 是号的全局状态。
+    #: 走到这里意味着**所有号都冻结了**，本轮投放会就此打住（见主循环）。
+    #: 2026-10-20 加：主号冻结后每个目标都白撞一次，成功率从 10/10 掉到 5/10。
+    frozen: int = 0
     #: 顶替上来的**替补目标**数（某个目标这轮发不出去，换池子里另一个顶上）。
     substituted: int = 0
     fail: int = 0
@@ -81,6 +86,7 @@ class RolloutStats:
         return {"ok": self.ok, "dup": self.dup, "blocked": self.blocked,
                 "rejected": self.rejected, "rate_limited": self.rate_limited,
                 "not_joined": self.not_joined, "banned": self.banned,
+                "frozen": self.frozen,
                 "substituted": self.substituted,
                 "fail": self.fail, "pool": self.pool, "targets": self.targets}
 
@@ -244,6 +250,16 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 continue                     # ⚠️ 不推进 pi：这条资源还没发出去
             else:
                 err = res.error or ""
+                # ★ 「账号被冻结」= **号池整体被平台冻住**，跟具体版块、具体素材都没关系。
+                #   换目标、换素材都是白烧 —— 本轮直接收手（和"连续限流"同理）。
+                #   2026-10-20 加：主号冻结后每个目标先撞它一次，一条素材被吃掉 ⇒
+                #   10 条素材池只撑得住 5 个目标，连续 6 轮 5/10。
+                if res.frozen:
+                    stats.frozen += 1
+                    log(f"   🧊 {err[:70]}")
+                    log("   ⛔ 所有发帖号都被冻结 —— 本轮投放就此打住，"
+                        "剩下的留到下一轮（别拿冻结的号硬撞）")
+                    return stats
                 # ★ 「账号被封禁」= **这个号在这个版块里被封**，不是"版块不可发"、
                 #   也不是限流：换个号可能还能发。所以三件事都要做对 ——
                 #   不拉黑版块（会永久扔掉一个能发的版块）、不当作可重试的普通失败
@@ -288,6 +304,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     log(f"[投放小结] 目标 {stats.targets} · 成功 {stats.ok} · 封禁 {stats.banned} · "
         f"未入群 {stats.not_joined} · 限流 {stats.rate_limited} · 拉黑 {stats.blocked} · "
         f"其它失败 {stats.fail}"
+        + (f" · 冻结 {stats.frozen}" if stats.frozen else "")
         + (f" · 替补 {stats.substituted}" if stats.substituted else ""))
     return stats
 

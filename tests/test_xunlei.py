@@ -191,17 +191,23 @@ def test_intro_dir_name_reads_env(monkeypatch) -> None:
 
 
 def test_intro_ids_reads_env(monkeypatch) -> None:
-    """_intro_ids 必须读环境变量决定简介目录（不再依赖 config.settings）。"""
+    """_intro_ids 必须读环境变量决定简介目录（不再依赖 config.settings）。
+
+    ⚠️ 探针从 `xt._intro_file_ids` 换成了本模块的 `_paged_intro_ids`
+    （2026-10-20）：redian 那个只列**第一页**，简介目录一旦被新资源挤出前 200 条
+    就永远找不到 —— 那天迅雷整圈素材 100% 建链失败，一轮少 5 条素材。
+    这里要钉的语义没变：**目录名来自环境变量，且真的传给了下游**。
+    """
     monkeypatch.setenv("PAN_INTRO_XUNLEI_DIR", "我的简介目录")
 
     captured: dict = {}
 
-    class _FakeXT2(_FakeXT):
-        def _intro_file_ids(self, h, intro_dir, parent=""):
-            captured["dir"] = intro_dir
-            return ["INTRO1", "INTRO2"]
+    def _fake_paged(xt, h, intro_dir):
+        captured["dir"] = intro_dir
+        return ["INTRO1", "INTRO2"]
 
-    monkeypatch.setattr(xl, "_load", lambda: _FakeXT2())
+    monkeypatch.setattr(xl, "_paged_intro_ids", _fake_paged)
+    monkeypatch.setattr(xl, "_load", lambda: _FakeXT())
 
     ids = xl._intro_ids()
     assert ids == ["INTRO1", "INTRO2"]

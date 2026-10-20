@@ -56,6 +56,13 @@ MAX_FAILS = 1
 #: 这里给 30 分钟是"先让别的号顶上，半小时后再来看看它"。
 COOLDOWN_SECONDS = 1800
 
+#: 账号被**冻结**（`账号被冻结，无法发帖`）时的冷却时长。
+#:
+#: ⚠️ 比限流长得多：限流是"这个号这一会儿额度用完了"，几分钟就好；
+#: 冻结是平台对这个号的处置，实测要**小时级**才松。给 3 小时，宁可少用一个号，
+#: 也别每轮都把它拎出来撞一次 —— 每次白撞都要吃掉一条素材（2026-10-20 踩）。
+FROZEN_COOLDOWN_SECONDS = 3 * 3600
+
 
 class QQAccountsError(RuntimeError):
     """QQ 账号池不可用（文件坏了 / 一个可用账号都没有）。"""
@@ -292,6 +299,31 @@ class QQAccountPool:
                 left = len(self.available())
                 log(f"   🔁 {acc.name} 撞限流，冷却 "
                     f"{COOLDOWN_SECONDS // 60} 分钟；还有 {left} 个号可用")
+        self._save()
+
+    def mark_frozen(self, reason: str = "", *, log: Any = None,
+                    seconds: int = FROZEN_COOLDOWN_SECONDS) -> None:
+        """当前号被**平台冻结** —— 立刻进冷却，不等失败计数。
+
+        ⚠️ 与 `mark_limited` 的区别：限流是"这一会儿额度用完了"，30 分钟就好；
+        冻结是平台对这个号的处置，要小时级。而且**不需要**攒够 `MAX_FAILS`
+        —— 冻就是冻，再撞一次只是白烧一条素材。
+
+        ⚠️ 单号场景不冷却（`__len__ == 1`）：没得换的时候压住它等于**完全停发**，
+        比"偶尔撞一次冻结"更差。这是本类贯穿始终的纪律，见模块文档第 2 条。
+        """
+        if len(self.accounts) < 2:
+            return
+        acc = self.current()
+        cd = self._state["cooldown"].setdefault(
+            acc.label, {"fails": 0, "until": 0, "why": ""})
+        cd["fails"] = int(cd.get("fails", 0)) + 1
+        cd["why"] = (reason or "")[:120]
+        cd["until"] = time.time() + seconds
+        if log:
+            left = len(self.available())
+            log(f"   🧊 {acc.name} 被冻结，冷却 {seconds // 3600} 小时；"
+                f"还有 {left} 个号可用")
         self._save()
 
     def mark_ok(self) -> None:

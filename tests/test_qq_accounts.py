@@ -582,3 +582,125 @@ async def test_publish_single_account_banned_keeps_old_behaviour(tmp_path):
     finally:
         store.close()
 
+
+
+# ---------- 「账号被冻结」= 号的全局状态，冷却 + 换号（2026-10-20）----------
+
+class _FrozenAwareClient(BaseChannelClient):
+    """按号判冻结：`frozen_labels` 里的号发帖就抛「账号被冻结，无法发帖」。
+
+    ⚠️ 与 `_BanAwareClient`（「封禁」= 号×版块）刻意分开：
+    冻结是号的全局状态，处理动作多一步 —— 光换号不够，还得把这个号冷却掉。
+    """
+
+    name = "frozen-aware"
+
+    def __init__(self, pool, frozen_labels: set[str]) -> None:
+        self.account_pool = pool
+        self.frozen_labels = frozen_labels
+        self.publish_calls = 0
+        self.used: list[str] = []
+
+    async def call(self, action, arguments):
+        who = self.account_pool.current().label if self.account_pool else ""
+        self.used.append(who)
+        self.publish_calls += 1
+        if who in self.frozen_labels:
+            raise ChannelError("账号被冻结，无法发帖")
+        return {"feed_id": f"F{self.publish_calls}", "share_url": "https://x"}
+
+
+@pytest.mark.asyncio
+async def test_publish_cools_frozen_account_so_later_targets_skip_it(tmp_path):
+    """★ 冻结的号必须**被冷却掉**，否则每个目标都要先撞它一次、白烧一条素材。
+
+    2026-10-20 的实况：主号被冻结后，10 个目标每个都先撞一次主号 ⇒
+    一条素材被吃掉 ⇒ 10 条素材池只撑得住 5 个目标（连续 6 轮 5/10）。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    first_label = pool.rotate().label          # publish 里第一次也是先 rotate
+    pool.rotate()                              # 转回去，保持起点一致
+    fake = _FrozenAwareClient(pool, {first_label})
+    notices: list[str] = []
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99),
+                        log=notices.append)
+        draft = compose("某资源", "https://pan.quark.cn/s/1")
+
+        r1 = await pub.publish("G", "C1", draft)
+        assert r1.ok is True, "另一个号是好的 ⇒ 必须发出去"
+        assert r1.frozen is False, "救回来了就不算冻结失败"
+        assert fake.publish_calls == 2, "冻结的那个号 + 换上的那个号，各一次"
+        assert not store.is_blocked("G", "C1"), "★ 版块是好的，绝不能拉黑"
+
+        frozen_acc = next(a for a in pool.accounts if a.label == first_label)
+        assert pool.is_cooling(frozen_acc), "★ 冻结的号必须被冷却，不能下一轮又挑到它"
+        assert any("冻结" in n and first_label in n for n in notices), \
+            "日志要写清是哪个号被冻结、正在冷却并换号"
+
+        # 关键：下一个目标**只调用一次** —— 冻结的号已被冷却，不会再被挑出来白撞
+        before = fake.publish_calls
+        r2 = await pub.publish("G", "C2", draft)
+        assert r2.ok is True
+        assert fake.publish_calls - before == 1, \
+            "★ 冻结号已冷却 ⇒ 第二个目标不许再撞它一次（那等于白烧一条素材）"
+        assert fake.used[-1] != first_label
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_reports_frozen_when_every_account_is_frozen(tmp_path):
+    """所有号都冻结 ⇒ `frozen=True`、**不拉黑**、错误文案自解释。"""
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    pool = _two_account_pool(tmp_path)
+    fake = _FrozenAwareClient(pool, {a.label for a in pool.accounts})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is False
+        assert r.frozen is True
+        assert r.banned is False, "冻结不是封禁 —— 别混进 banned 里"
+        assert r.account_not_joined is False
+        assert "未拉黑" in r.error
+        assert not store.is_blocked("G", "C")
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_publish_single_account_frozen_never_cools_down(tmp_path):
+    """单号（没有号池）冻结 ⇒ 一次调用即返回，且**不会**冷却那个号。
+
+    ⚠️ 单号场景压住它等于完全停发 —— 比"偶尔撞一次冻结"更差。
+    这条纪律与 `mark_limited` 一致（见 qq_accounts 模块文档）。
+    """
+    from qqdrive.services.composer import compose
+    from qqdrive.services.publisher import PublishGuard, Publisher
+    from qqdrive.store.repository import Store
+
+    fake = _FrozenAwareClient(None, {""})
+    store = Store(str(tmp_path / "p.db"))
+    try:
+        pub = Publisher(store, fake,
+                        PublishGuard(allowed_guilds={"G"}, daily_limit_per_target=99))
+        r = await pub.publish("G", "C", compose("某资源", "https://pan.quark.cn/s/1"))
+
+        assert r.ok is False and r.frozen is True
+        assert fake.publish_calls == 1, "单号没有换号的余地，不许重试"
+        assert r.account == ""
+        assert not store.is_blocked("G", "C")
+    finally:
+        store.close()

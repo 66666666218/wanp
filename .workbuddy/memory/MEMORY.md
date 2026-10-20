@@ -40,7 +40,11 @@
   当前 = `-Rounds 8 -Window "00:00-21:00"`（21h/7 步 = 3h）；`-Uninstall` 注销。
 - 每轮目标在 `.env`：`DAILY_ROLLOUT_TARGETS=10`（代码默认 15）、`DAILY_ROLLOUT_PER=1`、`PUBLISH_DAILY_LIMIT=3`（**代码默认 5，别照默认值判断现状**）。
 - 🚨 `WakeToRun` **必须写进 `install-daily-task.ps1`**：当初是手工设的、脚本里没有 ⇒ 任何一次"改轮次"重注册都会静默清掉，夜里 00/03/06 三轮从此不跑且不报错。
-- `Get-ScheduledTaskInfo` 的 `LastTaskResult`：`0` 正常，`3221225786`(0xC000013A) = 进程被终止（关控制台/被杀）。
+- `Get-ScheduledTaskInfo` 的 `LastTaskResult`：`0` 正常，`3221225786`(0xC000013A) = 进程被终止（关控制台/被杀），
+  `1073807364`(0x40010004) = 进程被终止（**重启/关机** — 10-19 实测）。
+- **重启不会丢计划任务**（跨重启持久，不用重注册）；但关机状态下凌晨几轮不会跑（`WakeToRun` 只管睡眠），
+  `StartWhenAvailable=True`（10-18 起已写入脚本）会在开机后补跑**一次**（多次错过合并成一次）。
+  被杀掉的轮次没有 `exit=` 行，但轮次表按"走到存活巡检"判 done，所以界面照样显示已完成 —— 不用补 exit。
 - 界面「最近轮次」旁「每 3 小时一轮 · 8 轮/天」曾是**写死文案**，改计划任务它不动；现由 `/api/plan` 填（`webui/plan.py`，`#schedTip`）。别再在 HTML 里写死这类数字。
 - 读计划任务**直接解析任务 XML**（`C:\Windows\System32\Tasks\qqqindao-daily`，UTF-16 可读），不起 PowerShell/schtasks。
   🚨 **XML 里 `StartBoundary` 是 UTC**（`2026-10-15T16:00:00Z` = 东八区 00:00），按字符截取差 8 小时；必须 `fromisoformat(v.replace("Z","+00:00")).astimezone()`，

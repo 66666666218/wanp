@@ -1232,4 +1232,84 @@ def test_pick_targets_can_exclude_a_whole_guild(store: Store) -> None:
 
     assert [t.guild_id for t in got] == ["GOOD"]
 
+def test_rollout_stops_the_round_when_every_account_is_frozen(store: Store,
+                                                            monkeypatch) -> None:
+    """★ 所有发帖号都被冻结 ⇒ **本轮直接打住**，别拿冻结的号去撞剩下的目标。
+
+    2026-10-20 的实况：主号冻结后，10 个目标每个都先撞它一次 ⇒ 一条素材被
+    白白吃掉 ⇒ 10 条素材池只撑得住 5 个目标（连续 6 轮 5/10）。
+
+    ⚠️ 动作是**收手**，不是替补：冻结不是"这个目标废了"（换目标就好），
+    而是"根本没号可用"（换目标还是同一批冻结的号）。和连续限流同一类。
+    """
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(20)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    hits: list[str] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            hits.append(gid)
+            return PublishResult(ok=False, guild_id=gid, channel_id=ch,
+                                 title=draft.title, account="主号", frozen=True,
+                                 error="ChannelError: 账号被冻结，无法发帖")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    seen: list[str] = []
+    targets = [Target("一", "G1", "C1"), Target("二", "G2", "C2"),
+               Target("三", "G3", "C3")]
+    stats = _run(R.rollout(app, targets, per=1,
+                           spare=lambda _t=None: Target("替补", "G9", "C9"),
+                           max_sub=3, log=seen.append))
+
+    assert stats.frozen == 1
+    assert stats.ok == 0
+    assert stats.fail == 0, "★ 冻结不许算进普通失败（那会让人以为是素材/网络问题）"
+    assert stats.substituted == 0, "没号可用时替补毫无意义"
+    assert hits == ["G1"], "★ 第一个目标撞到冻结就收手，不许再撞第二个"
+    assert any("打住" in ln for ln in seen)
+
+class _FrozenJoinClient(_JoinClient):
+    """同 `_JoinClient`，但报的是 **「账号被冻结，无法加入频道」**。"""
+
+    async def call_as(self, token: str, action: str, args: dict):
+        from qqdrive.core.errors import ChannelError
+
+        self.used.append(token)
+        if token in self.banned:
+            raise ChannelError("账号被冻结，无法加入频道")
+        return {}
+
+
+def test_join_switches_account_when_frozen(store: Store) -> None:
+    """★ 加群撞「账号被冻结」**同样要换号** —— 2026-10-20 漏了这条。
+
+    原来只认「账号被封禁」，冻结是另一句措辞 ⇒ 冻结的号被反复拿去撞：
+    这天 **一整天入群 0 个**（10-20 每轮都是 `今日已加入 0/10` +
+    3 条「加入失败: 账号被冻结」），额度一个都没花出去。
+    """
+    store.upsert_channel(Channel(guild_id="G1", name="夸克网盘资源分享", joined=False))
+    store.upsert_channel(Channel(guild_id="G2", name="百度网盘社区", joined=False))
+    client = _FrozenJoinClient({"tok-a"},
+                                [_JoinAcc("主号", "tok-a"), _JoinAcc("二号", "tok-b")])
+
+    ok, bad = _run(Prospector(store, client).join_new(limit=5))
+
+    assert (ok, bad) == (2, 0), "换号之后两个都该加进去"
+    assert client.used[:2] == ["tok-a", "tok-b"], "第一个号被冻结就换第二个"
+    for c in store.list_channels():
+        assert not c.join_error, "★ 账号问题不能记在频道账上"
 

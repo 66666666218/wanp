@@ -51,6 +51,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from qqdrive.core.config import _env_str
 
 #: redian 项目根（同机）的**默认值**。
@@ -636,6 +638,61 @@ def share_existing(file_ids: list[str], *, with_intro: bool = True,
     return out
 
 
+#: 找简介目录时最多翻几页（每页 200 条 ⇒ 6 万条目）。
+#: 实测 2026-10-20 盘根有 8000+ 条、「监控简介」在第 600 条左右 —— 40 页够用，
+#: 留 80 页的余量；真翻到底（没有 `next_page_token`）会提前退出，不会白跑。
+_INTRO_MAX_PAGES = 80
+
+
+def _paged_intro_ids(xt: Any, h: dict[str, Any], intro_dir: str) -> list[str]:
+    """在盘根目录**翻页**找 ``intro_dir``，再列出里面的文件 id。
+
+    ⚠️ 为什么必须自己实现：redian 的 `_intro_file_ids` 只请求**第一页**
+    （`limit=200`，不看 `next_page_token`）。迅雷盘根一直在涨资源，
+    而目录排序是"数字前缀在前、中文在后"——2026-10-19 起「监控简介」
+    被挤到**第 600 条左右**，于是它永远落在第一页之外：
+
+        `_intro_file_ids` → [] → `bring_and_share` 判"简介取不到" → 不建链
+
+    症状极隐蔽：**迅雷整圈素材 100% 建链失败**（10-20 那轮 89 个全挂），
+    日志只写"简介取不到"，看着像凭据坏了，实际目录好好地在第 3 页。
+    代价是一轮凭空少 5 条素材（三盘 15 → 10），投放成功率从 10/10 掉到 5/10。
+
+    找不到返回空表（不抛）—— 与 `_intro_file_ids` 的约定一致。
+    """
+    want = (intro_dir or "").strip().strip("/")
+    if not want:
+        return []
+    token = ""
+    for _page in range(_INTRO_MAX_PAGES):
+        params: dict[str, str] = {"parent_id": "", "limit": "200"}
+        if token:
+            params["page_token"] = token
+        try:
+            top = xt._json(requests.get(f"{xt._API}/drive/v1/files", headers=h,  # noqa: SLF001
+                                        timeout=60, params=params))
+        except Exception:  # noqa: BLE001
+            return []
+        files = top.get("files") or []
+        for x in files:
+            if str(x.get("kind")) != "drive#folder":
+                continue
+            if str(x.get("name") or "").strip() != want:
+                continue
+            try:
+                inner = xt._json(requests.get(          # noqa: SLF001
+                    f"{xt._API}/drive/v1/files", headers=h, timeout=60,
+                    params={"parent_id": str(x.get("id")), "limit": "200"}))
+            except Exception:  # noqa: BLE001
+                return []
+            return [str(y["id"]) for y in (inner.get("files") or [])
+                    if str(y.get("kind")) != "drive#folder" and y.get("id")]
+        token = str(top.get("next_page_token") or "")
+        if not token or not files:
+            break
+    return []
+
+
 def _intro_ids() -> list[str]:
     """取简介目录里的文件 id（拿不到返回空，不抛）。
 
@@ -644,6 +701,9 @@ def _intro_ids() -> list[str]:
     "简介目录没找到，本次不带简介"，于是**每一条帖子都静默地丢了简介**
     而没人知道。包一层 `_with_captcha_retry` 才能真的区分
     "简介目录不存在"和"这次是环境故障"。
+
+    ⚠️ 2026-10-20：改走 `_paged_intro_ids`（翻页）。`_intro_file_ids` 只看第一页，
+    简介目录一旦被新资源挤出前 200 条就永远找不到 —— 见那个函数的说明。
     """
     xt = _load()
     try:
@@ -657,7 +717,7 @@ def _intro_ids() -> list[str]:
 
         def _once() -> list[str]:
             h = xt._drive_headers(xt._fresh_cred(cred))    # noqa: SLF001
-            return xt._intro_file_ids(h, intro_dir, "")    # noqa: SLF001
+            return _paged_intro_ids(xt, h, intro_dir)
 
         return xt._with_captcha_retry(_once, cred)     # noqa: SLF001
     except Exception:  # noqa: BLE001

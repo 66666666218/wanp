@@ -89,6 +89,13 @@ class PublishResult:
     #:    不许并进 `blocked`（日志里两者长得一模一样，混了就会误读成"版块废了"）。
     #:    多号时先换号重试，全部号都封才落到这里。2026-10-18 定。
     banned: bool = False
+    #: True = **发帖号被平台冻结了**（`账号被冻结，无法发帖`）。
+    #:
+    #: ⚠️ 与 `banned` 分开记：`banned` 是 **号 × 版块**（换号即可，版块也是好的），
+    #:    `frozen` 是**号的全局状态** —— 换号的同时要把这个号**送进冷却**，
+    #:    否则下一个目标还会挑到它、再白烧一条素材。
+    #:    只有**所有号都被冻结**才落到这里（单号时就是这一个号）。
+    frozen: bool = False
     #: 这条**实际是哪个号发出去的**（多号轮换时才有意义）。
     #:
     #: ⚠️ 必须记下来：否则"轮换到底有没有生效"只能靠推断 ——
@@ -106,6 +113,7 @@ class PublishResult:
                 "duplicated": self.duplicated, "blocked": self.blocked,
                 "account_not_joined": self.account_not_joined,
                 "banned": self.banned,
+                "frozen": self.frozen,
                 "error": self.error, "elapsed_ms": self.elapsed_ms}
 
 
@@ -136,6 +144,25 @@ _BANNED_HINTS = ("账号被封禁",)
 def is_banned_error(msg: str) -> bool:
     """这条错误是否意味着"当前这个号被封了"（≠ 版块不可发）。"""
     return any(h in (msg or "") for h in _BANNED_HINTS)
+
+
+#: 「这个号**整个**被平台冻结了」的错误特征 —— 与上面的"版块内封禁"**不是一回事**。
+#:
+#: 2026-10-20 实测原文：`ChannelError: 账号被冻结，无法发帖`
+#: （同一句还出现在加群上：`账号被冻结，无法加入频道`）。
+#:
+#: ⚠️ 关键区别，判错两边都亏：
+#:   · 「封禁」是 **号 × 版块** ⇒ 只换号、**不能冷却这个号**（它在别的版块好好的）；
+#:   · 「冻结」是**号的全局状态** ⇒ 换号 **并且把这个号送进冷却**，
+#:     否则下一个目标还会把它拎出来、再白烧一条素材。
+#: 2026-10-20 就是漏了这一步：主号被冻结后，每个目标都先撞一次主号 ⇒
+#: 一条素材被白白吃掉，10 条素材池只能撑 5 个目标（投放 5/10 连续 6 轮）。
+_FROZEN_HINTS = ("账号被冻结",)
+
+
+def is_frozen_error(msg: str) -> bool:
+    """这条错误是否意味着"当前这个号被平台冻结了"（全局，不只是这个版块）。"""
+    return any(h in (msg or "") for h in _FROZEN_HINTS)
 
 
 class PublishGuard:
@@ -346,6 +373,28 @@ class Publisher:
             except QQDriveError as exc:
                 msg = str(exc)
                 res.error = f"{type(exc).__name__}: {msg}"
+                # ★ 「账号被冻结，无法发帖」= **这个号被平台全局冻结了**（2026-10-20 实测）。
+                #   与下面「账号被封禁」（号 × 版块）不是一回事，所以先处理它：
+                #   ① 换号 —— 冻结是号自己的状态，换个号就能发；
+                #   ② **把这个号送进冷却** —— 不冷却的话，下一个目标还会挑到它、
+                #      再白烧一条素材。10-20 就是这样：主号冻结后每个目标都先撞
+                #      一次，一条素材被吃掉 ⇒ 10 条素材池只能撑 5 个目标，连续 6 轮 5/10。
+                #   ⚠️ 不拉黑版块、不并进 blocked / banned。
+                if is_frozen_error(msg):
+                    who = self._current_account_name()
+                    if pool is not None:
+                        pool.mark_frozen(msg[:80], log=self._notice)
+                    if attempt + 1 < tries:
+                        if self._notice:
+                            self._notice(f"   🧊 发帖号「{who}」被冻结（全局）⇒ "
+                                         f"冷却它、换下一个号重试")
+                        continue          # 换号在循环开头做，这里不用自己 rotate
+                    # 所有号都冻结了 —— 本轮没号可用，继续烧素材和间隔毫无意义
+                    res.frozen = True
+                    res.error += (f"（⚠️ {tries} 个号都被冻结 ⇒ 未拉黑；"
+                                  f"本轮投放应当停下）")
+                    self._bump(guild_id, channel_id)
+                    return res
                 # ★ 「账号被封禁，无法发帖」= **这个号在这个版块里被封**（2026-10-18 定案）。
                 #   版块是好的、素材也是好的 —— 换个号就能发，所以先去换号：
                 #   · 当天证据：同一目标连换 3 个素材仍连封 3 次（换素材没用）；
