@@ -402,6 +402,13 @@ class Publisher:
                 #   · 反过来也**绝不能**拉黑版块 —— 那就是把能发的版块永久扔掉。
                 if is_banned_error(msg):
                     who = self._current_account_name()
+                    # ★ 记一笔「这个号在这个版块被封」。单次只是号×版块，**不动号**；
+                    #   但累计到若干个**不同**版块，说明是这个号被大面积处置了
+                    #   ⇒ `mark_board_banned` 会把它冷却掉，别再天天挑它出来撞墙。
+                    #   2026-10-25：三号在 16 个不同频道全封（8 个是没发过的新频道），
+                    #   而当时只认「冻结」才冷却 ⇒ 它每轮被轮换出来撞 20 次。
+                    if pool is not None:
+                        pool.mark_board_banned(guild_id, msg, log=self._notice)
                     if attempt + 1 < tries:
                         if self._notice:
                             self._notice(f"   🔁 发帖号「{who}」在 {guild_id} 被封禁，"

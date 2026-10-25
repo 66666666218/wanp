@@ -63,6 +63,17 @@ COOLDOWN_SECONDS = 1800
 #: 也别每轮都把它拎出来撞一次 —— 每次白撞都要吃掉一条素材（2026-10-20 踩）。
 FROZEN_COOLDOWN_SECONDS = 3 * 3600
 
+#: 同一个号在**多少个不同版块**里被封，就判定"这不是版块的问题、是这个号的问题"。
+#:
+#: 取 5 是个保守值：正常情况下一个号偶尔在一两个版块被版主封（号×版块）是常态，
+#: 到 5 个不同版块还能说是巧合就太勉强了。2026-10-25 实测三号是 **16 个** ——
+#: 早就该被摘掉，而当时的代码只认「冻结」，于是它天天被轮换出来撞墙。
+BOARD_BANS_TO_COOL = 5
+
+#: 触发上面那条时的冷却时长。给 6 小时：等到它自己恢复的概率很低，
+#: 主要是让它在**当天的轮次里别再被挑出来**，别再给平台送"屡教不改"的证据。
+BOARD_BAN_COOLDOWN_SECONDS = 6 * 3600
+
 
 class QQAccountsError(RuntimeError):
     """QQ 账号池不可用（文件坏了 / 一个可用账号都没有）。"""
@@ -249,8 +260,21 @@ class QQAccountPool:
     def __len__(self) -> int:
         return len(self.accounts)
 
+    def _cool_map(self) -> dict[str, Any]:
+        """冷却表（**缺了就地补上**）。
+
+        ⚠️ 不能直接写 `self._state["cooldown"]`：`load()` 会给它 setdefault，
+        但手工构造的池子、或者被人手改坏的 state 文件里没有这个键 ——
+        那地方一旦 KeyError，整个投放会崩在"读冷却时间"这种无关紧要的步骤上。
+        """
+        cd = self._state.get("cooldown")
+        if not isinstance(cd, dict):
+            cd = {}
+            self._state["cooldown"] = cd
+        return cd
+
     def _cool_until(self, label: str) -> float:
-        return float(self._state["cooldown"].get(label, {}).get("until", 0) or 0)
+        return float(self._cool_map().get(label, {}).get("until", 0) or 0)
 
     def is_cooling(self, acc: QQAccount) -> bool:
         return self._cool_until(acc.label) > time.time()
@@ -289,7 +313,7 @@ class QQAccountPool:
         冷却的号自动被跳过，不需要这里多此一举。
         """
         acc = self.current()
-        cd = self._state["cooldown"].setdefault(
+        cd = self._cool_map().setdefault(
             acc.label, {"fails": 0, "until": 0, "why": ""})
         cd["fails"] = int(cd.get("fails", 0)) + 1
         cd["why"] = (reason or "")[:120]
@@ -315,7 +339,7 @@ class QQAccountPool:
         if len(self.accounts) < 2:
             return
         acc = self.current()
-        cd = self._state["cooldown"].setdefault(
+        cd = self._cool_map().setdefault(
             acc.label, {"fails": 0, "until": 0, "why": ""})
         cd["fails"] = int(cd.get("fails", 0)) + 1
         cd["why"] = (reason or "")[:120]
@@ -326,14 +350,64 @@ class QQAccountPool:
                 f"还有 {left} 个号可用")
         self._save()
 
+    def mark_board_banned(self, guild_id: str, reason: str = "", *,
+                          log: Any = None,
+                          threshold: int = BOARD_BANS_TO_COOL,
+                          seconds: int = BOARD_BAN_COOLDOWN_SECONDS) -> bool:
+        """当前号在**某个版块**里被封 —— 累计到阈值就把这个号冷却掉。
+
+        为什么要累计"**不同版块**"：单次「账号被封禁」是 **号 × 版块** 的事
+        （那个版块的管理不许它发），换号就行、不该动这个号本身。
+        但同一个号在**很多个不同的版块**里都被封，性质就变了 —— 那就不是
+        版块的问题，是这个号被大面积处置了。
+
+        2026-10-25 的实况：三号在 **16 个不同频道**全报封禁（其中 8 个是从没发过
+        的新频道），而代码只认「冻结」才冷却 ⇒ 三号天天被轮换出来、每轮撞 20 次，
+        累计 1000+ 次。规则里"屡教不改"是加重条款，越撞越死。
+
+        Returns:
+            True = 这次触发了冷却。
+        """
+        if len(self.accounts) < 2:
+            return False
+        acc = self.current()
+        gid = (guild_id or "").strip()
+        if not gid:
+            return False
+        book = self._state.setdefault("board_ban", {})
+        rec = book.setdefault(acc.label, {"guilds": [], "why": ""})
+        guilds = rec.get("guilds") or []
+        if gid not in guilds:
+            guilds.append(gid)
+        rec["guilds"] = guilds
+        rec["why"] = (reason or "")[:120]
+        self._save()
+        if len(guilds) < threshold:
+            return False
+        cd = self._cool_map().setdefault(
+            acc.label, {"fails": 0, "until": 0, "why": ""})
+        cd["until"] = time.time() + seconds
+        cd["why"] = f"在 {len(guilds)} 个不同版块被封：{rec['why']}"[:120]
+        if log:
+            left = len(self.available())
+            log(f"   🚫 {acc.name} 已在 {len(guilds)} 个不同版块被封 "
+                f"⇒ 判定为号的问题，冷却 {seconds // 3600} 小时；还有 {left} 个号可用")
+        self._save()
+        return True
+
+    def clear_board_bans(self) -> None:
+        """清空版块封禁台账（号恢复后调，否则它会一直被旧账压着）。"""
+        self._state.pop("board_ban", None)
+        self._save()
+
     def mark_ok(self) -> None:
         """发成功一次 → 清零失败计数、解除冷却。
 
         ⚠️ 必须真的解除：冷却期内被证明是好的号，继续压着就是白白浪费一个号。
         """
         acc = self.current()
-        if acc.label in self._state["cooldown"]:
-            self._state["cooldown"].pop(acc.label, None)
+        if acc.label in self._cool_map():
+            self._cool_map().pop(acc.label, None)
         self._save()
 
     # ---------- 展示 ----------
@@ -342,7 +416,7 @@ class QQAccountPool:
         """给 CLI / 日报看的状态（**不含凭证明文**）。"""
         out = []
         for acc in self.accounts:
-            cd = self._state["cooldown"].get(acc.label, {})
+            cd = self._cool_map().get(acc.label, {})
             left = int(max(self._cool_until(acc.label) - time.time(), 0))
             out.append({
                 "label": acc.label,

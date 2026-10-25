@@ -704,3 +704,58 @@ async def test_publish_single_account_frozen_never_cools_down(tmp_path):
         assert not store.is_blocked("G", "C")
     finally:
         store.close()
+
+# ---------- 「在多个不同版块被封」= 号的问题，冷掉它（2026-10-25）----------
+
+def test_board_bans_cool_the_account_after_threshold(tmp_path):
+    """★ 同一个号在 **5 个不同版块** 被封 ⇒ 判定是号的问题，把它冷却掉。
+
+    单次封禁是「号 × 版块」（那个版块不许它发），不该动号本身；
+    但 2026-10-25 实测三号在 **16 个不同频道** 全封（其中 8 个是从没发过的
+    新频道）—— 那是号被大面积处置了。原来的代码只认「冻结」才冷却，
+    于是三号每轮都被轮换出来、每轮撞 20 次，5 天 800+ 次。
+    """
+    from qqdrive.channels.qq_accounts import BOARD_BANS_TO_COOL
+
+    pool = _two_account_pool(tmp_path)
+    acc = pool.current()
+    for i in range(BOARD_BANS_TO_COOL - 1):
+        assert pool.mark_board_banned(f"G{i}", "账号被封禁，无法发帖") is False
+    assert not pool.is_cooling(acc), "还没到阈值，不许冷"
+    assert pool.mark_board_banned("G-last", "账号被封禁，无法发帖") is True
+    assert pool.is_cooling(acc), "★ 到阈值必须冷却"
+
+
+def test_board_ban_counts_distinct_guilds_only(tmp_path):
+    """同一个版块反复被封**只算一次** —— 否则在一个版块撞几下就被误冷却。"""
+    pool = _two_account_pool(tmp_path)
+    acc = pool.current()
+    for _ in range(20):
+        assert pool.mark_board_banned("SAME_GUILD", "账号被封禁，无法发帖") is False
+    assert not pool.is_cooling(acc)
+
+
+def test_board_ban_never_cools_a_single_account(tmp_path):
+    """单号时绝不冷却 —— 压住它等于完全停发，比偶尔撞一次更差。"""
+    from qqdrive.channels.qq_accounts import QQAccount, QQAccountPool
+
+    # ⚠️ 不能用 `load()`：只有 1 个号时它返回 None（不启用轮换）。
+    #    这条要钉的是"即使强行构造出单号池，也不该冷却"。
+    pool = QQAccountPool(accounts=[QQAccount(label="唯一", token="tok-x")],
+                         state_path=tmp_path / "one.state.json")
+    for i in range(10):
+        assert pool.mark_board_banned(f"G{i}", "封") is False
+    assert not pool.is_cooling(pool.accounts[0])
+
+
+def test_clear_board_bans_resets_the_ledger(tmp_path):
+    """号恢复后要能清账，否则旧账会一直压着它（到阈值就冷）。"""
+    from qqdrive.channels.qq_accounts import BOARD_BANS_TO_COOL
+
+    pool = _two_account_pool(tmp_path)
+    for i in range(BOARD_BANS_TO_COOL):
+        pool.mark_board_banned(f"G{i}", "封")
+    pool.clear_board_bans()
+    acc = next(a for a in pool.accounts if not pool.is_cooling(a))
+    # 清账后重新累计，不该一进来就到阈值
+    assert pool.mark_board_banned("G-new", "封") is False

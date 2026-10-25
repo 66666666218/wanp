@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from qqdrive.core.errors import QQDriveError
+from qqdrive.services import autopause
 from qqdrive.services.prospector import Prospector
 from qqdrive.services.rollout import (
     Target,
@@ -177,6 +178,16 @@ class DailyRunner:
         """
         want = stages or {"retire", "sync", "discover", "join", "boards",
                           "collect", "resolve", "rollout", "alive"}
+        # ★ 自动停机闸（2026-10-25）：连续几轮一条都发不出去（且全是封禁/冻结）
+        #   就停下来。理由是那些空转不是白费，而是在给平台递"屡教不改"的证据 ——
+        #   规则里那是加重条款（7 天 → 30 天 + 黑名单 + 永久禁止入群）。
+        #   只在跑**全流程**时检查：单跑采集/解析这类局部阶段不该被拦。
+        if stages is None:
+            why = autopause.skip_reason(self._daily_dir())
+            if why:
+                self._log(f"[停机] {why}")
+                self.report.finished_at = int(time.time())
+                return self.report
         prosp = Prospector(self._app.store, self._app.client)
 
         if "retire" in want:
@@ -451,6 +462,22 @@ class DailyRunner:
                               source=self._build_source(),
                               spare=_spare, max_sub=self._target_limit)
         self.report.rollout = stats.as_dict()
+        # ★ 记一轮结果，必要时自动停机（见 services/autopause.py 的说明）。
+        d = self._daily_dir()
+        if stats.ok > 0:
+            msg = autopause.note_success(d)
+            if msg:
+                self._log(msg)
+        else:
+            msg = autopause.record_round(d, ok=stats.ok, banned=stats.banned,
+                                         frozen=stats.frozen,
+                                         targets=len(targets))
+            if msg:
+                self._log(msg)
+
+    def _daily_dir(self) -> Path:
+        """`data/daily` —— run.log、日报、停机标记都放这里。"""
+        return Path(self._cfg.report_dir)
 
     def _invite_line(self) -> Any:
         """合成「加群」那一行（文案 / 链接 / 二维码解出来的链接，取优先级最高的）。"""
