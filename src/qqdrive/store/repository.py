@@ -501,6 +501,17 @@ class Store:
                 WHERE guild_id=? AND channel_id=? AND published_at>=?""",
             (guild_id, channel_id, midnight(ts))).fetchone()[0])
 
+    def published_since(self, ts: int) -> int:
+        """某个时刻之后发成功了多少条（**所有频道合计**）。
+
+        用来算"今天这个号池还剩多少额度" —— 见 `DailyConfig.footprint_per_account`。
+        ⚠️ 按账号统计做不到：`publish_record` 没记是哪个号发的（改表要迁移），
+        所以这层只能按号池整体算，够用 —— 额度本来就是按号数乘出来的。
+        """
+        return int(self._conn.execute(
+            "SELECT COUNT(*) FROM publish_record WHERE published_at>=?",
+            (int(ts),)).fetchone()[0])
+
     # --- board ---
 
     def upsert_boards(self, boards: list[Board]) -> int:

@@ -433,6 +433,19 @@ class DailyRunner:
         # 停机中的试探轮：只投 1 个目标、不替补 —— 目的只是问一句"现在能不能发"，
         # 不是要把这一轮铺满。发出去一条 `note_success()` 就自动解除停机。
         limit = 1 if self._probe else self._target_limit
+        # ★ 足迹预算（2026-10-25）：每号每天最多发几条，超了就今天收手。
+        #   三个号是按"条数"废掉的（主号 18 条/天 → 第 4 天冻结，二号 26 条/天
+        #   → 第 5 天冻结），而"高频异常发帖"是平台调整账号权限的明文依据。
+        room = self._footprint_room()
+        if room is not None:
+            left, cap, used = room
+            if left <= 0:
+                self._log(f"   [足迹] 今天已发 {used}/{cap} 条 —— 额度用完，"
+                          f"今天不再发（高频异常发帖是冻结的明文依据）")
+                return
+            if left < limit:
+                self._log(f"   [足迹] 今天已发 {used}/{cap} 条 ⇒ 本轮只投 {left} 个目标")
+                limit = left
         targets = self.pick_targets(limit)
         if not targets:
             self._log("   （没有可投目标 —— 先让 ④入群 / ⑤版块 跑起来）")
@@ -506,6 +519,23 @@ class DailyRunner:
         """
         pool = getattr(getattr(self._app, "client", None), "account_pool", None)
         return [a.label for a in (getattr(pool, "accounts", None) or [])]
+
+    def _footprint_room(self) -> tuple[int, int, int] | None:
+        """今天还剩几条额度：`(剩余, 上限, 已发)`。`None` = 没开足迹预算。
+
+        上限 = `DAILY_FOOTPRINT_PER_ACCOUNT × 号数`。为什么按号数乘：平台的处罚
+        落点是"账号"，号越多越该多投，号越少越该收着发 —— 这个乘法人自己算
+        会算错，也让"加号"这件事自动换来更多产出。
+        """
+        per = getattr(self._cfg, "footprint_per_account", 0) or 0
+        if per <= 0:
+            return None
+        from qqdrive.store.repository import midnight
+
+        n = max(1, len(self._account_labels()))
+        cap = per * n
+        used = self._app.store.published_since(midnight())
+        return max(0, cap - used), cap, used
 
     def _invite_line(self) -> Any:
         """合成「加群」那一行（文案 / 链接 / 二维码解出来的链接，取优先级最高的）。"""

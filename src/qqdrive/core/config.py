@@ -401,6 +401,20 @@ class DailyConfig:
     rollout_targets: int = field(default_factory=lambda: _env_int("DAILY_ROLLOUT_TARGETS", 15))
     #: 每个目标发几条
     rollout_per: int = field(default_factory=lambda: _env_int("DAILY_ROLLOUT_PER", 2))
+    #: **足迹预算**：每个发帖号每天最多发几条，0 = 不限制（默认，行为与以前一致）。
+    #:
+    #: 为什么要它：我们自己的三个号是按"条数"废掉的，不是按天数 ——
+    #:
+    #:     主号 10-17/18/19 发 9/20/25 条（约 18 条/天）⇒ 10-20 起冻结
+    #:     二号 10-17→10-20 发 18/21/39/27 条（约 26 条/天）⇒ 10-21 起冻结
+    #:
+    #: 而《QQ频道服务协议》8.2 把"**频繁发布相同、相似形式、内容的广告信息**"
+    #: 和"操控多个账号批量发布内容"都写成明文禁止项，《腾讯频道创建规则》6.4 更
+    #: 直接：「腾讯有权根据用户行为（如**高频异常发帖**等）调整账号使用权限」。
+    #: 所以"每号每天发多少条"是这套系统唯一能自己控制的硬指标。
+    #: 设成 10 且号池 3 个号 ⇒ 一天最多 30 条，发满就停（不会硬冲到 80 条）。
+    footprint_per_account: int = field(
+        default_factory=lambda: _env_int("DAILY_FOOTPRINT_PER_ACCOUNT", 0))
     #: 存活率归零但**样本不足**时不退役（防过拟合）
     retire_min_posts: int = field(default_factory=lambda: _env_int("DAILY_RETIRE_MIN_POSTS", 3))
     #: 存活率低于这个数就退役（**比率**，不是"存活数=0"）。

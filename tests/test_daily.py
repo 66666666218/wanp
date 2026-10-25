@@ -1766,3 +1766,70 @@ def test_publish_gap_gets_jitter() -> None:
     assert all(30 * lo <= v <= 30 * hi for v in seen)
     assert R._jitter(0) == 0.0, "0 间隔要原样返回，否则测试/演示会跑不动"
     assert R._jitter(-5) == 0.0
+
+
+# --- 足迹预算（2026-10-25，避免"高频异常发帖"） ---
+
+def _runner_with_cfg(app, per_account: int) -> DailyRunner:
+    """造一个开着足迹预算的 runner（配置是 frozen，只能整体换）。"""
+    import dataclasses
+
+    runner = DailyRunner(app)
+    runner._cfg = dataclasses.replace(runner._cfg,
+                                      footprint_per_account=per_account)
+    return runner
+
+
+def test_footprint_disabled_by_default(store: Store) -> None:
+    """默认 0 = 不限制 —— 老部署升级后行为一个字都不许变。"""
+    runner = DailyRunner(_FakeApp(store))
+    assert runner._cfg.footprint_per_account == 0
+    assert runner._footprint_room() is None
+
+
+def test_footprint_counts_today_posts(store: Store) -> None:
+    runner = _runner_with_cfg(_FakeApp(store), 10)
+    runner._account_labels = lambda: ["主号", "二号", "三号"]
+    assert runner._footprint_room() == (30, 30, 0)
+    for i in range(4):
+        store.record_publish("G1", f"C{i}", f"k{i}")
+    left, cap, used = runner._footprint_room()
+    assert (left, cap, used) == (26, 30, 4)
+
+
+def test_footprint_ignores_yesterday(store: Store) -> None:
+    """昨天发的不算今天的额度 —— 否则每天刚开始就已经"超了"。"""
+    import time
+
+    from qqdrive.store.repository import midnight
+
+    runner = _runner_with_cfg(_FakeApp(store), 5)
+    runner._account_labels = lambda: ["主号"]
+    store.record_publish("G1", "C1", "k1", at=midnight() - 3600)
+    assert runner._footprint_room() == (5, 5, 0)
+    assert time.time() > 0
+
+
+def test_footprint_exhausted_stops_the_round(store: Store) -> None:
+    app = _FakeApp(store, client=_FakeClient())
+    runner = _runner_with_cfg(app, 10)
+    runner._account_labels = lambda: ["主号"]
+    seen: list[str] = []
+    runner._log = seen.append
+    for i in range(10):
+        store.record_publish("G1", f"C{i}", f"k{i}")
+    _run(runner._rollout())
+    assert any("[足迹]" in m and "额度用完" in m for m in seen), seen
+    assert app.client.calls == [], "额度用完连选材都不该开始"
+
+
+def test_footprint_clamps_the_target_count(store: Store) -> None:
+    app = _FakeApp(store, client=_FakeClient())
+    runner = _runner_with_cfg(app, 10)
+    runner._account_labels = lambda: ["主号", "二号"]
+    asked: list[int] = []
+    runner.pick_targets = lambda limit, **k: (asked.append(limit), [])[1]
+    for i in range(18):
+        store.record_publish("G1", f"C{i}", f"k{i}")
+    _run(runner._rollout())
+    assert asked == [2], f"20 - 18 还剩 2 条，应该只投 2 个目标，实际 {asked}"
