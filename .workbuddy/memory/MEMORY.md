@@ -82,6 +82,11 @@
   `login poll-token --json` → `tools/export_token.py --out <路径>`。验证 token 不能只看文件在：要用它调 `get-my-join-guild-info`，三号各过一遍。
   **不要让用户在聊天里贴 QQ 号/密码/token。** 加号 `tools/add_qq_account.py <别名> <token名>`；**bat 内容必须纯 ASCII**（中文别名会被 cmd 按 GBK 读成乱码）。
 - ⚠️ `account_pool` 挂在 **client** 上（`client.account_pool`），`app.account_pool` 是 None，别误判没挂载。
+- 🚨 **全新号（0 个频道）的 `get-my-join-guild-info` 返回 `{'bytesCookie': '…'}`**，没有
+  `msgRspSortGuilds` —— 这是"全新号 0 个"，**不是**接口失败（把 `bytesCookie` 的值再调一次还会变，
+  是分页游标）。判死之前先看形状。`get-user-info` 走 MCP 通道全报「请求失败」，**查重不能用它**；
+  查重用"两个号各加一个不同频道 → 回读加入列表是否相同"。
+
 - ⚠️ 幽灵号：取不到 token 的号不计数、不占轮换位（否则 rotate 到它抛 AuthError，**每隔一次失败一次**，比单号还差）。
 - 撞限流立即冷却（MAX_FAILS=1、30 分钟）并换号；单号时整套不介入（`tries = len(pool) or 1`）。
 - ⚠️ 日志回调属性**不能叫 `self._log`**（盖掉 `Publisher._log(res, draft)` ⇒ `'NoneType' object is not callable`）。用 `_notice`。

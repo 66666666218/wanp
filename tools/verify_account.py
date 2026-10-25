@@ -74,10 +74,18 @@ async def joined_of(cfg, token: str) -> tuple[set[str], str]:
         d = await client.call("get-my-join-guild-info", {})
     except Exception as exc:  # noqa: BLE001 - 验收工具，什么错都要原样报出来
         return set(), f"{type(exc).__name__}: {exc}"
-    if not isinstance(d, dict) or "msgRspSortGuilds" not in d:
-        return set(), f"返回里没有 msgRspSortGuilds：{str(d)[:160]}"
-    return ({str(r.get("uint64GuildId"))
-             for r in (d.get("msgRspSortGuilds") or []) if r.get("uint64GuildId")}, "")
+    if not isinstance(d, dict):
+        return set(), f"返回不是字典：{str(d)[:160]}"
+    if "msgRspSortGuilds" in d:
+        return ({str(r.get("uint64GuildId"))
+                 for r in (d.get("msgRspSortGuilds") or []) if r.get("uint64GuildId")}, "")
+    # ⚠️ **全新号的第三种形状**（2026-10-25 实测）：一个频道都没加过的号，返回的是
+    #    `{'bytesCookie': 'Q0FFU0JnaUt0UGJXQmc9PQ=='}` —— 只有游标、没有列表。
+    #    这不是错误（新号本来就该是 0），当成"没问到"会把唯一能用的号判死。
+    #    `bytesCookie` 的值还随调用递增（`...giWt...` → `...giYt...`），确实是分页游标。
+    if set(d) <= {"bytesCookie", "bytesCookie2", "nextPageCookie"}:
+        return set(), ""
+    return set(), f"返回里既没有 msgRspSortGuilds 也没有游标：{str(d)[:160]}"
 
 
 async def try_join(cfg, token: str, gid: str) -> tuple[bool, str]:
@@ -158,21 +166,32 @@ async def main() -> int:
     elif not miss:
         print(f"{OK} ③ 不用试写：投放池已全覆盖（没有可加的频道）")
     else:
-        gid = sorted(miss)[0]
-        good, werr = await try_join(cfg, args.token, gid)
-        if good:
-            print(f"{OK} ③ 写接口通：成功加入 {gid}（顺带补了一个群）")
-            joined.add(gid)
-            miss.discard(gid)
-        elif is_frozen_error(werr):
-            restricted = True
-            print(f"{BAD} ③ 号被**冻结**，不能加频道：{werr[:110]}")
-        elif is_banned_error(werr):
-            restricted = True
-            print(f"{BAD} ③ 号被**封禁**，不能加频道：{werr[:110]}")
-        else:
-            print(f"{WARN}③ 试加 {gid} 失败（不是封禁/冻结，可能只是这个频道加不进）："
-                  f"{werr[:110]}")
+        # 试最多 3 个目标：第一个可能撞上"频道成员人数已达上限"（永久条件，
+        # 与号无关），只看一个会把好号误判成"写不通"。
+        from qqdrive.services.prospector import is_permanent_join_error
+
+        cleared = False
+        for gid in sorted(miss)[:3]:
+            good, werr = await try_join(cfg, args.token, gid)
+            if good:
+                cleared = True
+                print(f"{OK} ③ 写接口通：成功加入 {gid}（顺带补了一个群）")
+                joined.add(gid)
+                miss.discard(gid)
+                break
+            if is_frozen_error(werr) or is_banned_error(werr):
+                restricted = True
+                print(f"{BAD} ③ 号被{'冻结' if is_frozen_error(werr) else '封禁'}，"
+                      f"不能加频道：{werr[:110]}")
+                break
+            if is_permanent_join_error(werr):
+                print(f"{WARN}③ {gid} 是永久条件（{werr[:40]}）—— 换一个再试")
+                miss.discard(gid)          # 这个目标本身加不进，不算号的问题
+                continue
+            print(f"{WARN}③ 试加 {gid} 失败（不是封禁/冻结）：{werr[:110]} —— 换一个再试")
+        if not cleared and not restricted:
+            print(f"{WARN}③ 三个目标都没加成功，但**没有任何封禁/冻结** ⇒ "
+                  f"号大概率是好的，只是这批频道加不进")
 
     # ---- ④ 覆盖 ----
     print(f"   ④ 投放池覆盖 {len(pool & joined)}/{len(pool)}"
