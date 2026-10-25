@@ -1833,3 +1833,80 @@ def test_footprint_clamps_the_target_count(store: Store) -> None:
         store.record_publish("G1", f"C{i}", f"k{i}")
     _run(runner._rollout())
     assert asked == [2], f"20 - 18 还剩 2 条，应该只投 2 个目标，实际 {asked}"
+def test_invite_line_is_sparse_when_configured(store: Store, monkeypatch) -> None:
+    """`PUBLISH_INVITE_EVERY=3` ⇒ 三条帖子只有一条带群号。
+
+    每条都挂同一个群号，《QQ频道服务协议》8.2 里「导流到其他平台的联系方式」
+    和「频繁发布相同、相似形式、内容的广告信息」会同时命中 —— 机器数重复度
+    就能判，不需要读懂内容。
+    """
+    import dataclasses
+
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(9)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+
+    with_invite: list[bool] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            with_invite.append(("👥" in draft.content, "我们的简介" in draft.content))
+            return PublishResult(ok=True, guild_id=gid, channel_id=ch,
+                                 title=draft.title, feed_id="F")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    app.config = dataclasses.replace(
+        app.config,
+        publish=dataclasses.replace(app.config.publish, promo_every=3))
+    stats = _run(R.rollout(app, [Target("甲", "G1", "C1")], per=9,
+                           group_invite="加群：123456789", intro="我们的简介"))
+    assert stats.ok == 9
+    assert sum(x[0] for x in with_invite) == 3, f"9 条里只有 3 条该带群号：{with_invite}"
+    assert sum(x[1] for x in with_invite) == 3, f"简介也要一起稀疏：{with_invite}"
+    assert with_invite[0] == (True, True), "第 1 条要带尾巴（不然等于砍掉一半引流）"
+
+
+def test_invite_line_every_post_by_default(store: Store, monkeypatch) -> None:
+    """默认 1 = 每条都带（老行为一个字都不许变）。"""
+    from qqdrive.services import rollout as R
+    from qqdrive.services.publisher import PublishResult
+    from qqdrive.services.source import Resource
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    pool = [Resource(name=f"资源{i}", share_url="u") for i in range(3)]
+
+    class _Src:
+        def pool(self, need, log=None, skip_keys=None, skip_dedupe=None):
+            return pool
+
+    monkeypatch.setattr(R, "make_source", lambda *a, **k: _Src())
+    seen: list[bool] = []
+
+    class _Pub:
+        async def publish(self, gid, ch, draft, dry_run=False):
+            seen.append("👥" in draft.content)
+            return PublishResult(ok=True, guild_id=gid, channel_id=ch,
+                                 title=draft.title, feed_id="F")
+
+        def tripped(self, gid, ch):
+            return False
+
+    app = _FakeApp(store)
+    app.publisher = _Pub()
+    assert app.config.publish.promo_every == 1
+    _run(R.rollout(app, [Target("甲", "G1", "C1")], per=3,
+                   group_invite="加群：123456789"))
+    assert all(seen), "默认每条都要带引流行"

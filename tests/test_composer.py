@@ -105,3 +105,30 @@ def test_group_invite_flows_from_env(monkeypatch):
 
 def test_group_invite_defaults_to_empty():
     assert PublishConfig().group_invite == ""
+
+
+# ---------- 开场句轮换（2026-10-25，降低"模板重复度"） ----------
+
+def test_opener_is_deterministic():
+    """同一条资源永远同一句 —— 否则重发时文字会漂移，测试也没法断言。"""
+    a = compose("兰香如故", "https://pan.quark.cn/s/x", style="guide")
+    b = compose("兰香如故", "https://pan.quark.cn/s/x", style="guide")
+    assert a.content == b.content
+
+
+def test_openers_actually_vary_across_resources():
+    """平台判"频繁发布相同、相似形式、内容的广告信息"看的是模板重复度。
+
+    原来每条正文第一行都是同一句，几千条一模一样 —— 等于自己交证据。
+    """
+    from qqdrive.services.composer import OPENERS, _opener
+
+    seen = {_opener(f"资源{i}") for i in range(200)}
+    assert len(seen) == len(OPENERS), f"200 条资源应该覆盖全部 {len(OPENERS)} 种开场，实际 {seen}"
+    assert all(x for x in OPENERS), "候选池里不许有空串（会打乱正文行序）"
+
+
+def test_minimal_style_keeps_no_opener():
+    """minimal 是最主流的形态（118 个作者在用）：标题 + 链接，不加任何指路句。"""
+    d = compose("兰香如故", "https://pan.quark.cn/s/x", style="minimal")
+    assert d.content.startswith("https://pan.quark.cn/s/x")

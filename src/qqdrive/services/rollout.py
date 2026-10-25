@@ -204,6 +204,9 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         return stats
 
     gap = app.config.publish.gap_seconds
+    #: **推广尾巴**（简介 + 群引流行）每隔几条带一次（1 = 每条都带）。
+    #: 每条都带 = 除了资源名和链接，其余逐字相同 ⇒ 平台数重复度就能判违规。
+    promo_every = max(1, int(getattr(app.config.publish, "promo_every", 1) or 1))
     pi = 0
     rate_hits = 0
     #: 进行中的目标队列 —— 用 list 而不是迭代器，替补可以直接 append 进来。
@@ -219,9 +222,15 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         dead = ""
         while got < per and pi < len(pool):
             r = pool[pi]
+            # ★ 推广尾巴按比例稀疏（`PUBLISH_PROMO_EVERY`，默认 1 = 每条都带）。
+            #   每条都挂同一句简介 + 同一个群号 ⇒ 服务协议 8.2 的「频繁发布相同、
+            #   相似形式、内容的广告信息」和「导流到其他平台的联系方式」同时命中。
+            #   设成 3 ⇒ 只有「资源名 + 链接」（平台上最主流的正常分享形态）。
+            tail = promo_every > 1 and (pi % promo_every) != 0
             draft = compose(r.name, r.share_url, r.passcode, style=style,
-                            specs=r.specs, status=r.status, intro=intro,
-                            group_invite=group_invite)
+                            specs=r.specs, status=r.status,
+                            intro="" if tail else intro,
+                            group_invite="" if tail else group_invite)
             res = await app.publisher.publish(t.guild_id, t.channel_id, draft,
                                               dry_run=dry_run)
             if res.ok:

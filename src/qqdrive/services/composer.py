@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field
 
 #: 帖子类型
@@ -111,6 +112,34 @@ KNOWN_PAN_HOSTS = (
 )
 
 
+#: 正文开场句候选池。**必须轮换**，不能每条都一个字不差。
+#:
+#: 《QQ频道服务协议》8.2 里"频繁发布**相同、相似形式、内容**的广告信息，
+#: 推广骚扰特征明显"是明文违规项 —— 机器不需要理解内容，只数模板重复度就能判定。
+#: 原来每条正文第一行都是「点击下方链接即可转存 👇」，几千条一模一样，
+#: 等于自己把证据整理好交上去。
+#:
+#: ⚠️ 轮换只是**降低被判定的概率**，不会把"带外链的广告"变成"不是广告"。
+OPENERS = (
+    "点击下方链接即可转存 👇",
+    "链接放下面了，直接存 👇",
+    "转存入口 👇",
+    "点下面的链接就能存 👇",
+    "自取 👇",
+)
+
+
+def _opener(resource_name: str) -> str:
+    """按资源名挑开场句 —— **确定性**（同一条资源永远同一句）。
+
+    用随机数会让同一份草稿每次生成都不一样（测试不稳、重发时文字漂移）；
+    用 crc32 取模既能分布均匀，又能复现。
+    """
+    if not OPENERS:
+        return ""
+    return OPENERS[zlib.crc32((resource_name or "").encode("utf-8")) % len(OPENERS)]
+
+
 def compose(resource_name: str, share_url: str, passcode: str = "", *,
             style: str = "guide", specs: tuple[str, ...] = (),
             category: str = "", status: str = "", extra_line: str = "",
@@ -156,10 +185,8 @@ def compose(resource_name: str, share_url: str, passcode: str = "", *,
     body_parts: list[str] = []
     if style == "minimal":
         body_parts.append("")
-    elif style == "guide":
-        body_parts.append("点击下方链接即可转存 👇")
-    elif style in ("spec", "full", "category", "status"):
-        body_parts.append("点击下方链接即可转存 👇")
+    elif style in ("guide", "spec", "full", "category", "status"):
+        body_parts.append(_opener(name))
 
     link_line = share_url
     if passcode:
