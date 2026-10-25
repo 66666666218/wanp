@@ -17,10 +17,16 @@
 ① ② ④ 是只读的；③ 会**真去加一个频道**（一次调用，本来就是每天要做的事，
 加成功还顺带补了一个群）；`--join` 才批量补群（每 25 秒一个，被限立刻停）。
 
-验收通过之后：
-    python tools/add_qq_account.py 四号 token4      # 进号池（停机闸会自动解除）
-    python tools/join_pool.py <token4>              # 补群
-    python tools/verify_account.py <token4> --compare   # 复查
+验收通过之后，**顺序不能换**：先补群、再进池。
+
+    python tools/join_pool.py <token4>                  # ① 先补群
+    python tools/add_qq_account.py 四号 token4          # ② 再进号池
+    python tools/verify_account.py <token4> --compare   # ③ 复查
+
+⚠️ 为什么不能反过来：号池里多一个 label，`services/autopause.py` 会**立刻**
+   解除停机（"加号 = 唯一的恢复信号"）。如果这时它还没补群，下一轮就会拿它
+   去撞满池子，全部回「当前暂无权限」—— 三个死轮之后又自动停机，白折腾。
+   补群一般在 10~30 分钟（25 秒一个），补完再加池最稳。
 """
 
 from __future__ import annotations
