@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import random
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -26,6 +27,22 @@ LogFn = Callable[[str], None]
 
 #: 巡检已发帖时的间隔（秒）—— 读接口 0.4 QPS 是可持续的，2 秒很宽裕。
 ALIVE_GAP = 2.0
+
+#: 发帖间隔的抖动系数（相对 `PUBLISH_GAP_SECONDS`）。
+#:
+#: 固定 30 秒 = 机器节拍。社区（cq-picsearcher / NoneBot 系）一致的实战经验是
+#: **间隔要随机**，固定间隔是最容易被识别出来的特征之一。这里取 0.75×–1.6×，
+#: 均值约 1.17×，等于顺手把平均节奏也放慢一点。
+#:
+#: ⚠️ 这只是"少留一份证据"，**不是**封禁的解药：真正的原因是号 × 版块被版主封。
+GAP_JITTER = (0.75, 1.6)
+
+
+def _jitter(gap: float) -> float:
+    """给间隔加随机抖动。`gap <= 0`（测试/演示）原样返回，免得跑不动。"""
+    if gap <= 0:
+        return 0.0
+    return gap * random.uniform(*GAP_JITTER)
 
 #: 帖子**真的没了**的特征 —— 只有命中这些才算「已删」。
 #:
@@ -214,7 +231,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 who = f"[{res.account}] " if res.account else ""
                 log(f"   ✅ {who}{draft.title[:26]}  → {res.feed_id or '-'}")
                 pi += 1
-                await asyncio.sleep(gap)
+                await asyncio.sleep(_jitter(gap))
             elif res.duplicated:
                 # 纯本地判断，没碰平台 —— **不用等**
                 stats.dup += 1
@@ -233,7 +250,7 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                 stats.blocked += 1
                 log(f"   ⛔ {res.error[:60]}")
                 dead = "blocked"
-                await asyncio.sleep(gap)     # blocked 是**平台**回的，占它的写配额
+                await asyncio.sleep(_jitter(gap))     # blocked 是**平台**回的，占它的写配额
                 break                        # 整个目标不可发，换下一个目标
             elif res.account_not_joined:
                 # ★ 发帖号不在这个频道里 —— 换素材重试是**纯浪费**（同一句话会回来）。
@@ -259,9 +276,10 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                     #   再等 60→120→240 秒纯属浪费。用普通间隔立刻重试。
                     #   ⚠️ `rate_hits` **照样累加**：号再多也不能无限试，
                     #   上面那个熔断上限是所有号的兜底。
+                    wait = _jitter(gap)
                     log(f"   🔁 撞限流，已切换 QQ 号（第 {rate_hits} 次），"
-                        f"等 {gap:.0f}s 后换号重试")
-                    await asyncio.sleep(gap)
+                        f"等 {wait:.0f}s 后换号重试")
+                    await asyncio.sleep(wait)
                 else:
                     wait = min(rate_backoff * (2 ** (rate_hits - 1)), rate_backoff_max)
                     log(f"   ⏳ 撞限流，退避 {wait:.0f}s（第 {rate_hits} 次）")
@@ -299,10 +317,10 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
                     log(f"   ❌ {who}{draft.title[:22]}  {err[:52]}")
                 if app.publisher.tripped(t.guild_id, t.channel_id):
                     log("   [熔断] 该目标连续失败达上限，跳过")
-                    await asyncio.sleep(gap)
+                    await asyncio.sleep(_jitter(gap))
                     break
                 pi += 1                      # 失败不算"已发"，换下一个资源
-                await asyncio.sleep(gap)
+                await asyncio.sleep(_jitter(gap))
         log("")
         # ★ 轮内替补：这个目标一条都没发出去、且原因在目标本身（封禁/未入群/拉黑）
         #   ⇒ 从池子里再拎一个顶上，别让这一轮白白少发几条。

@@ -117,3 +117,86 @@ def test_corrupt_state_file_does_not_crash(tmp_path):
     (d / autopause.FILENAME).write_text("{ 坏掉的 json", encoding="utf-8")
     assert autopause.skip_reason(d) == "", "状态文件坏了当没停机，别把任务卡死"
     assert _dead(d) != ""
+
+
+# ---------- 停机之后怎么恢复（decision） ----------
+
+def _pause_with(d, labels):
+    """连着 3 轮死轮，并在停机那一刻记下号池快照。"""
+    for _ in range(3):
+        autopause.record_round(d, ok=0, banned=10, frozen=0, targets=10,
+                               labels=labels)
+    assert autopause.skip_reason(d)
+
+
+def test_decision_lets_a_normal_round_through(tmp_path):
+    d = tmp_path / "daily"
+    go, msg, probe = autopause.decision(d, labels=["主号"])
+    assert (go, msg, probe) == (True, "", False)
+
+
+def test_adding_an_account_resumes_immediately(tmp_path):
+    """加号是唯一能真正恢复产出的动作 ⇒ 别让人还得记着手工 resume。"""
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号", "二号"])
+    go, msg, probe = autopause.decision(d, labels=["主号", "二号", "三号"])
+    assert go is True, "号池多了新号就该放行"
+    assert probe is False, "这是正常轮，不是试探轮"
+    assert "三号" in msg and "恢复" in msg
+    assert autopause.skip_reason(d) == "", "放行的同时要把停机标记真的清掉"
+
+
+def test_expired_cooldown_alone_does_not_resume(tmp_path):
+    """冷却过期只说明"能再试"，不说明"封解了" —— 拿它当恢复信号就回到老路。"""
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号", "二号", "三号"])
+    paused_at = autopause.load(d)["paused_at"]
+    go, msg, probe = autopause.decision(d, labels=["主号", "二号", "三号"],
+                                        now=paused_at + 3600)
+    assert go is False
+    assert "自动停机中" in msg
+
+
+def test_probe_fires_once_per_interval(tmp_path):
+    """每 12 小时放一轮 1 个目标的试探；同一天里不许反复试探。"""
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号"])
+    paused_at = autopause.load(d)["paused_at"]
+    later = paused_at + autopause.PROBE_EVERY_SECONDS + 60
+    go, msg, probe = autopause.decision(d, labels=["主号"], now=later)
+    assert (go, probe) == (True, True)
+    assert "试探" in msg
+    go2, _m2, probe2 = autopause.decision(d, labels=["主号"], now=later + 60)
+    assert go2 is False, "刚试探过就再试探，等于每轮还是撞一次"
+    assert probe2 is False
+
+
+def test_probe_that_fails_keeps_the_pause(tmp_path):
+    """试探发不出去 ⇒ 停着。试探轮本身零产出，不该被当成"又死一轮"重算计数。"""
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号"])
+    paused_at = autopause.load(d)["paused_at"]
+    later = paused_at + autopause.PROBE_EVERY_SECONDS + 60
+    autopause.decision(d, labels=["主号"], now=later)
+    assert autopause.record_round(d, ok=0, banned=1, frozen=0, targets=1,
+                                  labels=["主号"]) == ""
+    assert autopause.skip_reason(d), "试探失败还得继续停"
+
+
+def test_probe_that_succeeds_resumes(tmp_path):
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号"])
+    paused_at = autopause.load(d)["paused_at"]
+    autopause.decision(d, labels=["主号"], now=paused_at + autopause.PROBE_EVERY_SECONDS + 60)
+    autopause.note_success(d)
+    assert autopause.skip_reason(d) == ""
+
+
+def test_decision_without_labels_is_safe(tmp_path):
+    """单号模式没有号池 ⇒ labels 是空列表，不能因此崩、也不能当成"有新号"。"""
+    d = tmp_path / "daily"
+    _pause_with(d, ["主号"])
+    go, _msg, _probe = autopause.decision(d, labels=[], now=0)
+    assert go is False
+    go2, _m, _p = autopause.decision(d, labels=None, now=0)
+    assert go2 is False

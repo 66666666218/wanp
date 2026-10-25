@@ -150,6 +150,8 @@ class DailyRunner:
         self._target_limit = rollout_targets or self._cfg.rollout_targets
         self._per = rollout_per or self._cfg.rollout_per
         self.report = DailyReport()
+        #: 停机中的**试探轮**（1 个目标、不替补）—— 由 `autopause.decision()` 打开。
+        self._probe = False
         #: 多账号池（按需加载；加载失败**不致命**，退回单账号）
         self._registry: Any = None
         self._rotator: Any = None
@@ -182,12 +184,23 @@ class DailyRunner:
         #   就停下来。理由是那些空转不是白费，而是在给平台递"屡教不改"的证据 ——
         #   规则里那是加重条款（7 天 → 30 天 + 黑名单 + 永久禁止入群）。
         #   只在跑**全流程**时检查：单跑采集/解析这类局部阶段不该被拦。
+        #   停机后还有两条自动恢复路径（加号 / 12 小时一次的试探轮），见 autopause。
         if stages is None:
-            why = autopause.skip_reason(self._daily_dir())
-            if why:
-                self._log(f"[停机] {why}")
+            go, msg, probe = autopause.decision(self._daily_dir(),
+                                                labels=self._account_labels())
+            if msg:
+                self._log(msg if msg.startswith("[") else f"[停机] {msg}")
+            if not go:
+                # 停机轮必须**清空**上一轮的投放数字：同一个 runner 复用时报文
+                # 会留着旧值，界面读出来就像"这一轮又发了 10 条"（假进度）。
+                self.report.rollout = {}
                 self.report.finished_at = int(time.time())
                 return self.report
+            self._probe = probe
+            if probe:
+                # 试探轮只做一件事：发一条看看。纳新/入群/采集/巡检全都跳过 ——
+                # 那些阶段撞的都是同一批被封的号，多跑一次就多一条"屡教不改"。
+                want = {"rollout"}
         prosp = Prospector(self._app.store, self._app.client)
 
         if "retire" in want:
@@ -417,7 +430,10 @@ class DailyRunner:
         return out
 
     async def _rollout(self) -> None:
-        targets = self.pick_targets(self._target_limit)
+        # 停机中的试探轮：只投 1 个目标、不替补 —— 目的只是问一句"现在能不能发"，
+        # 不是要把这一轮铺满。发出去一条 `note_success()` 就自动解除停机。
+        limit = 1 if self._probe else self._target_limit
+        targets = self.pick_targets(limit)
         if not targets:
             self._log("   （没有可投目标 —— 先让 ④入群 / ⑤版块 跑起来）")
             return
@@ -460,7 +476,8 @@ class DailyRunner:
                               rate_backoff=self._app.config.publish.rate_backoff,
                               rate_backoff_max=self._app.config.publish.rate_backoff_max,
                               source=self._build_source(),
-                              spare=_spare, max_sub=self._target_limit)
+                              spare=None if self._probe else _spare,
+                              max_sub=limit)
         self.report.rollout = stats.as_dict()
         # ★ 记一轮结果，必要时自动停机（见 services/autopause.py 的说明）。
         d = self._daily_dir()
@@ -471,13 +488,24 @@ class DailyRunner:
         else:
             msg = autopause.record_round(d, ok=stats.ok, banned=stats.banned,
                                          frozen=stats.frozen,
-                                         targets=len(targets))
+                                         targets=len(targets),
+                                         labels=self._account_labels())
             if msg:
                 self._log(msg)
 
     def _daily_dir(self) -> Path:
         """`data/daily` —— run.log、日报、停机标记都放这里。"""
         return Path(self._cfg.report_dir)
+
+    def _account_labels(self) -> list[str]:
+        """发帖号池里现在配置着的号（按 label）。
+
+        ⚠️ 号池挂在 `app.client.account_pool` 上（`app.account_pool` 是 None，
+        本项目踩过这个坑）。单号模式下没有池子 ⇒ 返回空表，`decision()` 就当
+        "没有新号"，不影响停机判定。
+        """
+        pool = getattr(getattr(self._app, "client", None), "account_pool", None)
+        return [a.label for a in (getattr(pool, "accounts", None) or [])]
 
     def _invite_line(self) -> Any:
         """合成「加群」那一行（文案 / 链接 / 二维码解出来的链接，取优先级最高的）。"""

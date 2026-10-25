@@ -16,6 +16,7 @@ import pytest
 
 from qqdrive.core.config import AppConfig
 from qqdrive.models.entities import Board, Channel
+from qqdrive.services import autopause
 from qqdrive.services.daily import DailyReport, DailyRunner, write_report
 from qqdrive.services.prospector import Prospector
 from qqdrive.services.rollout import Target, parse_targets
@@ -1668,3 +1669,100 @@ def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> 
     rows = store._conn.execute(
         "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
     assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+
+
+# --- 自动停机闸（2026-10-25） ---
+
+def test_paused_round_returns_before_any_call(store: Store, tmp_path, monkeypatch) -> None:
+    """停机中 ⇒ 一个接口都别调。当初就是每轮 20 次空撞撞出了加重处罚的风险。"""
+    app = _FakeApp(store, client=_FakeClient())
+    runner = DailyRunner(app)
+    for _ in range(3):
+        autopause.record_round(tmp_path, ok=0, banned=10, frozen=0, targets=10)
+    monkeypatch.setattr(runner, "_daily_dir", lambda: tmp_path)
+    rep = _run(runner.run())
+    assert app.client.calls == []
+    assert rep.rollout == {}
+    assert rep.finished_at, "被拦下的轮次也要有结束时间（界面按这个判活）"
+
+
+def test_probe_round_runs_only_the_rollout_stage(store: Store, tmp_path,
+                                                 monkeypatch) -> None:
+    """试探轮只发一条、只跑投放 —— 纳新/入群/采集/巡检全跳过。"""
+    app = _FakeApp(store, client=_FakeClient())
+    runner = DailyRunner(app)
+    monkeypatch.setattr(runner, "_daily_dir", lambda: tmp_path)
+    monkeypatch.setattr(autopause, "decision",
+                        lambda d, labels=None, now=None: (True, "[试探] 测一下", True))
+    seen: dict = {}
+
+    async def fake_rollout() -> None:
+        seen["probe"] = runner._probe
+
+    monkeypatch.setattr(runner, "_rollout", fake_rollout)
+    rep = _run(runner.run())
+    assert seen.get("probe") is True
+    assert app.client.calls == [], "试探轮不该去撞那些被封的号"
+    assert rep.collected == 0 and rep.boards == 0 and rep.alive == {}
+
+
+def test_dead_round_pauses_the_next_run(store: Store, tmp_path, monkeypatch) -> None:
+    """端到端：投放零产出连着 3 轮 ⇒ 第 4 轮开跑就被拦。"""
+    app = _FakeApp(store, client=_FakeClient())
+    runner = DailyRunner(app)
+    monkeypatch.setattr(runner, "_daily_dir", lambda: tmp_path)
+    monkeypatch.setattr(runner, "pick_targets",
+                        lambda *a, **k: [Target(name="某频道", guild_id="G1",
+                                                  channel_id="C1")])
+
+    class _Stats:
+        ok = 0
+        banned = 10
+        frozen = 0
+
+        def as_dict(self):
+            return {"ok": 0, "banned": 10}
+
+    async def fake_rollout(app_, targets, **kw):
+        return _Stats()
+
+    async def empty() -> None:
+        return None
+
+    for name in ("_retire", "_sync", "_discover", "_join", "_boards",
+                 "_collect", "_resolve", "_alive"):
+        monkeypatch.setattr(runner, name, empty)
+    monkeypatch.setattr(runner, "_invite_line", lambda: type(
+        "I", (), {"warning": "", "text": "", "source": ""})())
+    import qqdrive.services.daily as daily_mod
+    monkeypatch.setattr(daily_mod, "rollout", fake_rollout)
+
+    for _ in range(3):
+        _run(runner.run())
+    assert autopause.skip_reason(tmp_path), "3 轮死轮之后必须停机"
+    rep = _run(runner.run())
+    assert rep.rollout == {}
+
+
+def test_publish_gap_gets_jitter() -> None:
+    """发帖间隔必须随机 —— 固定 30 秒是最容易被识别出来的机器节拍。"""
+    from qqdrive.services import rollout as R
+
+    lo, hi = R.GAP_JITTER
+    seen = {round(R._jitter(30), 3) for _ in range(30)}
+    assert len(seen) > 1, "30 次采样全是同一个值 = 没抖动"
+    assert all(30 * lo <= v <= 30 * hi for v in seen)
+    assert R._jitter(0) == 0.0, "0 间隔要原样返回，否则测试/演示会跑不动"
+    assert R._jitter(-5) == 0.0
+
+
+def test_publish_gap_gets_jitter() -> None:
+    """发帖间隔必须随机 —— 固定 30 秒是最容易被识别出来的机器节拍。"""
+    from qqdrive.services import rollout as R
+
+    lo, hi = R.GAP_JITTER
+    seen = {round(R._jitter(30), 3) for _ in range(30)}
+    assert len(seen) > 1, "30 次采样全是同一个值 = 没抖动"
+    assert all(30 * lo <= v <= 30 * hi for v in seen)
+    assert R._jitter(0) == 0.0, "0 间隔要原样返回，否则测试/演示会跑不动"
+    assert R._jitter(-5) == 0.0
