@@ -22,7 +22,6 @@ from qqdrive.services.prospector import Prospector
 from qqdrive.services.rollout import Target, parse_targets
 from qqdrive.store.repository import Store
 
-
 class _FakeClient:
     def __init__(self, replies: dict | None = None) -> None:
         self.calls: list[tuple[str, dict]] = []
@@ -35,7 +34,6 @@ class _FakeClient:
             raise r
         return r if r is not None else {}
 
-
 class _FakeApp:
     def __init__(self, store: Store, client=None, collector=None) -> None:
         self.store = store
@@ -43,7 +41,6 @@ class _FakeApp:
         self.client = client
         self.resolver = None
         self.collector = collector
-
 
 class _FakeCollector:
     def __init__(self) -> None:
@@ -58,17 +55,14 @@ class _FakeCollector:
         run.feeds_new = 1
         return run
 
-
 @pytest.fixture()
 def store(tmp_path) -> Store:
     s = Store(str(tmp_path / "t.db"))
     yield s
     s.close()
 
-
 def _run(coro):
     return asyncio.run(coro)
-
 
 # --- 台账 ---
 
@@ -76,7 +70,6 @@ def test_mark_target_ok_enters_allowlist(store: Store) -> None:
     assert store.allowed_guild_ids() == set()
     store.mark_target_ok("G1", "C1", name="某频道")
     assert store.allowed_guild_ids() == {"G1"}
-
 
 def test_retired_target_leaves_allowlist(store: Store) -> None:
     """退役了还放行，退役就没意义了。"""
@@ -86,14 +79,12 @@ def test_retired_target_leaves_allowlist(store: Store) -> None:
     assert store.list_targets()[0]["state"] == "retired"
     assert store.list_targets()[0]["note"] == "存活率 0%"
 
-
 def test_mark_target_ok_is_idempotent_and_counts(store: Store) -> None:
     for _ in range(3):
         store.mark_target_ok("G1", "C1")
     row = store.list_targets()[0]
     assert row["ok_count"] == 3
     assert row["first_ok_at"] <= row["last_ok_at"]
-
 
 def test_dead_targets_needs_enough_samples(store: Store) -> None:
     """**样本不够不动手** —— 2 条全删也可能只是运气。"""
@@ -106,12 +97,10 @@ def test_dead_targets_needs_enough_samples(store: Store) -> None:
     dead = store.dead_targets(min_posts=3)
     assert len(dead) == 1 and dead[0]["total"] == 4
 
-
 def test_dead_targets_ignores_survivors(store: Store) -> None:
     for i in range(5):
         store.record_survival("G2", "C2", f"k{i}", alive=True)
     assert store.dead_targets(min_posts=3) == []
-
 
 # --- 目标挑选 ---
 
@@ -126,7 +115,6 @@ def test_pick_targets_prefers_proven_boards(store: Store) -> None:
     assert [t.guild_id for t in got] == ["G1", "G2"]
     assert got[0].name == "已验证"
 
-
 def test_pick_targets_skips_blocked_and_unjoined(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="G1", name="没加入", joined=False))
     store.upsert_boards([Board(guild_id="G1", channel_id="C1", name="x")])
@@ -138,12 +126,10 @@ def test_pick_targets_skips_blocked_and_unjoined(store: Store) -> None:
 
     assert got == [], "没加入的不投；进黑名单的不投"
 
-
 def test_pick_targets_respects_limit(store: Store) -> None:
     for i in range(5):
         store.mark_target_ok(f"G{i}", "C1")
     assert len(DailyRunner(_FakeApp(store)).pick_targets(2)) == 2
-
 
 # --- 轮内替补 + 反复被封先放一放（2026-10-18）---
 
@@ -160,7 +146,6 @@ def test_pick_targets_can_exclude_this_rounds_picks(store: Store) -> None:
     assert len(rest) == 2
     assert not ({(t.guild_id, t.channel_id) for t in rest} & used)
 
-
 def test_pick_targets_skips_repeatedly_banned_boards(store: Store) -> None:
     """连续 `MAX_TARGET_FAILS` 次「账号被封禁」的版块先不投。
 
@@ -176,7 +161,6 @@ def test_pick_targets_skips_repeatedly_banned_boards(store: Store) -> None:
 
     assert [t.guild_id for t in got] == ["G2"]
 
-
 def test_success_clears_the_ban_cooldown(store: Store) -> None:
     """发成功一次就清零 —— 这是"先放一放"，不是"永久拉黑"。"""
     store.mark_target_ok("G1", "C1")
@@ -187,7 +171,6 @@ def test_success_clears_the_ban_cooldown(store: Store) -> None:
     store.mark_target_ok("G1", "C1")          # 又发成功了
 
     assert [t.guild_id for t in DailyRunner(_FakeApp(store)).pick_targets(10)] == ["G1"]
-
 
 def test_fail_only_rows_do_not_jump_the_queue(store: Store) -> None:
     """只失败过的记账行（ok_count=0）不能被当成"发成功过"插到最前面。
@@ -203,7 +186,6 @@ def test_fail_only_rows_do_not_jump_the_queue(store: Store) -> None:
     got = DailyRunner(_FakeApp(store)).pick_targets(10)
 
     assert [t.guild_id for t in got] == ["G2"]
-
 
 # --- 阶段隔离 ---
 
@@ -235,10 +217,8 @@ def test_broken_stage_does_not_stop_the_rest(store: Store) -> None:
     assert ran == ["discover", "rollout"], "后面的阶段必须照跑"
     assert any("搜索挂了" in e for e in rep.errors)
 
-
 async def _noop() -> None:
     return None
-
 
 def test_report_markdown_surfaces_errors() -> None:
     rep = DailyReport()
@@ -247,16 +227,13 @@ def test_report_markdown_surfaces_errors() -> None:
     assert "签名服务没起" in md
     assert "出错" in md
 
-
 def test_report_markdown_has_no_error_section_when_clean() -> None:
     assert "出错" not in DailyReport().render_markdown()
-
 
 def test_write_report_lands_on_disk(tmp_path) -> None:
     rep = DailyReport()
     p = write_report(rep, str(tmp_path / "daily"))
     assert p.exists() and p.suffix == ".md"
-
 
 # --- 纳新 ---
 
@@ -283,7 +260,6 @@ def test_sync_joined_marks_channels_joined(store: Store) -> None:
     assert ch.name == "资源分享站", "base64 字段必须解码"
     assert ch.member_count == 888
 
-
 def test_join_new_skips_already_joined(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="G1", name="已加入", joined=True))
     store.upsert_channel(Channel(guild_id="G2", name="待加入", joined=False))
@@ -295,14 +271,12 @@ def test_join_new_skips_already_joined(store: Store) -> None:
     assert [c[1]["guild_id"] for c in client.calls] == ["G2"]
     assert store.get_channel("G2").joined is True
 
-
 def test_join_new_respects_limit(store: Store) -> None:
     for i in range(5):
         store.upsert_channel(Channel(guild_id=f"G{i}", joined=False))
     client = _FakeClient()
     _run(Prospector(store, client).join_new(limit=2))
     assert len(client.calls) == 2
-
 
 def test_join_new_counts_failures_without_raising(store: Store) -> None:
     from qqdrive.core.errors import ChannelError
@@ -315,7 +289,6 @@ def test_join_new_counts_failures_without_raising(store: Store) -> None:
     assert (ok, bad) == (0, 1)
     assert store.get_channel("G1").joined is False, "没加进去就不能标成已加入"
 
-
 def test_discover_counts_only_new(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="OLD", name="老的"))
     client = _FakeClient({"search-guild-content": {"channels": [
@@ -326,13 +299,11 @@ def test_discover_counts_only_new(store: Store) -> None:
 
     assert [c.guild_id for c in fresh] == ["NEW"]
 
-
 def test_discover_survives_search_error(store: Store) -> None:
     from qqdrive.core.errors import ChannelError
 
     client = _FakeClient({"search-guild-content": ChannelError("搜索失败")})
     assert _run(Prospector(store, client).discover(("x",))) == []
-
 
 def test_discover_does_not_unjoin_known_channels(store: Store) -> None:
     """实测踩过：搜索结果默认 `joined=False`，upsert 会把已加入的**抹掉**（29→23）。
@@ -350,7 +321,6 @@ def test_discover_does_not_unjoin_known_channels(store: Store) -> None:
     assert store.get_channel("G1").joined is True, "看到过 ≠ 没加入"
     assert store.get_channel("G2").joined is False
 
-
 def test_reconcile_joined_is_the_only_way_back_to_zero(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="G1", joined=True))
     store.upsert_channel(Channel(guild_id="G2", joined=True))
@@ -360,7 +330,6 @@ def test_reconcile_joined_is_the_only_way_back_to_zero(store: Store) -> None:
     assert gone == 1
     assert store.get_channel("G1").joined is True
     assert store.get_channel("G2").joined is False
-
 
 def test_sync_joined_reconciles_both_ways(store: Store) -> None:
     import base64
@@ -376,7 +345,6 @@ def test_sync_joined_reconciles_both_ways(store: Store) -> None:
     assert store.get_channel("STAY").joined is True
     assert store.get_channel("LEFT").joined is False
 
-
 # --- targets 解析 ---
 
 def test_parse_targets() -> None:
@@ -384,11 +352,9 @@ def test_parse_targets() -> None:
     assert [(t.guild_id, t.channel_id, t.name) for t in got] == [
         ("1", "2", "甲"), ("3", "4", "3"), ("5", "6", "乙")]
 
-
 def test_parse_targets_empty() -> None:
     assert parse_targets("") == []
     assert parse_targets(",,:,") == []
-
 
 # --- 采集轮转 ---
 
@@ -408,13 +374,11 @@ def test_collect_rotates_oldest_first(store: Store) -> None:
     assert coll.called == ["NEVER", "OLD", "MID"], "没采过的先来，其余按最久没采排"
     assert rep is None or True          # _collect 只改 report，不返回
 
-
 def test_collect_skips_unjoined(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="OUT", joined=False))
     coll = _FakeCollector()
     _run(DailyRunner(_FakeApp(store, collector=coll))._collect())
     assert coll.called == []
-
 
 # --- 入群 ---
 
@@ -427,7 +391,6 @@ def test_join_new_records_failure_reason(store: Store) -> None:
     _run(Prospector(store, client).join_new(limit=10))
 
     assert store.get_channel("G1").join_error == "频道成员人数已达上限"
-
 
 def test_permanently_unjoinable_channels_are_not_retried(store: Store) -> None:
     """满员/封禁这种再试一万次也一样，不能每天烧同一批额度。"""
@@ -442,7 +405,6 @@ def test_permanently_unjoinable_channels_are_not_retried(store: Store) -> None:
 
     assert (ok, bad) == (1, 0)
     assert [c[1]["guild_id"] for c in client.calls] == ["FRESH"]
-
 
 def test_never_tried_channels_come_first(store: Store) -> None:
     """否则同一批失败者会一直占满前 limit 个位置。"""
@@ -459,7 +421,6 @@ def test_never_tried_channels_come_first(store: Store) -> None:
     assert "TRIED" not in tried, "试过的排后面，别占满额度"
     assert len(tried) == 2
 
-
 def test_is_permanent_join_error() -> None:
     from qqdrive.services.prospector import is_permanent_join_error as perm
 
@@ -467,7 +428,6 @@ def test_is_permanent_join_error() -> None:
     assert perm("该频道已被封禁") is True
     assert perm("需要管理员审批") is False, "审批可能过几天就过了"
     assert perm("") is False
-
 
 def test_successful_join_clears_previous_error(store: Store) -> None:
     c = Channel(guild_id="G1", joined=False)
@@ -477,7 +437,6 @@ def test_successful_join_clears_previous_error(store: Store) -> None:
 
     ch = store.get_channel("G1")
     assert ch.joined is True and ch.join_error == ""
-
 
 # --- 每日上限（跨进程）---
 
@@ -497,7 +456,6 @@ def test_published_today_is_per_day_not_per_process(store: Store) -> None:
     assert store.published_today("G1", "C2") == 1
     assert store.published_today("G2", "C1") == 0
 
-
 def test_guard_uses_injected_daily_counter(store: Store) -> None:
     """换个进程再跑，上限也还在 —— 这才是"每日"的意思。"""
     import time
@@ -513,7 +471,6 @@ def test_guard_uses_injected_daily_counter(store: Store) -> None:
     assert guard.check("G1", "C1") != "", "已到 3 条就该拒"
     assert guard.check("G1", "C2") == "", "别的版块不受影响"
 
-
 def test_joined_today_counts_only_today(store: Store) -> None:
     import time
 
@@ -523,7 +480,6 @@ def test_joined_today_counts_only_today(store: Store) -> None:
     store.mark_joined("NEW")
 
     assert store.joined_today() == 1
-
 
 def test_reconcile_joined_does_not_restamp_existing_members(store: Store) -> None:
     """实测踩过（2026-10-13 09:00 那轮）：加 `joined_at` 这一列时，
@@ -540,14 +496,12 @@ def test_reconcile_joined_does_not_restamp_existing_members(store: Store) -> Non
     assert store.get_channel("OLD").joined is True
     assert store.joined_today() == 0, "老成员不该算成今天加入的"
 
-
 def test_reconcile_joined_stamps_real_newcomers(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="NEW", joined=False))
 
     store.reconcile_joined({"NEW"})
 
     assert store.joined_today() == 1, "真的新加入的要记时刻"
-
 
 def test_mark_joined_does_not_move_the_timestamp(store: Store) -> None:
     """重复标记不能把 `joined_at` 越推越远，否则「每天几个」永远算不对。"""
@@ -560,7 +514,6 @@ def test_mark_joined_does_not_move_the_timestamp(store: Store) -> None:
 
     assert store.joined_today() == 0, "还是三天前加的，不算今天"
     assert store.get_channel("G1").joined is True
-
 
 def test_join_budget_is_daily(store: Store, monkeypatch) -> None:
     """`DAILY_JOIN_LIMIT` 是**每天**的上限，不是每轮。
@@ -582,7 +535,6 @@ def test_join_budget_is_daily(store: Store, monkeypatch) -> None:
 
     assert len(client.calls) == 2, "今日额度 3，已用 1，只剩 2 个"
 
-
 def test_join_stops_when_daily_budget_exhausted(store: Store, monkeypatch) -> None:
     import time
 
@@ -596,7 +548,6 @@ def test_join_stops_when_daily_budget_exhausted(store: Store, monkeypatch) -> No
     _run(runner._join(Prospector(store, client)))
 
     assert client.calls == [], "额度用尽就不该再发 join 请求"
-
 
 def test_pick_targets_skips_targets_that_hit_the_daily_cap(store: Store) -> None:
     """轮次越多越容易反复选中已到顶的目标，把真正没发过的挤出去。"""
@@ -626,7 +577,6 @@ def test_dead_targets_uses_a_rate_threshold(store: Store) -> None:
 
     assert len(dead) == 1 and dead[0]["rate"] == round(1 / 6, 3)
 
-
 def test_dead_targets_keeps_decent_ones(store: Store) -> None:
     for i in range(5):
         store.record_survival("G2", "C2", f"k{i}", alive=True)       # 5/5
@@ -636,7 +586,6 @@ def test_dead_targets_keeps_decent_ones(store: Store) -> None:
     dead = store.dead_targets(min_posts=3, max_rate=0.3)
 
     assert dead == [], "5/5 与 50% 都该留着"
-
 
 def test_retire_dead_targets_marks_state(store: Store) -> None:
     from qqdrive.services.rollout import retire_dead_targets
@@ -651,6 +600,28 @@ def test_retire_dead_targets_marks_state(store: Store) -> None:
     assert store.allowed_guild_ids() == set(), "退役后不该再放行"
     assert "17%" in store.list_targets()[0]["note"]
 
+def test_retire_does_not_repeat_already_retired(store: Store) -> None:
+    """★ 已经退役的目标不许每轮再"退役"一次。
+
+    2026-10-26 实况：生产日志**每一轮**都打同样 12 行
+    「[退役] … 存活率 24%（5/21）」，日报「本轮退役目标：12 个」每轮都显示。
+    那 12 个在台账里**早就是 `state='retired'`** —— 原因是 `dead_targets()`
+    只看 `publish_survival` 的比率，不看台账状态。
+
+    假进度比没有进度更坏：看着"每轮都在自动清理"，实际投放池从那天起没变过。
+    """
+    from qqdrive.services.rollout import retire_dead_targets
+
+    for i in range(6):
+        store.record_survival("G1", "C1", f"k{i}", alive=False)
+    store.mark_target_ok("G1", "C1")
+
+    first = retire_dead_targets(_FakeApp(store), min_posts=3, max_rate=0.3)
+    second = retire_dead_targets(_FakeApp(store), min_posts=3, max_rate=0.3)
+
+    assert len(first) == 1
+    assert second == [], "★ 第二轮不该再退役一遍"
+    assert store.dead_targets(min_posts=3, max_rate=0.3) == [], "★ 已退役的不再进候选"
 
 def test_join_new_can_be_restricted_to_discovered(store: Store) -> None:
     """只加**刚搜索发现**的频道。
@@ -670,7 +641,6 @@ def test_join_new_can_be_restricted_to_discovered(store: Store) -> None:
     assert [c[1]["guild_id"] for c in client.calls] == ["FOUND"]
     assert store.get_channel("COOL").joined is False
 
-
 def test_join_new_unrestricted_when_none(store: Store) -> None:
     """`only_guild_ids=None` = 不限制（手工 `--stages join` 时的兜底）。"""
     store.upsert_channel(Channel(guild_id="A", joined=False))
@@ -680,7 +650,6 @@ def test_join_new_unrestricted_when_none(store: Store) -> None:
     ok, _ = _run(Prospector(store, client).join_new(limit=10))
 
     assert ok == 2
-
 
 def test_daily_join_uses_fresh_plus_historical_pan_channels(store: Store,
                                                            monkeypatch) -> None:
@@ -712,7 +681,6 @@ def test_daily_join_uses_fresh_plus_historical_pan_channels(store: Store,
     assert "OLD_CHAT" not in ids, "没有品牌词的照样不加"
     assert "OLD_STUDY" not in ids, "★ 「资源/分享」这类泛词不算 —— 它们不产网盘链"
 
-
 class _JoinAcc:
     """只给 `_account_views()` 用的假账号（它只要求 `.label` 和 `.secret()`）。"""
 
@@ -722,11 +690,9 @@ class _JoinAcc:
     def secret(self) -> str:
         return self._token
 
-
 class _JoinPool:
     def __init__(self, accs: list[_JoinAcc]) -> None:
         self.accounts = accs
-
 
 class _JoinClient:
     """加群用的假通道：`banned` 里的 token 一加就报「账号被封禁」。"""
@@ -748,7 +714,6 @@ class _JoinClient:
             raise ChannelError("账号被封禁，无法加入频道")
         return {}
 
-
 def test_join_switches_account_when_banned(store: Store) -> None:
     """★ 加群撞「账号被封禁」= **这个号现在不能加人** ⇒ 先换号，不是"这个频道加不了"。
 
@@ -767,7 +732,6 @@ def test_join_switches_account_when_banned(store: Store) -> None:
     for c in store.list_channels():
         assert not c.join_error, "★ 账号问题不能记在频道账上（明天会把好频道排到最后）"
 
-
 def test_join_stops_round_when_every_account_is_banned(store: Store) -> None:
     """所有号都被限 ⇒ 本轮停手，**不要拿后面 9 个频道继续硬撞**。"""
     for i in range(5):
@@ -781,7 +745,6 @@ def test_join_stops_round_when_every_account_is_banned(store: Store) -> None:
     assert client.used == ["tok-a", "tok-b"], "只该为**第一个**频道各试一个号就收手"
     assert all(not c.join_error for c in store.list_channels())
 
-
 def test_join_guild_arg_is_uint64_guild_id() -> None:
     """实测踩过：写成 `guildId` 会被服务端 schema 挡回来，
     报 `Error at "/uint64GuildId": property "uint64GuildId" is missing`，
@@ -793,14 +756,12 @@ def test_join_guild_arg_is_uint64_guild_id() -> None:
     assert args["uint64GuildId"] == "592843764045681811"
     assert "guildId" not in args
 
-
 # --- 加入即授权 ---
 
 def test_joined_guild_ids(store: Store) -> None:
     store.upsert_channel(Channel(guild_id="IN", joined=True))
     store.upsert_channel(Channel(guild_id="OUT", joined=False))
     assert store.joined_guild_ids() == {"IN"}
-
 
 def test_joined_channels_are_trusted_by_default(monkeypatch) -> None:
     """实测踩过：`pick_targets` 从「已加入」里挑目标，而护栏只认
@@ -816,7 +777,6 @@ def test_joined_channels_are_trusted_by_default(monkeypatch) -> None:
     guard = PublishGuard({"G_JOINED"})
     assert guard.check("G_JOINED", "C1") == ""
 
-
 def test_trust_joined_can_be_turned_off(monkeypatch) -> None:
     from qqdrive.core.config import PublishConfig
 
@@ -826,14 +786,12 @@ def test_trust_joined_can_be_turned_off(monkeypatch) -> None:
     monkeypatch.setenv("PUBLISH_TRUST_JOINED", "true")
     assert PublishConfig().trust_joined is True
 
-
 def test_guard_still_fail_closed_with_trust_joined(monkeypatch) -> None:
     """三个来源都空时**仍然拒绝一切** —— "加入即授权"不能让护栏变成 fail-open。"""
     from qqdrive.services.publisher import PublishGuard
 
     guard = PublishGuard(set())
     assert guard.check("ANY", "ANY") != "", "空集合必须拒绝一切"
-
 
 def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> None:
     """护栏拒绝是"这个目标不该投"，不是"换个资源再试"。
@@ -871,7 +829,6 @@ def test_rollout_stops_target_on_guard_rejection(store: Store, monkeypatch) -> N
 
     assert len(tried) == 1, "被自家护栏拒了就该停，不能烧掉池子"
     assert stats.rejected == 1 and stats.fail == 0
-
 
 def test_rollout_backs_off_and_aborts_on_sustained_rate_limit(
         store: Store, monkeypatch) -> None:
@@ -913,7 +870,6 @@ def test_rollout_backs_off_and_aborts_on_sustained_rate_limit(
     assert stats.rate_limited == 3
     assert stats.ok == 0
 
-
 def test_rollout_resets_rate_counter_after_a_success(store: Store, monkeypatch) -> None:
     """限流偶尔来一下不该直接结束本轮 —— 成功即清零。"""
     from qqdrive.services import rollout as R
@@ -951,7 +907,6 @@ def test_rollout_resets_rate_counter_after_a_success(store: Store, monkeypatch) 
     assert stats.ok == 3, "交替出现时限流计数会被清零，不该提前结束"
     assert stats.rate_limited >= 1
 
-
 def test_duplicated_does_not_wait(store: Store, monkeypatch) -> None:
     """`duplicated` 是**纯本地**判断（查库），没碰平台 —— 不用等间隔。"""
     from qqdrive.services import rollout as R
@@ -985,7 +940,6 @@ def test_duplicated_does_not_wait(store: Store, monkeypatch) -> None:
     assert stats.dup == len(pool), "全判重就把池子走完（都是本地判断）"
     assert elapsed < 5, "本地判重不该按平台间隔等（实测踩过：白等 30 秒）"
 
-
 def test_rollout_treats_plain_failure_as_retry_with_next_resource(
         store: Store, monkeypatch) -> None:
     """对照组：普通失败（非护栏、非黑名单）**应该**换下一个资源继续试。"""
@@ -1018,7 +972,6 @@ def test_rollout_treats_plain_failure_as_retry_with_next_resource(
     _run(R.rollout(app, [Target("甲", "G1", "C1")], per=2))
 
     assert len(tried) == 3, "普通失败要换资源；到熔断上限才停"
-
 
 def test_rollout_counts_account_ban_separately(store: Store, monkeypatch) -> None:
     """「账号被封禁」必须**单列**，而且日志里要带号名。
@@ -1061,7 +1014,6 @@ def test_rollout_counts_account_ban_separately(store: Store, monkeypatch) -> Non
     assert any("🚷" in ln and "[二号]" in ln for ln in seen), \
         "日志必须带号名（否则查不出是哪个号被封）"
     assert any("投放小结" in ln for ln in seen), "每轮要有一行小结，别让人自己去数"
-
 
 def test_rollout_substitutes_a_dead_target(store: Store, monkeypatch) -> None:
     """★ 目标这轮发不出去（被封禁/未入群/拉黑）⇒ 从池子里再拎一个顶上。
@@ -1110,7 +1062,6 @@ def test_rollout_substitutes_a_dead_target(store: Store, monkeypatch) -> None:
     assert any("↪" in ln and "顶上" in ln for ln in seen)
     assert any("替补 1" in ln for ln in seen), "小结里要看得到替补了几个"
 
-
 def test_rollout_does_not_substitute_on_rate_limit(store: Store, monkeypatch) -> None:
     """限流**不换目标** —— 平台在压我们，换频道只会撞更多墙。"""
     from qqdrive.services import rollout as R
@@ -1145,7 +1096,6 @@ def test_rollout_does_not_substitute_on_rate_limit(store: Store, monkeypatch) ->
     assert stats.substituted == 0
     assert called == [], "限流时不该去要替补"
 
-
 def test_rollout_substitution_is_capped(store: Store, monkeypatch) -> None:
     """替补有上限 —— 不设上限会把素材池（每条都是真实转存/建链）吃干。"""
     from qqdrive.services import rollout as R
@@ -1178,7 +1128,6 @@ def test_rollout_substitution_is_capped(store: Store, monkeypatch) -> None:
 
     assert stats.not_joined == 2, "原来那个 + 一个替补，都发不出去"
     assert stats.substituted == 1, "上限 1 就只补一个"
-
 
 def test_rollout_substitution_gets_the_dead_target(store: Store,
                                                    monkeypatch) -> None:
@@ -1220,7 +1169,6 @@ def test_rollout_substitution_gets_the_dead_target(store: Store,
     _run(R.rollout(app, [Target("甲", "DEAD", "C1")], per=1, spare=_spare, max_sub=3))
 
     assert seen == ["DEAD"], "替补回调要拿到死掉目标的 guild_id"
-
 
 def test_pick_targets_can_exclude_a_whole_guild(store: Store) -> None:
     """整频道排除：替补时只要这个频道里有一个版块报「暂无权限」，
@@ -1294,7 +1242,6 @@ class _FrozenJoinClient(_JoinClient):
             raise ChannelError("账号被冻结，无法加入频道")
         return {}
 
-
 def test_join_switches_account_when_frozen(store: Store) -> None:
     """★ 加群撞「账号被冻结」**同样要换号** —— 2026-10-20 漏了这条。
 
@@ -1346,7 +1293,6 @@ def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
         "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
     assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
 
-
 def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
     """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
     from qqdrive.core.errors import ChannelError
@@ -1368,7 +1314,6 @@ def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
     alive = store._conn.execute(
         "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
     assert alive == 0, "确认已删就该记 0"
-
 
 def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
     """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
@@ -1403,275 +1348,113 @@ def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> 
         "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
     assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
 
-def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
-                                                                monkeypatch) -> None:
-    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+def test_check_alive_asks_other_accounts_before_giving_up(store: Store,
+                                                         monkeypatch) -> None:
+    """★ 一个号「当前暂无权限」不等于查不到 —— 换个号再问。
 
-    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
-    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
-    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
-
-    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
-    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
+    2026-10-26 实况：`check_alive` 用共享 client（= 轮换到的那个号）调
+    `get-feed-detail`，而三个号的入群覆盖并不相同（四号 22 / 五号 10 / 六号 10，
+    并集 31）。问到"只有别的号在里面"的频道，拿回来的是「当前暂无权限」，
+    被记成「查不到」；200 条里 120+ 条如此 ⇒ 过半触发中止 ⇒
+    **存活率从 10-25 起再没更新过**，而 `retire_dead_targets` 全靠这张表下架频道。
     """
     from qqdrive.core.errors import ChannelError
     from qqdrive.services import rollout as R
 
     store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)   # 上次是活的
+    store.record_survival("G", "C", "k1", feed_id="F1", alive=False)   # 上次被判已删
 
     class _Client:
+        def __init__(self) -> None:
+            self.asked: list[str] = []
+
         async def call(self, action, args):
-            raise ChannelError("请求失败，请稍后重试")
+            self.asked.append("<共享>")
+            raise ChannelError("当前暂无权限")
+
+        async def call_as(self, token, action, args):
+            self.asked.append(token)
+            if token == "tok-a":
+                raise ChannelError("当前暂无权限")
+            return {}
 
     monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
     app = _FakeApp(store)
     app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
 
-    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
-    assert stat.get("查不到(未覆盖)") == 1
+    stat = _run(R.check_alive(app, gap=0, tokens=["tok-a", "tok-b"]))
+
+    assert app.client.asked == ["tok-a", "tok-b"], "问不通就换下一个号"
+    assert stat.get("存活") == 1, "★ 换到 tok-b 就该问出「还在」"
+    assert stat.get("查不到(未覆盖)", 0) == 0, "★ 问到了就不该算查不到"
     alive = store._conn.execute(
         "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
+    assert alive == 1, "问到了就覆盖旧结论"
 
-
-def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
-    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
+def test_check_alive_tries_a_guild_only_once_per_round(store: Store,
+                                                      monkeypatch) -> None:
+    """★ 三个号都进不去的频道，本轮只试一次 —— 别为每条老记录各付 3 次调用。"""
     from qqdrive.core.errors import ChannelError
     from qqdrive.services import rollout as R
 
-    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
-
-    class _Client:
-        async def call(self, action, args):
-            raise ChannelError("呀，来晚了，数据已被删除")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
-
-    assert stat.get("已删") == 1
-    alive = store._conn.execute(
-        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 0, "确认已删就该记 0"
-
-
-def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
-    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
-
-    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
-    而且要多花几十分钟 —— 停手是最省的选择。
-    """
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    for i in range(60):
+    for i in range(12):
         store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
                              feed_id=f"F{i}")
-        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
-
-    calls = {"n": 0}
 
     class _Client:
+        def __init__(self) -> None:
+            self.n = 0
+
         async def call(self, action, args):
-            calls["n"] += 1
-            raise ChannelError("请求失败，请稍后重试")
+            self.n += 1
+            raise ChannelError("当前暂无权限")
+
+        async def call_as(self, token, action, args):
+            self.n += 1
+            raise ChannelError("当前暂无权限")
 
     monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
     app = _FakeApp(store)
     app.client = _Client()
-    seen: list[str] = []
-    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
 
-    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
-    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
-    rows = store._conn.execute(
-        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
-    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+    stat = _run(R.check_alive(app, gap=0, limit=12, tokens=["tok-a", "tok-b"]))
 
-def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
-                                                                monkeypatch) -> None:
-    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
+    assert stat.get("查不到(未覆盖)") == 12
+    assert app.client.n == 2, f"只该为第一个记录试两个号，实际 {app.client.n} 次"
 
-    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
-    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
-    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
-
-    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
-    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
-    """
+def test_check_alive_reuses_the_account_that_can_see_the_guild(store: Store,
+                                                              monkeypatch) -> None:
+    """问通一次之后就只用那个号 —— 否则每条记录都要重付一遍试错成本。"""
     from qqdrive.core.errors import ChannelError
     from qqdrive.services import rollout as R
 
-    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
-
-    class _Client:
-        async def call(self, action, args):
-            raise ChannelError("请求失败，请稍后重试")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
-
-    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
-    assert stat.get("查不到(未覆盖)") == 1
-    alive = store._conn.execute(
-        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
-
-
-def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
-    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
-
-    class _Client:
-        async def call(self, action, args):
-            raise ChannelError("呀，来晚了，数据已被删除")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
-
-    assert stat.get("已删") == 1
-    alive = store._conn.execute(
-        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 0, "确认已删就该记 0"
-
-
-def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
-    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
-
-    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
-    而且要多花几十分钟 —— 停手是最省的选择。
-    """
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    for i in range(60):
+    for i in range(3):
         store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
                              feed_id=f"F{i}")
-        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
-
-    calls = {"n": 0}
 
     class _Client:
+        def __init__(self) -> None:
+            self.asked: list[str] = []
+
         async def call(self, action, args):
-            calls["n"] += 1
-            raise ChannelError("请求失败，请稍后重试")
+            self.asked.append("<共享>")
+            raise ChannelError("当前暂无权限")
+
+        async def call_as(self, token, action, args):
+            self.asked.append(token)
+            if token == "tok-a":
+                raise ChannelError("当前暂无权限")
+            return {}
 
     monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
     app = _FakeApp(store)
     app.client = _Client()
-    seen = []
-    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
 
-    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
-    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
-    rows = store._conn.execute(
-        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
-    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
+    stat = _run(R.check_alive(app, gap=0, limit=3, tokens=["tok-a", "tok-b"]))
 
-def test_check_alive_does_not_treat_transient_errors_as_deleted(store: Store,
-                                                                monkeypatch) -> None:
-    """★ 「查不到」≠「已删」—— 临时错误必须**不覆盖**已有结论。
-
-    2026-10-20 18:00 那轮的实况：原实现 `except QQDriveError: alive = False`，
-    把 `请求失败，请稍后重试`（临时抖动）和 `账号被冻结` 全写成"帖子已被删"。
-    200 条判了 180 条已删（存活率 10%），复核 12 条发现 **4 条是误判**。
-
-    后果不是"数字难看"：`retire_dead_targets` 拿这张表算存活率，<30% 就
-    **永久退役**那个频道 —— 一轮坏数据能把投放池清掉大半。
-    """
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
-
-    class _Client:
-        async def call(self, action, args):
-            raise ChannelError("请求失败，请稍后重试")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
-
-    assert stat.get("已删", 0) == 0, "★ 临时错误不许记成已删"
-    assert stat.get("查不到(未覆盖)") == 1
-    alive = store._conn.execute(
-        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 1, "★ 查不到时旧结论必须原样保留（不能替平台宣布帖子没了）"
-
-
-def test_check_alive_counts_a_real_deletion(store: Store, monkeypatch) -> None:
-    """明确的「数据已被删除」才写 `alive=0` —— 这句是平台对帖子的回答。"""
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    store.record_publish("G", "C", "k1", resource_name="资源1", feed_id="F1")
-    store.record_survival("G", "C", "k1", feed_id="F1", alive=True)
-
-    class _Client:
-        async def call(self, action, args):
-            raise ChannelError("呀，来晚了，数据已被删除")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    stat = _run(R.check_alive(app, gap=0))
-
-    assert stat.get("已删") == 1
-    alive = store._conn.execute(
-        "SELECT alive FROM publish_survival WHERE resource_key='k1'").fetchone()[0]
-    assert alive == 0, "确认已删就该记 0"
-
-
-def test_check_alive_aborts_when_most_checks_fail(store: Store, monkeypatch) -> None:
-    """过半查不到 ⇒ **本轮巡检整体不可信**，提前中止，别再糟蹋剩下的记录。
-
-    号被冻结 / 接口在限的时候，继续跑只会把更多"活的"写成"死的"，
-    而且要多花几十分钟 —— 停手是最省的选择。
-    """
-    from qqdrive.core.errors import ChannelError
-    from qqdrive.services import rollout as R
-
-    for i in range(60):
-        store.record_publish("G", "C", f"k{i}", resource_name=f"资源{i}",
-                             feed_id=f"F{i}")
-        store.record_survival("G", "C", f"k{i}", feed_id=f"F{i}", alive=True)
-
-    calls = {"n": 0}
-
-    class _Client:
-        async def call(self, action, args):
-            calls["n"] += 1
-            raise ChannelError("请求失败，请稍后重试")
-
-    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
-    app = _FakeApp(store)
-    app.client = _Client()
-    seen = []
-    stat = _run(R.check_alive(app, gap=0, limit=60, log=seen.append))
-
-    assert calls["n"] < 60, f"过半之后要停手，实际打了 {calls['n']} 次"
-    assert any("不可信" in ln for ln in seen), "日志要说清为什么停"
-    rows = store._conn.execute(
-        "SELECT SUM(alive), COUNT(*) FROM publish_survival").fetchone()
-    assert rows[0] == rows[1], "★ 一条都不许被改成「已删」"
-
-
-# --- 自动停机闸（2026-10-25） ---
+    assert stat.get("存活") == 3
+    assert app.client.asked == ["tok-a", "tok-b", "tok-b", "tok-b"], \
+        "第一个记录试遍两个号，之后只用问得通的那个"
 
 def test_paused_round_returns_before_any_call(store: Store, tmp_path, monkeypatch) -> None:
     """停机中 ⇒ 一个接口都别调。当初就是每轮 20 次空撞撞出了加重处罚的风险。"""
@@ -1684,7 +1467,6 @@ def test_paused_round_returns_before_any_call(store: Store, tmp_path, monkeypatc
     assert app.client.calls == []
     assert rep.rollout == {}
     assert rep.finished_at, "被拦下的轮次也要有结束时间（界面按这个判活）"
-
 
 def test_probe_round_runs_only_the_rollout_stage(store: Store, tmp_path,
                                                  monkeypatch) -> None:
@@ -1704,7 +1486,6 @@ def test_probe_round_runs_only_the_rollout_stage(store: Store, tmp_path,
     assert seen.get("probe") is True
     assert app.client.calls == [], "试探轮不该去撞那些被封的号"
     assert rep.collected == 0 and rep.boards == 0 and rep.alive == {}
-
 
 def test_dead_round_pauses_the_next_run(store: Store, tmp_path, monkeypatch) -> None:
     """端到端：投放零产出连着 3 轮 ⇒ 第 4 轮开跑就被拦。"""
@@ -1743,7 +1524,6 @@ def test_dead_round_pauses_the_next_run(store: Store, tmp_path, monkeypatch) -> 
     rep = _run(runner.run())
     assert rep.rollout == {}
 
-
 def test_publish_gap_gets_jitter() -> None:
     """发帖间隔必须随机 —— 固定 30 秒是最容易被识别出来的机器节拍。"""
     from qqdrive.services import rollout as R
@@ -1755,20 +1535,11 @@ def test_publish_gap_gets_jitter() -> None:
     assert R._jitter(0) == 0.0, "0 间隔要原样返回，否则测试/演示会跑不动"
     assert R._jitter(-5) == 0.0
 
-
-def test_publish_gap_gets_jitter() -> None:
-    """发帖间隔必须随机 —— 固定 30 秒是最容易被识别出来的机器节拍。"""
-    from qqdrive.services import rollout as R
-
-    lo, hi = R.GAP_JITTER
-    seen = {round(R._jitter(30), 3) for _ in range(30)}
-    assert len(seen) > 1, "30 次采样全是同一个值 = 没抖动"
-    assert all(30 * lo <= v <= 30 * hi for v in seen)
-    assert R._jitter(0) == 0.0, "0 间隔要原样返回，否则测试/演示会跑不动"
-    assert R._jitter(-5) == 0.0
-
-
-# --- 足迹预算（2026-10-25，避免"高频异常发帖"） ---
+def test_footprint_disabled_by_default(store: Store) -> None:
+    """默认 0 = 不限制 —— 老部署升级后行为一个字都不许变。"""
+    runner = DailyRunner(_FakeApp(store))
+    assert runner._cfg.footprint_per_account == 0
+    assert runner._footprint_room() is None
 
 def _runner_with_cfg(app, per_account: int) -> DailyRunner:
     """造一个开着足迹预算的 runner（配置是 frozen，只能整体换）。"""
@@ -1780,13 +1551,6 @@ def _runner_with_cfg(app, per_account: int) -> DailyRunner:
     return runner
 
 
-def test_footprint_disabled_by_default(store: Store) -> None:
-    """默认 0 = 不限制 —— 老部署升级后行为一个字都不许变。"""
-    runner = DailyRunner(_FakeApp(store))
-    assert runner._cfg.footprint_per_account == 0
-    assert runner._footprint_room() is None
-
-
 def test_footprint_counts_today_posts(store: Store) -> None:
     runner = _runner_with_cfg(_FakeApp(store), 10)
     runner._account_labels = lambda: ["主号", "二号", "三号"]
@@ -1795,7 +1559,6 @@ def test_footprint_counts_today_posts(store: Store) -> None:
         store.record_publish("G1", f"C{i}", f"k{i}")
     left, cap, used = runner._footprint_room()
     assert (left, cap, used) == (26, 30, 4)
-
 
 def test_footprint_ignores_yesterday(store: Store) -> None:
     """昨天发的不算今天的额度 —— 否则每天刚开始就已经"超了"。"""
@@ -1809,7 +1572,6 @@ def test_footprint_ignores_yesterday(store: Store) -> None:
     assert runner._footprint_room() == (5, 5, 0)
     assert time.time() > 0
 
-
 def test_footprint_exhausted_stops_the_round(store: Store) -> None:
     app = _FakeApp(store, client=_FakeClient())
     runner = _runner_with_cfg(app, 10)
@@ -1821,7 +1583,6 @@ def test_footprint_exhausted_stops_the_round(store: Store) -> None:
     _run(runner._rollout())
     assert any("[足迹]" in m and "额度用完" in m for m in seen), seen
     assert app.client.calls == [], "额度用完连选材都不该开始"
-
 
 def test_footprint_clamps_the_target_count(store: Store) -> None:
     app = _FakeApp(store, client=_FakeClient())
@@ -1877,7 +1638,6 @@ def test_invite_line_is_sparse_when_configured(store: Store, monkeypatch) -> Non
     assert sum(x[0] for x in with_invite) == 3, f"9 条里只有 3 条该带群号：{with_invite}"
     assert sum(x[1] for x in with_invite) == 3, f"简介也要一起稀疏：{with_invite}"
     assert with_invite[0] == (True, True), "第 1 条要带尾巴（不然等于砍掉一半引流）"
-
 
 def test_invite_line_every_post_by_default(store: Store, monkeypatch) -> None:
     """默认 1 = 每条都带（老行为一个字都不许变）。"""

@@ -853,12 +853,29 @@ class Store:
         ⚠️ **样本不够不动手**（`min_posts`）：2 条帖子全被删也可能只是运气，
         拿它下架一个频道是过拟合。实测踩过 —— 「二次元动漫资源库」6 条全删
         才是可信信号，「全网影视」5 条全留则说明该留。
+
+        ⚠️ **已经退役的不再返回**（2026-10-26 修）。
+        判据来自 `publish_survival`，那张表**不含台账状态**；不排除已退役的，
+        每一轮都会把同一批老目标重新退役一遍 —— 实测 2026-10-26 每轮日志都打
+        同样 12 行「[退役] … 存活率 24%（5/21）」，日报「本轮退役目标：12 个」
+        每轮都显示，等于**把"退役"变成一件每天发生 8 次的事**，
+        真相是那 12 个早就是 `state='retired'` 了。假进度比没有进度更坏。
         """
+        done = self.retired_target_keys()
         out = []
         for r in self.survival_report():
+            if (r["guild_id"], r["channel_id"]) in done:
+                continue
             if r["total"] >= min_posts and r["rate"] < max_rate:
                 out.append(r)
         return out
+
+    def retired_target_keys(self) -> set[tuple[str, str]]:
+        """已经退役的目标 `{(guild_id, channel_id)}` —— 给 `dead_targets` 去重用。"""
+        return {(str(r["guild_id"]), str(r["channel_id"]))
+                for r in self._conn.execute(
+                    "SELECT guild_id, channel_id FROM publish_target "
+                    "WHERE state='retired'")}
 
     # --- collect_run ---
 

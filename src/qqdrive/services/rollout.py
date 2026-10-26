@@ -355,17 +355,87 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     return stats
 
 
+def _account_tokens(app: Any) -> list[str]:
+    """发帖号池里**能取到 token** 的那些号。单号 / 没配池 ⇒ 空列表。
+
+    空列表代表"用 client 自己那个号问"（行为与多号改造前逐字一致）。
+    """
+    pool = getattr(getattr(app, "client", None), "account_pool", None)
+    out: list[str] = []
+    for acc in (getattr(pool, "accounts", None) or []):
+        try:
+            tk = str(acc.secret() or "")
+        except Exception:  # noqa: BLE001 —— 取不到就当没这个号（幽灵号）
+            tk = ""
+        if tk:
+            out.append(tk)
+    return out
+
+
+async def _probe_feed(app: Any, guild_id: str, feed_id: str, tokens: list[str],
+                      cache: dict[str, tuple[str, str]]) -> tuple[str, str]:
+    """查一条帖子的存活 → `(结论, 提问用的 token)`。结论 ∈ `alive/dead/unknown`。
+
+    ⚠️ **必须换着号问**（2026-10-26 修）。`get-feed-detail` 的权限是**按号**判的：
+    三个号的入群覆盖并不相同（实测四号 22 / 五号 10 / 六号 10，并集 31），
+    用轮换号去问一个"只有别的号在里面"的频道，拿回来的是「当前暂无权限」——
+    这句话既不是"帖子还在"也不是"帖子没了"，只能算**没问到**。
+
+    修之前它被当成「查不到」，实测 200 条里 120+ 条落进这个桶，
+    过半就触发中止 ⇒ **存活率从 2026-10-25 起一直没再更新过**，
+    而 `retire_dead_targets` 全靠这张表下架频道。
+
+    `cache` 按**频道**记住本轮结论：`("ok", token)` 表示这个号问得通，
+    后面同一频道的记录直接用它；`("miss", "")` 表示三个号都进不去，
+    后面同频道的记录不再白试（一次巡检只付一次试错成本）。
+    """
+    hit = cache.get(guild_id)
+    if hit is not None:
+        kind, token = hit
+        if kind != "ok":
+            return "unknown", ""
+        order: list[str] = [token]
+    else:
+        order = list(tokens)
+
+    call_as = getattr(app.client, "call_as", None)
+    for tk in order:
+        try:
+            if tk and call_as is not None:
+                await call_as(tk, "get-feed-detail",
+                              {"feed_id": feed_id, "guild_id": guild_id})
+            else:
+                await app.client.call("get-feed-detail",
+                                      {"feed_id": feed_id, "guild_id": guild_id})
+        except QQDriveError as exc:
+            if any(h in str(exc) for h in _DEAD_HINTS):
+                cache[guild_id] = ("ok", tk)
+                return "dead", tk
+            continue          # 没入群 / 被冻结 / 在限 —— 这个号没答上来，换下一个
+        cache[guild_id] = ("ok", tk)
+        return "alive", tk
+    cache[guild_id] = ("miss", "")
+    return "unknown", ""
+
+
 async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
-                      log: LogFn | None = None) -> dict[str, int]:
+                      log: LogFn | None = None,
+                      tokens: list[str] | None = None) -> dict[str, int]:
     """巡检已发帖子的存活率。
 
     **这是本项目唯一拿得到的真实反馈** —— 平台不给点赞/评论数，
     但"帖子还在不在"可以查。它能回答：哪个频道愿意留我们的帖。
+
+    `tokens` 不给就从号池里取（多号时一个频道会换着号问，见 `_probe_feed`）。
     """
     log = log or (lambda _m: None)
     recs = app.store.list_published(limit=limit)
-    log(f"[巡检] {len(recs)} 条已发帖记录")
+    views = list(tokens) if tokens is not None else _account_tokens(app)
+    views = views or [""]
+    log(f"[巡检] {len(recs)} 条已发帖记录"
+        + (f"（{len(views)} 个号换着问）" if len(views) > 1 else ""))
     stat: collections.Counter[str] = collections.Counter()
+    cache: dict[str, tuple[str, str]] = {}
     for i, r in enumerate(recs, 1):
         gid, ch = r["guild_id"], r["channel_id"]
         fid = r.get("feed_id") or ""
@@ -373,33 +443,26 @@ async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
         if not fid:
             stat["(无 feed_id，跳过)"] += 1
             continue
-        alive = True
-        try:
-            await app.client.call("get-feed-detail", {"feed_id": fid, "guild_id": gid})
-            stat["存活"] += 1
-        except QQDriveError as exc:
-            msg = str(exc)
-            if not any(h in msg for h in _DEAD_HINTS):
-                # ★ **没问到答案，就什么结论都不下。**
-                #   不写 `record_survival`：那条帖子的旧结论原样保留。
-                #   写 0 等于替平台宣布"这帖没了"，而这个判断会一路传到
-                #   `retire_dead_targets` 去**永久下架**一个频道（见 _TRANSIENT_HINTS 说明）。
-                stat["查不到(未覆盖)"] += 1
-                # 查不到的比例过半 ⇒ 这轮巡检整体不可信（多半是号被冻/接口在限）。
-                # 继续跑只会把剩下的记录也糟蹋掉，而且要多花几十分钟。
-                if i >= 20 and stat["查不到(未覆盖)"] > i * 0.5:
-                    log(f"   ⛔ 已查 {i} 条，其中 {stat['查不到(未覆盖)']} 条查不到 "
-                        f"（过半）—— 本轮巡检不可信，就此中止，不覆盖已有结论")
-                    log(f"[巡检完成] {dict(stat)}")
-                    return dict(stat)
-                await asyncio.sleep(gap)
-                continue
-            alive = False
-            stat["已删"] += 1
-        app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
-                                  resource_name=name, alive=alive)
-        if i % 10 == 0:
-            log(f"   …{i}/{len(recs)}")
+        status, _tk = await _probe_feed(app, gid, fid, views, cache)
+        if status == "unknown":
+            # ★ **没问到答案，就什么结论都不下。**
+            #   不写 `record_survival`：那条帖子的旧结论原样保留。
+            #   写 0 等于替平台宣布"这帖没了"，而这个判断会一路传到
+            #   `retire_dead_targets` 去**永久下架**一个频道（见 _TRANSIENT_HINTS 说明）。
+            stat["查不到(未覆盖)"] += 1
+            # 查不到的比例过半 ⇒ 这轮巡检整体不可信（多半是号被冻/接口在限）。
+            # 继续跑只会把剩下的记录也糟蹋掉，而且要多花几十分钟。
+            if i >= 20 and stat["查不到(未覆盖)"] > i * 0.5:
+                log(f"   ⛔ 已查 {i} 条，其中 {stat['查不到(未覆盖)']} 条查不到 "
+                    f"（过半）—— 本轮巡检不可信，就此中止，不覆盖已有结论")
+                log(f"[巡检完成] {dict(stat)}")
+                return dict(stat)
+        else:
+            stat["存活" if status == "alive" else "已删"] += 1
+            app.store.record_survival(gid, ch, r["resource_key"], feed_id=fid,
+                                      resource_name=name, alive=(status == "alive"))
+            if i % 10 == 0:
+                log(f"   …{i}/{len(recs)}")
         await asyncio.sleep(gap)
     log(f"[巡检完成] {dict(stat)}")
     return dict(stat)
