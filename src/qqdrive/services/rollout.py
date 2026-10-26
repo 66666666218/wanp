@@ -63,6 +63,14 @@ _DEAD_HINTS = ("已被删除", "不存在", "已被屏蔽", "内容违规", "已
 _TRANSIENT_HINTS = ("请稍后重试", "操作过于频繁", "请求失败", "超时", "timeout",
                     "账号被冻结", "账号被封禁", "网络", "连接")
 
+#: 「这个号进不去这个频道」的特征 —— **结构性**的，与"帖子还在不在"无关。
+#:
+#: ⚠️ 与 `_TRANSIENT_HINTS` 的区别决定了**要不要中止巡检**（2026-10-26）：
+#: 全号被冻结 / 接口在限 ⇒ 这轮数据不可信，该停；
+#: 三个号都不在这个老频道里 ⇒ 只是我们没覆盖到，记「查不到」就够了，天天如此。
+#: 混在一起算，等于只要入群覆盖不够就永远中止 —— 换号修了也白修。
+_PERM_HINTS = ("暂无权限", "无权限", "没有权限", "权限不足")
+
 #: 撞到写限流后的**首次**退避秒数，之后翻倍。
 #:
 #: 实测（2026-10-13 17:00 那轮）：`PUBLISH_GAP_SECONDS=30` 的**固定**间隔已经不够 ——
@@ -374,7 +382,9 @@ def _account_tokens(app: Any) -> list[str]:
 
 async def _probe_feed(app: Any, guild_id: str, feed_id: str, tokens: list[str],
                       cache: dict[str, tuple[str, str]]) -> tuple[str, str]:
-    """查一条帖子的存活 → `(结论, 提问用的 token)`。结论 ∈ `alive/dead/unknown`。
+    """查一条帖子的存活 → `(结论, 提问用的 token)`。
+
+    结论四选一：`alive` / `dead` / `perm`（号没入群，结构性）/ `unknown`（没问到，可疑）。
 
     ⚠️ **必须换着号问**（2026-10-26 修）。`get-feed-detail` 的权限是**按号**判的：
     三个号的入群覆盖并不相同（实测四号 22 / 五号 10 / 六号 10，并集 31），
@@ -385,20 +395,30 @@ async def _probe_feed(app: Any, guild_id: str, feed_id: str, tokens: list[str],
     过半就触发中止 ⇒ **存活率从 2026-10-25 起一直没再更新过**，
     而 `retire_dead_targets` 全靠这张表下架频道。
 
+    ⚠️ **`perm` 与 `unknown` 必须分开**（同一轮修的第二步）。中止闸的原意是
+    "多半是号被冻 / 接口在限，这轮数据不可信"；而"三个号都不在这个老频道里"
+    是**结构性的、每天都在的**，拿它去触发中止，等于只要覆盖率不够就永远中止
+    ⇒ 换号修了也白修（实测 45 条里 23 条是 perm，51% 又踩线）。
+
     `cache` 按**频道**记住本轮结论：`("ok", token)` 表示这个号问得通，
-    后面同一频道的记录直接用它；`("miss", "")` 表示三个号都进不去，
+    后面同一频道的记录直接用它；`("perm"/"unknown", "")` 表示三个号都不行，
     后面同频道的记录不再白试（一次巡检只付一次试错成本）。
+
+    ⚠️ 缓存里第二档存的**就是结论本身**（`perm` / `unknown`），不是 `"miss"` ——
+    写成 `("miss", why)` 的话，命中缓存时要再从第二格还原一次，漏掉就会
+    把"没入群"错算成「已删」（2026-10-26 踩过，11 条全判死）。
     """
     hit = cache.get(guild_id)
     if hit is not None:
         kind, token = hit
         if kind != "ok":
-            return "unknown", ""
+            return kind, ""        # "perm" / "unknown" 原样透传
         order: list[str] = [token]
     else:
         order = list(tokens)
 
     call_as = getattr(app.client, "call_as", None)
+    last = ""                      # 最后一次的错误串，用来区分"没入群"和"没问到"
     for tk in order:
         try:
             if tk and call_as is not None:
@@ -408,14 +428,16 @@ async def _probe_feed(app: Any, guild_id: str, feed_id: str, tokens: list[str],
                 await app.client.call("get-feed-detail",
                                       {"feed_id": feed_id, "guild_id": guild_id})
         except QQDriveError as exc:
-            if any(h in str(exc) for h in _DEAD_HINTS):
+            last = str(exc)
+            if any(h in last for h in _DEAD_HINTS):
                 cache[guild_id] = ("ok", tk)
                 return "dead", tk
             continue          # 没入群 / 被冻结 / 在限 —— 这个号没答上来，换下一个
         cache[guild_id] = ("ok", tk)
         return "alive", tk
-    cache[guild_id] = ("miss", "")
-    return "unknown", ""
+    why = "perm" if any(h in last for h in _PERM_HINTS) else "unknown"
+    cache[guild_id] = (why, "")
+    return why, ""
 
 
 async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
@@ -436,6 +458,7 @@ async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
         + (f"（{len(views)} 个号换着问）" if len(views) > 1 else ""))
     stat: collections.Counter[str] = collections.Counter()
     cache: dict[str, tuple[str, str]] = {}
+    blind = 0          # 「没问到」的条数（口径见下方中止闸，不含"号没入群"）
     for i, r in enumerate(recs, 1):
         gid, ch = r["guild_id"], r["channel_id"]
         fid = r.get("feed_id") or ""
@@ -444,17 +467,21 @@ async def check_alive(app: Any, *, limit: int = 200, gap: float = ALIVE_GAP,
             stat["(无 feed_id，跳过)"] += 1
             continue
         status, _tk = await _probe_feed(app, gid, fid, views, cache)
-        if status == "unknown":
+        if status in ("perm", "unknown"):
             # ★ **没问到答案，就什么结论都不下。**
             #   不写 `record_survival`：那条帖子的旧结论原样保留。
             #   写 0 等于替平台宣布"这帖没了"，而这个判断会一路传到
             #   `retire_dead_targets` 去**永久下架**一个频道（见 _TRANSIENT_HINTS 说明）。
             stat["查不到(未覆盖)"] += 1
-            # 查不到的比例过半 ⇒ 这轮巡检整体不可信（多半是号被冻/接口在限）。
-            # 继续跑只会把剩下的记录也糟蹋掉，而且要多花几十分钟。
-            if i >= 20 and stat["查不到(未覆盖)"] > i * 0.5:
-                log(f"   ⛔ 已查 {i} 条，其中 {stat['查不到(未覆盖)']} 条查不到 "
-                    f"（过半）—— 本轮巡检不可信，就此中止，不覆盖已有结论")
+            if status == "unknown":
+                blind += 1
+            # 中止闸只看 `blind`（号被冻 / 接口在限这类**临时**的没问到）：
+            # "三个号都不在这个老频道里"是结构性的、天天如此，拿它触发中止
+            # 就等于覆盖率不够时巡检永远不干活（2026-10-26 实测 45 条里 23 条
+            # 是 perm，51% 又踩线）。继续跑只会把剩下的也糟蹋掉，且要多花几十分钟。
+            if i >= 20 and blind > i * 0.5:
+                log(f"   ⛔ 已查 {i} 条，其中 {blind} 条问不到（号被冻/接口在限，"
+                    f"过半）—— 本轮巡检不可信，就此中止，不覆盖已有结论")
                 log(f"[巡检完成] {dict(stat)}")
                 return dict(stat)
         else:

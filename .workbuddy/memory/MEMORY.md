@@ -123,3 +123,8 @@
 - ⚠️ Bash 长任务 `print` 块缓冲，被 kill 时全丢（看着"什么都没输出"其实已执行）⇒ 后台跑或 `flush=True`；
   heredoc 脚本会被**执行两次** ⇒ 追加测试后 `grep -c "def test_"` 验一次。
 - ⚠️ `rollout(pan=…)` 只接受单源，多源串抛「未知素材源」⇒ 传 `source=DailyRunner(app)._build_source()`。
+- ⚠️ `--daily --stages` 只认**英文键**（`retire/sync/discover/join/boards/collect/resolve/rollout/alive`）。
+  写中文（如 `--stages 退役`）等于**一步都不跑**，而且 `exit=0`，日志只有一行 `[完成] {…全 0…}`。
+- ⚠️ `get-feed-detail` 的权限是**按号**判的：巡检必须用"在那个频道里的号"问，否则回「当前暂无权限」→
+  被当成「查不到」→ 过半即中止（10-25 起存活率一直没更新过）。`_probe_feed()` 负责换号 + 按频道缓存
+  （`("ok",token)` / `("miss","")`），同频道只付一次试错成本。

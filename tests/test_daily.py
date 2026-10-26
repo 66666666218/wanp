@@ -1456,6 +1456,40 @@ def test_check_alive_reuses_the_account_that_can_see_the_guild(store: Store,
     assert app.client.asked == ["tok-a", "tok-b", "tok-b", "tok-b"], \
         "第一个记录试遍两个号，之后只用问得通的那个"
 
+def test_check_alive_does_not_abort_on_coverage_gaps(store: Store,
+                                                     monkeypatch) -> None:
+    """★ 「三个号都不在这个频道里」是**结构性**的，不该触发「本轮不可信」中止。
+
+    2026-10-26 实测：换号查之后 45 条里仍有 23 条「当前暂无权限」（51%）——
+    那些老频道三个号一个都不在里面。中止闸的原意是"号被冻 / 接口在限"，
+    拿覆盖率去触发它，等于入群覆盖不够时巡检**永远不干活**（换号修了也白修）。
+    """
+    from qqdrive.core.errors import ChannelError
+    from qqdrive.services import rollout as R
+
+    for i in range(30):
+        store.record_publish(f"G{i % 4}", "C", f"k{i}", resource_name=f"资源{i}",
+                             feed_id=f"F{i}")
+
+    class _Client:
+        async def call(self, action, args):
+            raise ChannelError("当前暂无权限")
+
+        async def call_as(self, token, action, args):
+            raise ChannelError("当前暂无权限")
+
+    monkeypatch.setenv("PUBLISH_GAP_SECONDS", "0")
+    app = _FakeApp(store)
+    app.client = _Client()
+    seen: list[str] = []
+
+    stat = _run(R.check_alive(app, gap=0, limit=30, tokens=["tok-a", "tok-b"],
+                              log=seen.append))
+
+    assert stat.get("查不到(未覆盖)") == 30
+    assert stat.get("已删", 0) == 0, "没问到就不许下「已删」的结论"
+    assert not any("不可信" in ln for ln in seen), "★ 覆盖率不够 ≠ 本轮不可信"
+
 def test_paused_round_returns_before_any_call(store: Store, tmp_path, monkeypatch) -> None:
     """停机中 ⇒ 一个接口都别调。当初就是每轮 20 次空撞撞出了加重处罚的风险。"""
     app = _FakeApp(store, client=_FakeClient())
