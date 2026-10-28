@@ -25,12 +25,14 @@ def _load_dotenv(path: Path) -> dict[str, str]:
 
 
 ROOT = Path(__file__).resolve().parent.parent
+#: 数据/配置根目录。桌面版由 Electron 设为用户目录；CLI 默认就是项目根。
+HOME = Path(os.getenv("GZH_HOME", str(ROOT)))
 
 # redian 项目(数据源, 只读)
 REDIAN_ROOT = Path(os.getenv("REDIAN_ROOT", r"D:\code\redian"))
 REDIAN_DB = Path(os.getenv("REDIAN_DB", str(REDIAN_ROOT / "data" / "platform.db")))
 
-_local_env = _load_dotenv(ROOT / ".env")
+_local_env = _load_dotenv(HOME / ".env")
 _redian_env = _load_dotenv(REDIAN_ROOT / ".env")
 
 
@@ -388,8 +390,10 @@ class Settings:
         default_factory=lambda: _get("CROSS_ACCOUNT_DEDUP", "1") == "1")
 
     # ---- 输出 ----
-    output_dir: str = field(default_factory=lambda: str(ROOT / "outputs"))
-    db_path: str = field(default_factory=lambda: _get("GZH_DB", str(ROOT / "data" / "gzhzdfw.db")))
+    output_dir: str = field(default_factory=lambda: _get(
+        "GZH_OUTPUT_DIR", str(HOME / "outputs")))
+    db_path: str = field(default_factory=lambda: _get(
+        "GZH_DB", str(HOME / "data" / "gzhzdfw.db")))
 
     # ---- 内容红线(影视/短剧/文档搬运一律不发, 见 pipeline/filters.py) ----
     block_content: bool = field(

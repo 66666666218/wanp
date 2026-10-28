@@ -1,0 +1,302 @@
+// 公众号二创工作台 · Electron 外壳
+// 职责：启动/守护本地 FastAPI 后端，加载 web/dist，托盘/自启/更新。
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, dialog } = require("electron");
+const { spawn } = require("child_process");
+const path = require("path");
+const fs = require("fs");
+const http = require("http");
+const net = require("net");
+
+app.setName("gzhzdfw-desktop");
+
+let HOME = "";
+let LOG = "";
+let win = null;
+let tray = null;
+let server = null;
+let port = 8787;
+let quitting = false;
+
+const isDev = !app.isPackaged || process.env.GZHZDFW_DEV === "1";
+const iconPath = path.join(__dirname, "build", "icon.png");
+
+function log(msg) {
+  const line = `[${new Date().toISOString()}] ${msg}\n`;
+  try { fs.appendFileSync(LOG, line); } catch (_) { /* ignore */ }
+  console.log(msg);
+}
+
+function ensureHome() {
+  fs.mkdirSync(HOME, { recursive: true });
+  fs.mkdirSync(path.dirname(LOG), { recursive: true });
+  // 数据根目录：开发时是项目目录，打包后是用户目录
+  const home = dataHome();
+  fs.mkdirSync(home, { recursive: true });
+  const envFile = path.join(home, ".env");
+  if (!fs.existsSync(envFile)) {
+    // electron-builder 的 extraResources 会忽略点文件，所以打包时模板叫 env.example；
+    // 开发目录里仍然用 .env.example。
+    const candidates = isDev
+      ? [path.join(__dirname, "..", ".env.example")]
+      : [
+          path.join(process.resourcesPath, "server", "env.example"),
+          path.join(process.resourcesPath, "server", ".env.example"),
+        ];
+    const example = candidates.find((p) => fs.existsSync(p));
+    if (example) {
+      fs.copyFileSync(example, envFile);
+      log("首次启动：已复制 " + example + " → " + envFile);
+    }
+  }
+}
+
+function dataHome() {
+  // 开发时直接用项目目录（沿用现有 data/outputs）；打包后写用户目录
+  return isDev ? path.join(__dirname, "..") : HOME;
+}
+
+function isPortFree(p) {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.once("error", () => resolve(false));
+    s.once("listening", () => s.close(() => resolve(true)));
+    s.listen(p, "127.0.0.1");
+  });
+}
+
+async function pickPort(start) {
+  for (let p = start; p < start + 60; p += 1) {
+    if (await isPortFree(p)) return p;
+  }
+  return start;
+}
+
+function serverSpec() {
+  if (isDev) {
+    return {
+      cmd: process.env.GZHZDFW_PYTHON || "python",
+      args: ["-m", "server.main"],
+      cwd: path.join(__dirname, ".."),
+    };
+  }
+  return {
+    cmd: path.join(process.resourcesPath, "server", "gzhzdfw-server.exe"),
+    args: [],
+    cwd: dataHome(),
+  };
+}
+
+function startServer() {
+  const { cmd, args, cwd } = serverSpec();
+  const env = {
+    ...process.env,
+    GZH_HOME: dataHome(),
+    API_HOST: "127.0.0.1",
+    API_PORT: String(port),
+    PYTHONIOENCODING: "utf-8",
+  };
+  const pw = path.join(process.resourcesPath || "", "ms-playwright");
+  if (!isDev && fs.existsSync(pw)) env.PLAYWRIGHT_BROWSERS_PATH = pw;
+
+  log(`启动后端: ${cmd} ${args.join(" ")} (cwd=${cwd}, port=${port})`);
+  server = spawn(cmd, args, {
+    cwd,
+    env,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  server.stdout.on("data", (d) => log("out: " + String(d).trim()));
+  server.stderr.on("data", (d) => log("err: " + String(d).trim()));
+  server.on("exit", (code, signal) => {
+    log(`后端退出 code=${code} signal=${signal}`);
+    server = null;
+    if (!quitting) {
+      setTimeout(() => {
+        try {
+          startServer();
+          waitHealth().then(() => { if (win) win.reload(); }).catch((e) => log("重启等待失败: " + e));
+        } catch (e) { log("重启失败: " + e); }
+      }, 1500);
+    }
+  });
+}
+
+function waitHealth(timeoutMs = 90000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      const req = http.get(`http://127.0.0.1:${port}/api/health`, (res) => {
+        res.resume();
+        if (res.statusCode === 200) resolve();
+        else retry();
+      });
+      req.on("error", retry);
+    };
+    const retry = () => {
+      if (Date.now() - started > timeoutMs) reject(new Error("后端启动超时"));
+      else setTimeout(tick, 500);
+    };
+    tick();
+  });
+}
+
+function showWin() {
+  if (!win) {
+    createWindow();
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1360,
+    height: 900,
+    minWidth: 1080,
+    minHeight: 680,
+    show: false,
+    backgroundColor: "#f6f7f9",
+    icon: iconPath,
+    title: "公众号二创工作台",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  win.loadURL(`http://127.0.0.1:${port}/`);
+  win.once("ready-to-show", () => win.show());
+  win.on("close", (e) => {
+    if (!quitting) {
+      e.preventDefault();
+      win.hide();
+    }
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    shell.openExternal(url);
+    return { action: "deny" };
+  });
+}
+
+function stopServer() {
+  if (!server) return;
+  const pid = server.pid;
+  server = null;
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true });
+    } else {
+      process.kill(pid);
+    }
+  } catch (e) { log("停止后端失败: " + e); }
+}
+
+async function restartServer() {
+  stopServer();
+  await new Promise((r) => setTimeout(r, 800));
+  startServer();
+  try {
+    await waitHealth();
+    if (win) win.reload();
+  } catch (e) {
+    log("重启后端超时: " + e);
+  }
+}
+
+function createTray() {
+  try {
+    tray = new Tray(nativeImage.createFromPath(iconPath));
+  } catch (e) {
+    log("托盘图标失败: " + e);
+    return;
+  }
+  const autoStart = () => {
+    try { return app.getLoginItemSettings().openAtLogin; } catch (_) { return false; }
+  };
+  const rebuild = () => {
+    const menu = Menu.buildFromTemplate([
+      { label: "打开主界面", click: showWin },
+      { type: "separator" },
+      { label: "重启后端", click: () => restartServer() },
+      { label: "打开数据目录", click: () => shell.openPath(dataHome()) },
+      { label: "打开日志", click: () => shell.openPath(path.dirname(LOG)) },
+      { type: "separator" },
+      {
+        label: "开机自启",
+        type: "checkbox",
+        checked: autoStart(),
+        click: (item) => {
+          try {
+            app.setLoginItemSettings({ openAtLogin: item.checked });
+            rebuild();
+          } catch (e) { log("设置自启失败: " + e); }
+        },
+      },
+      { type: "separator" },
+      {
+        label: "退出",
+        click: () => { quitting = true; app.quit(); },
+      },
+    ]);
+    tray.setToolTip("公众号二创工作台 · 只投草稿，永不群发");
+    tray.setContextMenu(menu);
+    tray.on("double-click", showWin);
+  };
+  rebuild();
+}
+
+function setupUpdater() {
+  if (!app.isPackaged) return;
+  const url = process.env.GZHZDFW_UPDATE_URL;
+  if (!url) return;
+  try {
+    const { autoUpdater } = require("electron-updater");
+    autoUpdater.setFeedURL({ provider: "generic", url });
+    autoUpdater.on("error", (e) => log("更新失败: " + e));
+    autoUpdater.checkForUpdatesAndNotify().catch((e) => log("检查更新失败: " + e));
+  } catch (e) {
+    log("更新模块不可用: " + e);
+  }
+}
+
+async function boot() {
+  HOME = app.getPath("userData");
+  LOG = path.join(HOME, "logs", "desktop.log");
+  ensureHome();
+  log(`桌面端启动 dev=${isDev} home=${HOME}`);
+  port = await pickPort(Number(process.env.GZHZDFW_PORT || 8787));
+  startServer();
+  try {
+    await waitHealth();
+  } catch (e) {
+    dialog.showErrorBox("后端启动失败", `${e}\n\n日志：${LOG}\n可尝试托盘菜单「重启后端」。`);
+  }
+  createWindow();
+  createTray();
+  setupUpdater();
+}
+
+ipcMain.handle("open-data-dir", () => shell.openPath(dataHome()));
+ipcMain.handle("open-logs", () => shell.openPath(path.dirname(LOG)));
+
+const got = app.requestSingleInstanceLock();
+if (!got) {
+  app.quit();
+} else {
+  app.on("second-instance", showWin);
+  app.whenReady().then(boot).catch((e) => {
+    dialog.showErrorBox("启动失败", String(e));
+    app.quit();
+  });
+}
+
+app.on("window-all-closed", () => {
+  // 托盘应用：不退出
+});
+
+app.on("before-quit", () => {
+  quitting = true;
+  stopServer();
+});

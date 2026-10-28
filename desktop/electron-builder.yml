@@ -1,0 +1,44 @@
+appId: com.gzhzdfw.desktop
+productName: 公众号二创工作台
+copyright: Copyright © 2026 zhouwanpeng
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - main.js
+  - preload.js
+  - package.json
+  - build/icon.png
+
+extraResources:
+  - from: dist-server/gzhzdfw-server.exe
+    to: server/gzhzdfw-server.exe
+  - from: ../.env.example
+    to: server/env.example
+  - from: dist-server/ms-playwright
+    to: ms-playwright
+    filter:
+      - "**/*"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  # 本机未开启 Windows 开发者模式时，winCodeSign 包里的 dylib 符号链接
+  # 解压会被系统拒绝。跳过 rcedit/签名即可完成 NSIS 打包；
+  # 正式发行且需要写 exe 元数据/签名时，改回 true 并在有权限的机器上构建。
+  signAndEditExecutable: false
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 公众号二创工作台
+
+artifactName: gzhzdfw-${version}-setup.${ext}

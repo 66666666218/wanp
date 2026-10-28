@@ -1,5 +1,9 @@
 import type {
   AccountsResponse,
+  AuditEntry,
+  AuthStatus,
+  AuthUser,
+  BackupItem,
   Candidate,
   CheckResult,
   ConfigResponse,
@@ -7,6 +11,7 @@ import type {
   DecisionsResponse,
   Job,
   JobsResponse,
+  LicenseStatus,
   MpAccountsResponse,
   MpHealth,
   MpIdentityResponse,
@@ -63,7 +68,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* 非 JSON 响应, 保留默认文案 */
     }
-    if (res.status === 401) detail = "未授权：请在「设置」页填写 API_TOKEN";
+    if (res.status === 401 && detail.startsWith("请求失败")) detail = "登录已失效，请重新登录";
     throw new ApiError(res.status, detail);
   }
   return (await res.json()) as T;
@@ -332,4 +337,109 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ account_id, proxy_id }),
     }),
+
+  // ---------------------------------------------------------------- 授权 / 团队 / 备份
+  license: () => request<LicenseStatus>("/license"),
+
+  activateLicense: (key: string) =>
+    request<{ ok: boolean } & LicenseStatus>("/license/activate", {
+      method: "POST",
+      body: JSON.stringify({ key }),
+    }),
+
+  deactivateLicense: () =>
+    request<{ ok: boolean } & LicenseStatus>("/license", { method: "DELETE" }),
+
+  authStatus: () => request<AuthStatus>("/auth/status"),
+
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; token: string; user: AuthUser }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    }),
+
+  logout: () => request<{ ok: boolean }>("/auth/logout", { method: "POST" }),
+
+  teamUsers: () =>
+    request<{ items: AuthUser[]; roles: { role: string; name: string }[] }>("/team/users"),
+
+  teamAddUser: (body: {
+    username: string;
+    password: string;
+    role: string;
+    display_name?: string;
+    note?: string;
+  }) =>
+    request<{ ok: boolean; user: AuthUser }>("/team/users", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  teamPatchUser: (
+    id: number,
+    body: {
+      role?: string;
+      enabled?: boolean;
+      display_name?: string;
+      password?: string;
+      note?: string;
+    },
+  ) =>
+    request<{ ok: boolean; user: AuthUser }>(`/team/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+
+  teamDeleteUser: (id: number) =>
+    request<{ ok: boolean }>(`/team/users/${id}`, { method: "DELETE" }),
+
+  teamBootstrap: (body: { username: string; password: string; display_name?: string }) =>
+    request<{ ok: boolean; token: string; user: AuthUser }>("/team/bootstrap", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  teamAudit: (limit = 100) =>
+    request<{ items: AuditEntry[] }>(`/team/audit?${q({ limit })}`),
+
+  backups: () =>
+    request<{ items: BackupItem[]; dir: string; keep: number }>("/backups"),
+
+  createBackup: (reason = "manual") =>
+    request<{ ok: boolean; item: BackupItem }>("/backups", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+
+  restoreBackup: (name: string) =>
+    request<{
+      ok: boolean;
+      restored: string[];
+      safety_backup: string;
+      counts: Record<string, number>;
+      note: string;
+    }>(`/backups/${encodeURIComponent(name)}/restore`, {
+      method: "POST",
+      body: JSON.stringify({ confirm: true }),
+    }),
+
+  deleteBackup: (name: string) =>
+    request<{ ok: boolean }>(`/backups/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    }),
+
+  /** 下载备份（带 Bearer，不能直接用 <a href>） */
+  downloadBackup: async (name: string) => {
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`/api/backups/${encodeURIComponent(name)}/download`, { headers });
+    if (!res.ok) throw new ApiError(res.status, "下载失败");
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  },
 };

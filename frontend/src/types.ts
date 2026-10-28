@@ -560,3 +560,62 @@ export interface MpHealth {
   renew: { accounts: number; failed: number };
   safety: string;
 }
+
+export interface LicenseStatus {
+  activated: boolean;
+  valid: boolean;
+  edition: string;
+  edition_name: string;
+  issued_to: string;
+  expires: string;
+  days_left: number | null;
+  machine: string;
+  machine_ok: boolean;
+  limits: { max_accounts: number; max_users: number; team: boolean };
+  enforced: boolean;
+  error: string;
+  summary: string;
+  note?: string;
+}
+
+export interface AuthUser {
+  id: number;
+  username: string;
+  display_name: string;
+  role: "admin" | "operator" | "viewer";
+  role_name: string;
+  enabled: boolean;
+  created_at: number;
+  last_login: number;
+  note: string;
+}
+
+export interface AuthStatus {
+  has_users: boolean;
+  login_required: boolean;
+  api_token_required: boolean;
+  token_ok: boolean;
+  user: AuthUser | null;
+  local: boolean;
+  license: string;
+}
+
+export interface AuditEntry {
+  id: number;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+  ip: string;
+  created_at: number;
+}
+
+export interface BackupItem {
+  name: string;
+  size: number;
+  created_at: number;
+  reason: string;
+  counts: Record<string, number>;
+  files: string[];
+  download_url: string;
+}

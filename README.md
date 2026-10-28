@@ -126,6 +126,58 @@ server/            FastAPI + uvicorn, 全部接口在 /api/*
   等待用 `ping` 而不是 `timeout`（`timeout.exe` 在输出被重定向时直接报错退出）。
 - 起后端别用 `... &`，进程会被 shell 回收；用任务/窗口常驻。
 
+## 桌面版 / 授权 / 团队 / 备份（Phase B-3/B-4）
+
+### 桌面安装包
+
+```powershell
+cd desktop
+npm install
+powershell -ExecutionPolicy Bypass -File .\build-server.ps1
+```
+
+产物：`desktop/release/gzhzdfw-2.0.0-setup.exe`。
+
+- Electron 外壳启动并守护本地 FastAPI；端口被占时自动顺延；
+- 安装后数据在 `%APPDATA%\gzhzdfw-desktop\`（`data/`、`outputs/`、`.env`、`logs/desktop.log`）；
+- 托盘：打开界面 / 重启后端 / 打开数据目录 / 打开日志 / 开机自启 / 退出；
+- 只带 `.env.example`，**不打包开发机的 `.env`**；
+- 首次构建时 PyInstaller onefile 已内置 `web/dist` 与 Playwright 浏览器（仅当前版本需要的 revision）。
+
+> 本机未开 Windows 开发者模式时，electron-builder 解压 `winCodeSign` 里的 dylib 符号链接会被拒绝，
+> 因此 `electron-builder.yml` 设了 `win.signAndEditExecutable: false`。需要签名/写 exe 元数据时，
+> 在开启开发者模式或有管理员权限的机器上改回 `true`。
+
+### 离线授权
+
+- Ed25519 签名，机器码绑定，默认**不联网**校验；
+- 授权只限制能力上限（公众号数/团队席位），不是安全边界；
+- 默认 `LICENSE_ENFORCE=0`（只提示），发行版可设 `1` 硬拦截；
+- 发行方签发：
+
+```bash
+python tools/make_license.py --to "张三" --edition personal --machine PC-XXXXX
+python tools/make_license.py --to "工作室" --edition team --expires 2027-12-31
+```
+
+私钥默认在 `D:\code\gzhzdfw-secrets\license_private.pem`，**永不入库**；
+公钥内嵌在 `core/licensing.py`，换密钥对需同步更新。
+
+### 团队版
+
+- 页面上创建首个管理员 → 之后所有 `/api/*` 需要登录；
+- 角色：`admin` 全部 / `operator` 业务写 / `viewer` 只读（非 GET 403）；
+- 密码 PBKDF2-SHA256（260k 轮），令牌 30 天且只存 SHA-256；
+- 审计记录登录、授权、备份、成员变更等动作；
+- 首个管理员只能从本机回环创建，防止公网抢注。
+
+### 备份 / 恢复
+
+- `GET/POST /api/backups`、`POST /api/backups/{name}/restore`、`DELETE`、下载；
+- 用 SQLite 在线备份 API，快照一致；包内只有 `data/*.db + manifest.json`，
+  **不含 `.env` 与 Cookie 加密密钥**；
+- 恢复前自动做 `pre-restore` 备份，可回退；恢复后无需重启。
+
 ## 链路
 
 ```

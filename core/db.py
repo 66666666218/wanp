@@ -187,6 +187,42 @@ CREATE TABLE IF NOT EXISTS mp_proxies (
     created_at  REAL
 );
 CREATE INDEX IF NOT EXISTS ix_mp_proxy_status ON mp_proxies(status, enabled);
+
+-- 团队版：本地账号与登录会话（不接外部 IdP，装在哪台机器就只服务哪台）
+CREATE TABLE IF NOT EXISTS team_users (
+    id           INTEGER PRIMARY KEY,
+    username     TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name TEXT DEFAULT '',
+    role         TEXT NOT NULL DEFAULT 'operator',   -- admin / operator / viewer
+    password_hash TEXT NOT NULL,
+    enabled      INTEGER DEFAULT 1,
+    created_at   REAL,
+    last_login   REAL,
+    note         TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS team_sessions (
+    id          INTEGER PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    token_hash  TEXT NOT NULL UNIQUE,               -- 只存令牌哈希，不存明文
+    created_at  REAL,
+    expires_at  REAL,
+    last_seen   REAL,
+    ip          TEXT DEFAULT '',
+    ua          TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_ts_user ON team_sessions(user_id, expires_at);
+
+-- 审计：谁在什么时候动了什么（续期/投放/代理/账号/团队成员）
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    actor       TEXT DEFAULT '',
+    action      TEXT NOT NULL,
+    target      TEXT DEFAULT '',
+    detail      TEXT DEFAULT '',
+    ip          TEXT DEFAULT '',
+    created_at  REAL
+);
+CREATE INDEX IF NOT EXISTS ix_audit_time ON audit_log(created_at);
 """
 
 

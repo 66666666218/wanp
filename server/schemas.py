@@ -126,3 +126,43 @@ class MpProxyAssignIn(BaseModel):
 class MpSwitchIn(BaseModel):
     account_id: int
     force: bool = True
+
+
+# ---------------------------------------------------------------- 授权 / 团队 / 备份
+class LicenseActivateIn(BaseModel):
+    key: str = Field(..., min_length=20, description="发行方签发的授权码")
+
+
+class TeamLoginIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: str = Field(..., min_length=1, max_length=200)
+
+
+class TeamBootstrapIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: str = Field(..., min_length=8, max_length=200)
+    display_name: str = ""
+
+
+class TeamUserIn(BaseModel):
+    username: str = Field(..., min_length=2, max_length=32)
+    password: str = Field(..., min_length=8, max_length=200)
+    role: str = Field("operator", description="admin / operator / viewer")
+    display_name: str = ""
+    note: str = ""
+
+
+class TeamUserPatchIn(BaseModel):
+    role: str | None = None
+    enabled: bool | None = None
+    display_name: str | None = None
+    password: str | None = Field(None, min_length=8, max_length=200)
+    note: str | None = None
+
+
+class BackupCreateIn(BaseModel):
+    reason: str = Field("manual", max_length=40)
+
+
+class BackupRestoreIn(BaseModel):
+    confirm: bool = Field(False, description="必须显式 true，防止误触")

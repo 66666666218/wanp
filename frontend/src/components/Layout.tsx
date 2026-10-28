@@ -4,6 +4,7 @@ import { Icon } from "./ui";
 import JobDock from "./JobDock";
 import { useJob } from "../hooks/useJobs";
 import { useAccount } from "../hooks/useAccount";
+import { useAuth } from "../auth";
 
 const NAV = [
   { to: "/", label: "概览", icon: "dashboard", title: "概览" },
@@ -15,6 +16,8 @@ const NAV = [
   { to: "/tasks", label: "成稿管理", icon: "tasks", title: "成稿 / 投草稿箱" },
   { to: "/nurture", label: "养号稿", icon: "nurture", title: "原创养号稿（不带任何链接）" },
   { to: "/onboarding", label: "首次引导", icon: "onboard", title: "从代理到 permit=1" },
+  { to: "/team", label: "团队与授权", icon: "team", title: "授权、成员与审计" },
+  { to: "/backups", label: "备份恢复", icon: "backup", title: "数据库备份与恢复" },
   { to: "/settings", label: "设置自检", icon: "settings", title: "配置与连通性" },
 ];
 
@@ -57,8 +60,10 @@ function AccountSwitch() {
 export default function Layout({ children }: { children: ReactNode }) {
   const loc = useLocation();
   const { running } = useJob();
+  const { status, logout } = useAuth();
   const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
   const isMp = loc.pathname.startsWith("/mp") || loc.pathname === "/onboarding";
+  const isSystem = loc.pathname.startsWith("/team") || loc.pathname.startsWith("/backups");
 
   return (
     <div className="shell">
@@ -90,9 +95,20 @@ export default function Layout({ children }: { children: ReactNode }) {
         <header className="topbar">
           <h1>{current?.title || "工作台"}</h1>
           <span className="spacer" />
-          {isMp ? <span className="tag plain">mp 登录态 · 本地 DB</span> : <AccountSwitch />}
+          {isSystem ? <span className="tag plain">系统 · 本地</span>
+            : isMp ? <span className="tag plain">mp 登录态 · 本地 DB</span> : <AccountSwitch />}
           {running && <span className="tag info">任务进行中</span>}
-          <span className="tag plain">本地 · 免登录</span>
+          {status?.user ? (
+            <span className="row tight" style={{ gap: 6 }}>
+              <span className="tag ok">{status.user.display_name || status.user.username}</span>
+              <span className="tag plain">{status.user.role_name}</span>
+              <button className="btn ghost sm" onClick={() => logout()}>退出</button>
+            </span>
+          ) : status?.token_ok ? (
+            <span className="tag plain">API_TOKEN</span>
+          ) : (
+            <span className="tag plain">本地 · 免登录</span>
+          )}
         </header>
         <div className="content">{children}</div>
       </div>

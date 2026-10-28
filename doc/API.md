@@ -3,8 +3,13 @@
 > 基址：`http://<API_HOST>:<API_PORT>/api`（默认 `127.0.0.1:8787`）
 > 交互式文档（自动生成，字段最全）：`/api/docs`
 >
-> **鉴权**：`.env` 里 `API_TOKEN` 为空时本机免登录；设置后所有 `/api` 请求必须带
-> `Authorization: Bearer <token>`。
+> **鉴权**：按以下顺序判定
+> 1. 没有设置 `API_TOKEN` 且数据库里还没有团队账号 = 本机自用，全部放行；
+> 2. 请求头带 `Authorization: Bearer <API_TOKEN>` 且与 `.env` 一致 = 放行；
+> 3. 团队账号的会话令牌有效 = 放行（`viewer` 只读，非 GET 返回 403）；
+> 4. 否则当 `API_TOKEN` 已设置或已有团队账号时，返回 401。
+>
+> `/health`、`/docs`、`/auth/status`、`/auth/login`、`/team/bootstrap` 永远放行。
 >
 > **错误格式**：业务错误统一返回 `{"detail": "人话错误原因"}`，HTTP 状态码 4xx/5xx。
 
@@ -43,6 +48,41 @@
 | 探测账号 | GET | `/accounts/probe` | 只读验证凭证 |
 | 任务列表 | GET | `/jobs` | 后台任务状态 |
 | 任务详情 | GET | `/jobs/{job_id}` | 进度与结果 |
+| mp 账号列表 | GET | `/mp/accounts` | 登录态、身份、最近续期 |
+| 启用/停用 mp 账号 | POST | `/mp/accounts/{aid}/enable` | body: `{"enabled": true, "note": ""}` |
+| 删除 mp 账号 | DELETE | `/mp/accounts/{aid}` | 只删登录态 |
+| 导入 Cookie | POST | `/mp/import` | 同步验证并续期 |
+| 扫码登录 | POST | `/mp/login` | 长任务，返回 `job_id` |
+| 扫码任务状态 | GET | `/mp/jobs/{job_id}` | 状态/日志/结果 |
+| 扫码二维码 | GET | `/mp/jobs/{job_id}/qr` | PNG |
+| 身份体检 | GET | `/mp/identity` | UA/指纹/代理/屏幕 |
+| 刷新指纹 | POST | `/mp/refresh-profile` | 需重新登录 |
+| 手动续期 switch | POST | `/mp/renew/switch` | 默认不 switch，手动触发 |
+| 续期报告 | GET | `/mp/renew/report` | 成功率/寿命/原因 |
+| 代理列表 | GET | `/mp/proxies` | 掩码显示 |
+| 新增代理 | POST | `/mp/proxies` | 手动填写 |
+| 删除代理 | DELETE | `/mp/proxies/{pid}` | |
+| 代理体检 | POST | `/mp/proxies/check` | 空 ids = 全部 |
+| 绑定代理 | POST | `/mp/proxies/assign` | 号固定出口 |
+| mp 健康 | GET | `/mp/health` | 账号/代理/续期 + Playwright driver/浏览器检查 |
+| 授权状态 | GET | `/license` | 版本/机器码/额度 |
+| 激活授权 | POST | `/license/activate` | body: `{"key": "..."}` |
+| 注销授权 | DELETE | `/license` | 回到试用额度 |
+| 登录状态 | GET | `/auth/status` | 公开；前端登录门用 |
+| 团队登录 | POST | `/auth/login` | 用户名密码换会话令牌 |
+| 退出登录 | POST | `/auth/logout` | 失效当前令牌 |
+| 当前用户 | GET | `/auth/me` | |
+| 初始化管理员 | POST | `/team/bootstrap` | 仅本机且未初始化 |
+| 成员列表 | GET | `/team/users` | admin |
+| 添加成员 | POST | `/team/users` | admin |
+| 修改成员 | PATCH | `/team/users/{id}` | 角色/启停/改密 |
+| 删除成员 | DELETE | `/team/users/{id}` | admin |
+| 审计日志 | GET | `/team/audit` | admin；`?limit=&action=` |
+| 备份列表 | GET | `/backups` | |
+| 创建备份 | POST | `/backups` | body: `{"reason": "manual"}` |
+| 恢复备份 | POST | `/backups/{name}/restore` | 必须 `confirm=true` |
+| 删除备份 | DELETE | `/backups/{name}` | |
+| 下载备份 | GET | `/backups/{name}/download` | zip |
 
 ---
 
@@ -205,6 +245,217 @@
 
 - `ids` 为空时按候选顺序取 `limit` 篇。
 - `mode`：`auto`（≥800 字改写 / <800 字扩写）/ `rewrite` / `expand`。
+
+---
+
+## mp 账号 / 续期 / 代理
+
+### POST `/mp/import` — 导入 Cookie（同步）
+
+```json
+{
+  "cookie": "slave_sid=...; slave_user=...; bizuin=...",
+  "name": "顺心漫笔",
+  "group": "组A",
+  "ua": "",
+  "proxy": "socks5://user:pass@1.2.3.4:1080",
+  "dry_run": false,
+  "require_permit": true
+}
+```
+
+```json
+{
+  "ok": true,
+  "account": {"id": 3, "name": "顺心漫笔", "has_fingerprint": true, "proxy": "socks5://***@1.2.3.4:1080"},
+  "permit": true,
+  "write_ok": true,
+  "require_permit_ok": true,
+  "reason": "ok",
+  "message": "permit=1 · 写可用"
+}
+```
+
+- `dry_run=true` 只验证不落库。
+- Cookie 等同账号控制权：接口**不回显** Cookie，日志脱敏。
+
+### POST `/mp/login` — 扫码登录（异步任务）
+
+```json
+{
+  "account_id": 0,
+  "name": "",
+  "group": "组A",
+  "ua": "",
+  "proxy": "",
+  "timeout": 300,
+  "require_permit": true
+}
+```
+
+```json
+{"job_id": "mp-7f3c2a", "state": "waiting_scan"}
+```
+
+轮询 `GET /mp/jobs/{job_id}`；二维码图片 `GET /mp/jobs/{job_id}/qr`。
+任务状态：`queued / running / waiting_scan / done / error`。
+
+### GET `/mp/accounts` — 账号与续期概览
+
+```json
+{
+  "items": [{
+    "id": 3, "name": "顺心漫笔", "nickname": "顺心漫笔", "enabled": true,
+    "has_fingerprint": true, "proxy": "socks5://***@1.2.3.4:1080",
+    "proxy_group": "组A", "profile": {"viewport": "1920x1080", "hardware_concurrency": 8},
+    "last": {"ret": 0, "reason": "ok", "days_left": 2.1, "created_at": 1793200000.0},
+    "next_action": "2.1 天后自动续期", "consecutive_fail": 0
+  }],
+  "count": 1
+}
+```
+
+### POST `/mp/renew/switch` — 手动续期（会切换会话）
+
+```json
+{"account_id": 3, "force": true}
+```
+
+```json
+{
+  "ok": true, "reason": "ok", "text": "续期成功", "permit": true,
+  "write_ok": true, "switched": true, "ret": 0, "notes": []
+}
+```
+
+> 默认续期流程**不 switch**（保留写会话）；只有手动调用或 `force` 才切换。
+
+### POST `/mp/proxies` — 手动添加代理
+
+```json
+{"label": "组A-01", "url": "socks5://user:pass@1.2.3.4:1080", "group": "组A", "note": ""}
+```
+
+```json
+{"ok": true, "id": 5}
+```
+
+> 代理 URL 在列表/界面一律掩码；仅写库与出站连接时使用明文。
+
+---
+
+## 授权 / 团队 / 备份
+
+### GET `/license` — 授权状态
+
+```json
+{
+  "activated": true, "valid": true, "edition": "personal", "edition_name": "个人版",
+  "issued_to": "张三", "expires": "", "days_left": null,
+  "machine": "UMD6Y-JUKYZ-LA55V-N", "machine_ok": true,
+  "limits": {"max_accounts": 10, "max_users": 1, "team": false},
+  "enforced": false, "error": "", "summary": "个人版 · 永久"
+}
+```
+
+### POST `/license/activate` — 激活
+
+```json
+{"key": "<payload>.<signature>"}
+```
+
+- Ed25519 离线验签；`machine` 不为 `*` 时必须与本机机器码一致。
+- 授权只限制账号/团队席位；`LICENSE_ENFORCE=1` 才硬拦截，默认只提示。
+
+### POST `/auth/login` — 团队登录
+
+```json
+{"username": "admin", "password": "********"}
+```
+
+```json
+{
+  "ok": true,
+  "token": "wmIJoYJFx3PzXvV_5LIf-ISdMkqRoUb7_3xHVuJVfdA",
+  "user": {"id": 1, "username": "admin", "role": "admin", "role_name": "管理员"}
+}
+```
+
+- 令牌 30 天有效，服务端只存 SHA-256；密码 PBKDF2-SHA256。
+- 连续 5 次失败锁定 10 分钟（按 IP + 用户名）。
+
+### POST `/team/bootstrap` — 创建首个管理员
+
+```json
+{"username": "admin", "password": "至少8位", "display_name": "管理员"}
+```
+
+响应同 `/auth/login`。仅在**没有任何团队账号**且请求来自本机回环时允许。
+
+### POST `/team/users` — 添加成员（admin）
+
+```json
+{"username": "op1", "password": "至少8位", "role": "operator", "display_name": "运营一号"}
+```
+
+```json
+{"ok": true, "user": {"id": 2, "username": "op1", "role": "operator", "enabled": true}}
+```
+
+角色：`admin`（全部）/ `operator`（业务写）/ `viewer`（只读）。
+
+### GET `/team/audit` — 审计日志（admin）
+
+```json
+{
+  "items": [{
+    "id": 12, "actor": "admin", "action": "backup.create",
+    "target": "gzhzdfw-backup-20261029-001556-manual.zip", "detail": "",
+    "ip": "127.0.0.1", "created_at": 1793204156.75
+  }]
+}
+```
+
+### POST `/backups` — 创建备份
+
+```json
+{"reason": "manual"}
+```
+
+```json
+{
+  "ok": true,
+  "item": {
+    "name": "gzhzdfw-backup-20261029-001556-manual.zip",
+    "size": 5011, "created_at": 1793204156.75, "reason": "manual",
+    "counts": {"accounts": 3, "mp_accounts": 2, "rewrite_tasks": 120},
+    "files": ["gzhzdfw.db"],
+    "download_url": "/api/backups/gzhzdfw-backup-20261029-001556-manual.zip/download"
+  }
+}
+```
+
+- 备份包只含 `data/gzhzdfw.db`、`data/memory.db` 与 `manifest.json`；
+  **不含** `.env` 与 Cookie 加密密钥。
+- 目录：`%GZH_HOME%/backups`，自动清理最近 20 份之外的本项目自动备份。
+
+### POST `/backups/{name}/restore` — 恢复（必须确认）
+
+```json
+{"confirm": true}
+```
+
+```json
+{
+  "ok": true,
+  "restored": ["gzhzdfw.db"],
+  "safety_backup": "gzhzdfw-backup-20261029-002001-pre-restore.zip",
+  "counts": {"accounts": 3, "mp_accounts": 2},
+  "note": "当前连接不需要重启；刷新页面即可看到恢复后的数据。"
+}
+```
+
+> 恢复前自动创建 `pre-restore` 备份；恢复后正在执行的洗稿/续期任务建议先等结束。
 
 ---
 

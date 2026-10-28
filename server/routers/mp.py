@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from config.settings import settings
-from core import db
+from core import db, licensing
 from publishers import mp_renew, mp_session, mp_store
 from publishers.mp_session import MPLoginError
 from server import mp_jobs
@@ -208,6 +209,8 @@ def import_cookie(body: MpImportIn) -> dict:
         return {"ok": True, "dry_run": True, "account": _account_view(acct),
                 "permit": "permit=1" in desc, "message": desc}
 
+    if old is None:
+        licensing.check_account_slot(len(mp_store.list_all()))
     mp_store.save(acct)
     mp_renew.clear_retry(acct)
     res = mp_renew.renew(acct)
@@ -260,6 +263,9 @@ def login(body: MpLoginIn) -> dict:
             new.name = same.name or new.name
             new.nickname = new.nickname or same.nickname
             job.log(f"⚠ 扫到「{same.label}」，已保存到该号，不覆盖目标号")
+        # 新号才占授权席位；重登已有号不占
+        if not new.id and mp_store.by_bizuin(new.bizuin) is None:
+            licensing.check_account_slot(len(mp_store.list_all()))
         aid = mp_store.save(new)
         mp_renew.clear_retry(new)
         res = mp_renew.renew(new)
@@ -499,5 +505,42 @@ def mp_health() -> dict:
             "failed": sum(1 for x in latest.values()
                           if (x.get("last") or {}).get("ok") == 0),
         },
+        "browser": _browser_health(),
         "safety": "只建草稿，永不群发/发布",
+    }
+
+
+def _browser_health() -> dict:
+    """扫码/续期依赖 Playwright 的 Node driver + Chromium。
+
+    打包后这两个都可能丢（PyInstaller 只收 Python 模块、浏览器没复制），
+    所以把它暴露到健康检查里，出问题一眼能看出来。
+    """
+    driver_ok = False
+    driver = ""
+    try:
+        from playwright._impl._driver import compute_driver_executable
+
+        exe = compute_driver_executable()
+        node = exe[0] if isinstance(exe, (tuple, list)) else exe
+        driver = str(node)
+        driver_ok = Path(driver).exists()
+    except Exception as exc:  # noqa: BLE001
+        driver = f"{type(exc).__name__}: {exc}"
+
+    root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(
+        Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "ms-playwright"
+    )
+    browsers: list[str] = []
+    try:
+        p = Path(root)
+        if p.is_dir():
+            browsers = sorted(x.name for x in p.iterdir() if x.is_dir())
+    except OSError:
+        pass
+    return {
+        "driver_ok": driver_ok,
+        "driver": driver,
+        "browsers_path": root,
+        "browsers": browsers,
     }

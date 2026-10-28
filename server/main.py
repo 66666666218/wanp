@@ -29,21 +29,29 @@ from config.settings import settings
 from core.log import setup as log_setup
 from server.routers import (
     accounts,
+    backup,
     candidates,
     decisions,
     jobs as jobs_router,
+    license as license_router,
     mp,
     nurture,
     rewrite,
     system,
     tasks,
+    team,
 )
 
-ROOT = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    # onefile 解包目录：web/dist 通过 --add-data 放在这里
+    ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+else:
+    ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "web" / "dist"
 
 # 放行的路径: 健康检查与接口文档不需要 token
-_OPEN_PATHS = ("/api/health", "/api/docs", "/api/openapi.json", "/api/redoc")
+_OPEN_PATHS = ("/api/health", "/api/docs", "/api/openapi.json", "/api/redoc",
+               "/api/auth/login", "/api/auth/status", "/api/team/bootstrap")
 
 _NOT_BUILT = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>前端还没构建</title><style>
@@ -81,19 +89,45 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def _guard(request: Request, call_next):
-        """可选 Bearer 鉴权。api_token 为空时完全放行(本机自用)。
+        """鉴权：API_TOKEN 或团队会话令牌，二者满足其一即可。
 
-        上线只要在 .env 里设 API_TOKEN 就生效, 不需要改代码。
+        - 没设 API_TOKEN 且还没有团队账号 = 本机自用，全部放行；
+        - 设了 API_TOKEN = 只认这个固定令牌（适合服务器部署）；
+        - 有团队账号 = 必须登录，viewer 只读；
+        - 登录/状态/健康检查/文档永远放行。
         """
         path = request.url.path
-        if settings.api_token and path.startswith("/api") and path not in _OPEN_PATHS:
-            if request.headers.get("authorization", "") != f"Bearer {settings.api_token}":
-                return JSONResponse({"detail": "未授权: 需要 Authorization: Bearer <API_TOKEN>"},
-                                    status_code=401)
+        if not path.startswith("/api") or path in _OPEN_PATHS:
+            return await call_next(request)
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        from core import team
+
+        token = ""
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+
+        if settings.api_token and token and token == settings.api_token:
+            return await call_next(request)
+
+        user = team.user_by_token(token) if token else None
+        if user:
+            request.state.user = user
+            if user.role == "viewer" and request.method not in ("GET", "HEAD") \
+                    and path != "/api/auth/logout":
+                return JSONResponse({"detail": "只读账号不能修改数据"}, status_code=403)
+            return await call_next(request)
+
+        if settings.api_token or team.count_users() > 0:
+            detail = ("未授权：需要 Authorization: Bearer <API_TOKEN>"
+                      if settings.api_token else "请先登录")
+            return JSONResponse({"detail": detail}, status_code=401)
         return await call_next(request)
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
-                tasks, jobs_router, mp):
+                tasks, jobs_router, mp, license_router, team, backup):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)
@@ -132,7 +166,11 @@ def main() -> int:
     print(f"\n  后端: http://{host}:{port}   接口文档: /api/docs")
     print(f"  鉴权: {'已开启(Bearer)' if settings.api_token else '关闭(本机自用)'}")
     print(f"  前端: {'已构建 web/dist' if (DIST / 'index.html').exists() else '未构建, 先跑 npm run build'}\n")
-    uvicorn.run("server.main:app", host=host, port=port, reload=dev, log_level="info")
+    if getattr(sys, "frozen", False):
+        # PyInstaller onefile 里入口脚本是 __main__，用字符串导入会找不到 server.main
+        uvicorn.run(app, host=host, port=port, log_level="info")
+    else:
+        uvicorn.run("server.main:app", host=host, port=port, reload=dev, log_level="info")
     return 0
 
 

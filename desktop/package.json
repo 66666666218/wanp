@@ -1,0 +1,23 @@
+{
+  "name": "gzhzdfw-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "公众号二创工作台 · 桌面端（账号续期 + 内容生产 + 草稿投放）",
+  "main": "main.js",
+  "author": "zhouwanpeng",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "dev": "cross-env GZHZDFW_DEV=1 electron .",
+    "build:server": "powershell -ExecutionPolicy Bypass -File ./build-server.ps1",
+    "dist": "npm run build:server && electron-builder"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "electron": "^31.7.7",
+    "electron-builder": "^24.13.3"
+  }
+}
