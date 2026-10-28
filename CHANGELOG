@@ -1,5 +1,16 @@
 # 变更日志
 
+- [2026-10-28 13:01] FEAT: 面向"只允许扫一次/只给一次 cookie"的接入闭环——`mplogin --require-permit`、`mpimport --require-permit` 会在登录/导入后立即验证 permit，permit=0 返回码 2 不假装成功；新增 `mpadopt [--apply]`，一次 permit=1 登录后把该上下文可见的多个公众号逐个 switch 并分别落库（实验，每个都复查 cookie） (Files: main.py, publishers/mp_renew.py, tests/test_mp_renew.py, tests/test_cli.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 13:01] FIX: 修正 `mplogin` 里"每 4h 保活即可长期免扫码"的过时文案；改为如实说明服务端会话按登录时间到期（54h~97h），一次扫码必须拿 permit=1 才能无人值守续期 (Files: main.py)
+- [2026-10-28 13:01] FIX: `mplogin` 未把目标昵称传给浏览器选号——自动点选只存在于 `mpkeepalive`，手工登录更容易落到列表第一项；现在按 `--account` 的昵称点选 (Files: main.py)
+- [2026-10-28 13:01] TEST: 新增 4 条可见账号解析/接管测试；全量 833 passed / 1 skipped
+
+- [2026-10-28 12:57] FEAT: 续期系统 v2 底座——新增 `renew_attempts` 流水表（每次 probe/switch/扫码记录成功、permit、ret、登录时间、剩余寿命、耗时），新增 `mprenew-report` 复盘命令（成功率/观测寿命/每个号下一步） (Files: core/db.py, publishers/mp_renew.py, main.py, tests/test_mp_renew.py, tests/test_cli.py, tests/conftest.py)
+- [2026-10-28 12:57] FIX: 会话寿命按**观测值**而不是固定 4 天——号 4/5 实测 97h、号 6 实测 54h；新增 `MP_SESSION_FLOOR_DAYS`（默认 2.25 天），有 ≥2 个死亡样本后自动改用实测最短寿命。按 4 天算会在号 6 死后 18 小时才弹码 (Files: config/settings.py, .env.example, publishers/mp_renew.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 12:57] FIX: 扫码登录多账号选错号——`scan_login_browser` 以前看到 `token=` 就 break，账号选择页也带 token，导致没点目标号就落到列表第一项（实测扫成 3713663548/3322059370 小程序）。现在只在进入 home 时结束，并按昵称点选、4s 未跳转自动重试 (Files: publishers/mp_session.py)
+- [2026-10-28 12:57] CHORE: 实测数据入库——号 1/2 登录 10-26 13:20，当前 47.6h；按 2.25 天保守寿命只剩约 0.3 天，需在 10-30 13:20 前重扫或换 permit=1 cookie。号 4/5（97h）/号 6（54h）已失效
+- [2026-10-28 12:57] TEST: 新增 5 条续期流水/寿命估算测试；全量 828 passed / 1 skipped
+
 - [2026-10-28 12:46] FIX: 封面配错根因修复——封面在**出稿时落库 `cover_url`**，CLI/网页/调度/批量投统一复用，不再从成品 HTML 反解首图；移除三种乱配来源：正文首图（关注横幅/二维码）、跨类目借封面（`COVER_BORROW_CATEGORY` 默认 0）、同号草稿箱任意封面（改为按标题生成）。`dispatch._cover_url` 改用可用的 `uploadimg2cdn`（旧 `uploadimg2img` 已 404，导致本地封面全部传不上去才去借错图） (Files: core/db.py, pipeline/runner.py, pipeline/cover_pick.py, pipeline/image_pick.py, pipeline/scheduler.py, pipeline/nurture.py, publishers/dispatch.py, publishers/mp_draft.py, main.py, web/app.py, server/routers/tasks.py, config/settings.py, .env.example, README.md, doc/决策索引-完整版.md, tests/test_dispatch.py, tests/test_cover_pick.py)
 - [2026-10-28 12:46] FIX: 修复号 1（只想安稳睡个觉）5 篇配错封面的草稿并复查生效：100000206 Win11（原为「因设计·而美丽」关注横幅）、100000188 24小时动态壁纸（同横幅）、100000195 高性价比人生指南（原为夸克二维码截图）、100000192 27考研大纲（原为武大教材截图；该篇成稿标题本身已跑偏，建议人工复核）、100000063 手机灰度模式（原为汽水音乐封面） (Runtime: mp 草稿箱)
 - [2026-10-28 12:46] CHORE: 排查确认号 4/5/6（顺心漫笔/顺心鮟鱇/有梦的男孩）写会话已失效（ret=200003），草稿箱列表也读不到；待重新扫码后按同一口径核查并修复其历史封面

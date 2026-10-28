@@ -81,6 +81,71 @@ def test_acct_info_reads_permit_username_and_login_age(acct, monkeypatch):
     assert 29 < info.last_login_age_h < 31
 
 
+def test_acct_info_parses_all_visible_accounts(acct, monkeypatch):
+    """一次登录能看到几个公众号，决定"只扫一次"最多能接管几个号。"""
+    body = _list_body(permit=True, last_login_ts=time.time())
+    body["biz_list"]["list"].append({
+        "bizuin": 222, "username": "gh_def", "nickname": "二号",
+        "is_admin": 0, "last_login_time": int(time.time()) - 3600,
+    })
+    s = FakeSession(list_data=body)
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    info = mp_renew.acct_info(acct, token="tok")
+    assert len(info.accounts) == 2
+    assert info.accounts[1]["username"] == "gh_def"
+    assert info.accounts[1]["bizuin"] == "222"
+
+
+def test_adopt_visible_accounts_dry_run(acct, monkeypatch):
+    body = _list_body(permit=True, last_login_ts=time.time())
+    body["biz_list"]["list"].append({
+        "bizuin": 222, "username": "gh_def", "nickname": "二号",
+        "is_admin": 0, "last_login_time": int(time.time()),
+    })
+    s = FakeSession(list_data=body)
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    ok, rows, err = mp_renew.adopt_visible_accounts(acct, dry_run=True)
+    assert ok and not err
+    assert len(rows) == 2 and all(r.ok for r in rows)
+    assert s.posts == []                     # dry-run 不许 switch
+
+
+def test_adopt_visible_accounts_requires_permit(acct, monkeypatch):
+    s = FakeSession(list_data=_list_body(permit=False))
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    ok, rows, err = mp_renew.adopt_visible_accounts(acct, dry_run=True)
+    assert ok is False and not rows
+    assert "permit=0" in err
+
+
+def test_adopt_visible_accounts_apply_saves_each(acct, monkeypatch):
+    info = mp_renew.AcctInfo(ret=0, permit=True, username="gh_abc",
+                             accounts=[
+                                 {"username": "gh_abc", "nickname": "一号",
+                                  "bizuin": "111", "is_admin": True,
+                                  "last_login_ts": time.time()},
+                                 {"username": "gh_def", "nickname": "二号",
+                                  "bizuin": "222", "is_admin": False,
+                                  "last_login_ts": time.time()},
+                             ])
+    calls = {"n": 0}
+
+    def fake_info(a, **k):
+        calls["n"] += 1
+        return info if calls["n"] == 1 else mp_renew.AcctInfo(ret=0, permit=True)
+
+    saved: list = []
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: FakeSession())
+    monkeypatch.setattr(mp_renew, "acct_info", fake_info)
+    monkeypatch.setattr(mp_renew, "_post_switch", lambda *a, **k: (0, "ok"))
+    monkeypatch.setattr(mp_renew.mp_store, "by_bizuin", lambda b: None)
+    monkeypatch.setattr(mp_renew.mp_store, "save",
+                        lambda a: saved.append(a) or len(saved))
+    ok, rows, err = mp_renew.adopt_visible_accounts(acct, dry_run=False)
+    assert ok and len(saved) == 2 and all(r.ok for r in rows)
+    assert {x.bizuin for x in saved} == {"111", "222"}
+
+
 def test_acct_info_permit_zero(acct, monkeypatch):
     s = FakeSession(list_data=_list_body(permit=False))
     monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
@@ -256,11 +321,83 @@ def test_login_days_left_uses_server_login_time_not_cookie_expiry(acct, monkeypa
     s = FakeSession(list_data=_list_body(permit=False,
                                          last_login_ts=time.time() - 80 * 3600))
     monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    # 这个用例只验证“按服务端登录时间算”，把寿命固定成理论上限 4 天。
+    monkeypatch.setattr(mp_renew, "learned_session_days", lambda *a, **k: 4.0)
     res = mp_renew.renew(acct)
     assert res.ok
     assert res.days_left == 4.0                 # 客户端 jar 的 Expires
     assert res.login_days_left < 1.0            # 服务端真实剩余（4 天 - 80h）
     assert res.login_days_left > 0.5
+    assert res.theory_days_left == pytest.approx(res.login_days_left, abs=1e-3)
+
+
+def test_learned_session_days_uses_floor_without_samples(monkeypatch):
+    """没有死亡样本时按观测下限（2.25 天）算，而不是乐观的 4 天。"""
+    from config.settings import settings
+
+    monkeypatch.setattr(mp_renew, "observed_lifetimes_h", lambda *a, **k: [])
+    assert mp_renew.learned_session_days() == pytest.approx(
+        min(settings.mp_session_days, settings.mp_session_floor_days))
+
+
+def test_learned_session_days_uses_min_observed(monkeypatch):
+    """实测更短时下调；实测更长时不会放松回 4 天。"""
+    monkeypatch.setattr(mp_renew, "observed_lifetimes_h",
+                        lambda *a, **k: [54.0, 97.2])
+    assert mp_renew.learned_session_days() == pytest.approx(2.25)
+    monkeypatch.setattr(mp_renew, "observed_lifetimes_h",
+                        lambda *a, **k: [40.0, 97.2])
+    assert mp_renew.learned_session_days() == pytest.approx(40.0 / 24.0)
+
+
+def test_renew_writes_attempt_ledger(acct, monkeypatch, tmp_path):
+    """每次续期都要落一条流水，用来算成功率/寿命。"""
+    from config.settings import settings
+    from core import db
+
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setenv("GZH_RENEW_LOG", "1")
+    monkeypatch.setattr(mp_renew, "learned_session_days", lambda *a, **k: 4.0)
+    s = FakeSession(list_data=_list_body(permit=False,
+                                         last_login_ts=time.time() - 80 * 3600))
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    mp_renew.renew(acct)
+    rows = db.renew_attempts(days=1)
+    assert len(rows) == 1
+    assert rows[0]["account_id"] == 1
+    assert rows[0]["action"] == "renew"
+    assert rows[0]["ok"] == 1
+    assert rows[0]["last_login_ts"] > 0
+
+
+def test_renew_stats_and_next_action(monkeypatch, acct):
+    """流水统计能给出观测寿命与下一步建议。"""
+    now = time.time()
+    rows = [
+        {"account_id": 1, "account_label": "号T", "action": "renew", "ok": 1,
+         "permit": 0, "ret": 0, "last_login_ts": now - 3 * 86400,
+         "age_h": 72.0, "days_left": 0.5, "switched": 0, "qr_attempts": 0,
+         "qr_ok": 0, "created_at": now - 60},
+        {"account_id": 1, "account_label": "号T", "action": "renew", "ok": 0,
+         "permit": 0, "ret": 200003, "last_login_ts": now - 4 * 86400,
+         "age_h": 96.0, "days_left": -1.0, "switched": 0, "qr_attempts": 0,
+         "qr_ok": 0, "created_at": now},
+    ]
+
+    class R(dict):
+        def __getitem__(self, k):
+            return dict.__getitem__(self, k)
+
+    from core import db
+
+    monkeypatch.setattr(db, "renew_attempts", lambda **k: [R(x) for x in rows])
+    monkeypatch.setattr(mp_renew, "observed_lifetimes_h",
+                        lambda *a, **k: [96.0])
+    stats = mp_renew.renew_stats(days=14)
+    assert stats["total"] == 2 and stats["deaths"] == 1
+    st = stats["accounts"][1]
+    assert st["consecutive_fail"] == 1
+    assert "失效" in mp_renew.next_action(st)
 
 
 def test_needs_qr_renew_decisions(monkeypatch):

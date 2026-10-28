@@ -461,6 +461,10 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > **会话时效另算（2026-10-27 更正）**：keepalive **不是续期**。服务端每次响应都会把
 > 客户端 cookie 的 `Expires` 续到“此刻+4 天”，但**服务端会话没有延长**——
 > 实测号 4/5 在 `last_login_time + 4 天` 失效，期间每 4h 的 keepalive 全部成功。
+> 但**寿命并不固定 4 天**：号 4/5 实测 **97h**，号 6 实测 **54h**。所以策略按
+> `MP_SESSION_FLOOR_DAYS`（默认 **2.25 天**）保守估算到期；`renew_attempts` 出现更短的
+> 死亡样本时继续下调，**只向下学、不向上放松**——否则号 6 这类短寿命会被平均掉。
+> `python main.py mprenew-report` 可看续期流水（成功率/观测寿命/每个号下一步）。
 > 真正的续期只有两条路：
 > 1. **permit=1**：扫码时勾选「登录后，免扫码切换…」，之后每 20h 自动 `switchacct`；
 >    前提是**扫码微信绑定 ≥2 个公众号/服务号/小程序**（只绑 1 个时微信不显示该选项，
@@ -474,7 +478,15 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > 现有号要做到号续式自动续，需要 permit=1 的 cookie；批量先验证再导入：
 > `python main.py mpimport --batch 5个号.json --dry-run` → `--renew`。
 > 反向迁移/备份用 `python main.py mpexport --account N --out x.json`（含 cookie，仅本机保存）。
-> `mpls --probe` 会显示 permit / 绑定数量 / 真实剩余天数；`mpkeepalive --qr` 可手动强制弹码。
+> `mpls --probe` 会显示 permit / 绑定数量 / 保守剩余天数；`mpkeepalive --qr` 可手动强制弹码。
+>
+> **如果只允许扫一次 / 只给一次 cookie**：唯一可行路径是让这一次就拿到 `permit=1`。
+> 扫码微信必须能看到 **≥2 个账号**，并在手机确认页勾选「免扫码切换」；满足后
+> `python main.py mpadopt --account N --apply` 会把这个上下文里可见的多个公众号
+> 逐个 `switch` 并分别落库（每个号各自 20h 自动续期）。只绑 1 个号时，
+> `get_acct_list` 只有 1 项，代码无法接管第二个号。
+> 用 `mplogin --require-permit` / `mpimport --require-permit` 可当场验证，
+> permit=0 会返回码 2，不会把"这次接入"误判成可自动续期。
 
 结论三选一：`publish`（≥62 分且无拦截且还有配额）/ `hold`（先存着）/ `skip`（不值得发）。
 **硬性拦截**永远优先于分数：已出过稿、同资源或同标题 14 天内发过、本批重复、未换取我方盘链、标题踩平台硬红线。

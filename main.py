@@ -1348,30 +1348,39 @@ def cmd_source(a: argparse.Namespace) -> int:
 
 
 # ---------- 自研 mp 后台投放层(扫码登录 → 建草稿) ----------
-def _verify_renew_after_login(acct) -> None:
+def _verify_renew_after_login(acct) -> dict:
     """登录/导入后立即探测续期能力；拿到 permit=1 就当场 switch 验证一次。
 
-    ★ 为什么要当场验证：permit=0 的号要等 4 天后才发现续不了，代价是重新扫码。
+    ★ 为什么要当场验证：permit=0 的号要等几天后才发现续不了，代价是重新扫码。
       这里把"能不能续期"提前到登录那一刻，失败立刻暴露。
+    返回 {"permit": bool, "switched": bool, "ok": bool, "desc": str}，
+    供 `--require-permit` 判断这次接入是否真的能做到自动续期。
     """
+    out = {"permit": False, "switched": False, "ok": False, "desc": ""}
     try:
         from publishers import mp_renew
         desc = mp_renew.describe_permit(acct)
+        out["desc"] = desc
         print(f"  续期能力: {desc}")
         if "permit=1" in desc:
+            out["permit"] = True
             res = mp_renew.renew(acct, force_switch=True)
             mp_renew.save_if_changed(acct, res)
+            out["ok"] = bool(res.ok)
+            out["switched"] = bool(res.switched)
             print(f"  自动续期验证: {'✓' if res.ok else '✗'} {res.text}")
             if res.ok and res.switched:
                 print("    已真实执行 switchacct 续期，后续每 20h 自动续一次。")
             elif not res.ok:
                 print("    ⚠ 续期验证失败，请把上面的输出发给开发排查。")
         elif "permit=0" in desc:
-            print("  ⚠ 未获得 switch 续期权限：服务端会话按「登录时间 +4 天」到期。")
-            print("    到期前系统会自动弹二维码续期；想全自动续期，下次扫码时")
-            print("    在手机确认页勾选「登录后，免扫码切换我的公众号、服务号、小程序」。")
+            print("  ⚠ 未获得 switch 续期权限：这次登录**不能**无人值守续期。")
+            print("    原因见上（扫码微信可见账号数/是否勾选）；只有重新扫码并")
+            print("    勾选「登录后，免扫码切换我的公众号、服务号、小程序」才能解决。")
     except Exception as e:  # noqa: BLE001 - 探测失败不影响登录
+        out["desc"] = f"探测失败: {e}"
         print(f"  （续期能力探测失败: {e}）")
+    return out
 
 
 def _parse_pushed_accounts(text: str) -> dict[int, str]:
@@ -1662,22 +1671,36 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     print("  ★ 只需能登录后台: 管理员或运营者都行, **不需要启用 AppSecret**")
     print("  ★ 绑运营者路径: 号主在「设置与开发 → 人员设置 → 运营者管理」邀请你,")
     print("    你微信点同意即可(前提: 你的微信号已关注该号 + 已开通账号保护)")
-    print("  ★ 续期走 cookie：登录后每 4 小时自动访问后台，服务端会把会话的")
-    print("    Expires 续到“此刻+4 天”；只要间隔 <4 天就一直有效，不用反复扫码，")
-    print("    也不需要注册小程序。")
-    print("  ★ 手机确认页若出现「登录后，免扫码切换我的公众号、服务号、小程序」，")
-    print("    请务必勾上：勾上后 permit=1，可自动 switch 续期；")
-    print("    不勾则服务端会话按「登录时间 +4 天」到期，到期前系统会自动弹二维码。")
+    print("  ★ 续期**不是**靠每 4h 访问后台：服务端会话按登录时间到期（实测 54h~97h），")
+    print("    访问后台只续客户端 cookie，不会延长服务端会话。")
+    print()
+    print("  ★★ 这一次扫码必须拿到 permit=1，否则无法无人值守续期：")
+    print("     1) 用**能看到 ≥2 个公众号/服务号/小程序**的微信扫码（只绑 1 个永远没有该选项）；")
+    print("     2) 手机确认页勾选「登录后，免扫码切换我的公众号、服务号、小程序」；")
+    print("     3) 浏览器弹出账号列表时点选目标号（脚本也会尝试按昵称自动点选）。")
+    print("    拿到 permit=1 后，系统每 20h 自动 switchacct，不再需要扫码。")
     qr = a.qr or os.path.join("outputs", f"mplogin_{name or 'scan'}.png")
     try:
         os.makedirs(os.path.dirname(qr) or ".", exist_ok=True)
     except Exception:
         pass
     fn = mp_session.scan_login if a.fast else mp_session.scan_login_browser
+    # ★ 多账号微信扫码后会弹账号列表；必须把目标昵称传给浏览器，让它点对号。
+    #   以前 mplogin 没传 select_account，等于自动点选功能只存在于 mpkeepalive 里，
+    #   手工登录反而更容易落到列表第一项（小程序/别的号）。
+    target_name = ""
+    if a.account:
+        old = mp_store.get(a.account)
+        if old:
+            target_name = old.nickname or old.name or ""
     if not a.fast:
         print("  (用浏览器登录, 微信改接口也不受影响; 想走纯 HTTP 加 --fast)")
     try:
-        acct = fn(name, timeout=a.timeout, qr_png=qr, log=print)
+        if a.fast:
+            acct = fn(name, timeout=a.timeout, qr_png=qr, log=print)
+        else:
+            acct = fn(name, timeout=a.timeout, qr_png=qr, log=print,
+                      select_account=target_name)
     except mp_session.MPLoginError as e:
         print(f"\n  ✗ 登录失败: {e}")
         print(f"  → 下一步: {e.hint}")
@@ -1700,7 +1723,13 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     aid = mp_store.save(acct)
     print(f"\n  ✓ 登录成功: {acct.label} (bizuin={acct.bizuin}, id={aid})")
     print(f"    登录态已加密存库; token 长度 {len(acct.token)}")
-    _verify_renew_after_login(acct)
+    verdict = _verify_renew_after_login(acct)
+    if getattr(a, "require_permit", False) and not verdict.get("permit"):
+        print("\n  ✗ 本次接入未拿到 permit=1，**不满足无人值守续期的条件**。")
+        print("    登录态已保存，但只能按观测寿命（约 2.25~4 天）使用；")
+        print("    如需长期自动续期，请换一个绑定 ≥2 个账号的微信重新扫码，")
+        print("    并在手机确认页勾选「免扫码切换」。")
+        return 2
     print("  → 下一步: python main.py mpls 看一眼 / python main.py mpdraft --html <文件> 试投一篇")
     return 0
 
@@ -1910,7 +1939,13 @@ def _mpimport_batch(a: argparse.Namespace) -> int:
             # 到底是不是 permit=1，避免导进来才发现不能续。
             try:
                 acct = mp_session.import_cookie(raw, name=name, log=print)
-                print(f"    {mp_renew.describe_permit(acct)}")
+                desc = mp_renew.describe_permit(acct)
+                print(f"    {desc}")
+                if getattr(a, "require_permit", False) and "permit=1" not in desc:
+                    print("    ✗ 不是 permit=1，不能用于无人值守续期")
+                    fail += 1
+                else:
+                    ok += 1
             except Exception as e:  # noqa: BLE001
                 print(f"    ✗ 验证失败: {e}")
                 fail += 1
@@ -1943,6 +1978,17 @@ def _mpimport_batch(a: argparse.Namespace) -> int:
             res = mp_renew.renew(acct, force_switch=True)
             mp_renew.save_if_changed(acct, res)
             print(f"    续期验证: {'✓' if res.ok else '✗'} {res.text}")
+            if getattr(a, "require_permit", False) and "permit=1" not in desc:
+                print("    ✗ 不是 permit=1，不能用于无人值守续期")
+                fail += 1
+                continue
+        elif getattr(a, "require_permit", False):
+            desc = mp_renew.describe_permit(acct)
+            if "permit=1" not in desc:
+                print(f"    {desc}")
+                print("    ✗ 不是 permit=1，不能用于无人值守续期")
+                fail += 1
+                continue
         ok += 1
     print(f"\n完成: 成功 {ok} · 失败/跳过 {fail}"
           + ("（dry-run，未写库）" if getattr(a, "dry_run", False) else ""))
@@ -1983,14 +2029,23 @@ def cmd_mpimport(a: argparse.Namespace) -> int:
         return 1
     if getattr(a, "dry_run", False):
         from publishers import mp_renew
+        desc = mp_renew.describe_permit(acct)
         print(f"\n  ✓ cookie 可用: {acct.label} (bizuin={acct.bizuin})")
-        print(f"  {mp_renew.describe_permit(acct)}")
+        print(f"  {desc}")
         print("  （dry-run，未写库）")
+        if getattr(a, "require_permit", False) and "permit=1" not in desc:
+            print("\n  ✗ 这份 cookie 不是 permit=1，**不能用于无人值守续期**。")
+            print("    需要从能看到 ≥2 个账号、且勾选过「免扫码切换」的登录上下文导出。")
+            return 2
         return 0
     aid = mp_store.save(acct)
     print(f"\n  ✓ 已导入并存库: {acct.label} (id={aid})")
-    # 续期能力：permit=1 才能靠 switchacct 长期免扫码；permit=0 每次登录只用 4 天。
-    _verify_renew_after_login(acct)
+    # 续期能力：permit=1 才能靠 switchacct 长期免扫码；permit=0 只能活一个会话周期。
+    verdict = _verify_renew_after_login(acct)
+    if getattr(a, "require_permit", False) and not verdict.get("permit"):
+        print("\n  ✗ 这份 cookie 未拿到 permit=1，**不满足无人值守续期的条件**。")
+        print("    已保存，但只能按观测寿命（约 2.25~4 天）使用。")
+        return 2
     print("  → 下一步: python main.py mpls 看一眼 / python main.py mpdraft <html> 试投一篇")
     return 0
 
@@ -2097,7 +2152,7 @@ def cmd_mpkeepalive(a: argparse.Namespace) -> int:
             if getattr(a, "qr", False) or mp_renew.qr_due(x):
                 qr_used += 1
                 left = res.login_days_left
-                print(("     → 服务端会话剩余 %.1f 天，触发扫码续期..." % max(left, 0.0))
+                print(("     → 按保守寿命估算剩余 %.1f 天，触发扫码续期..." % max(left, 0.0))
                       if left is not None else
                       "     → 服务端会话已失效/临近失效，触发扫码续期...")
                 qres = mp_renew.qr_renew(
@@ -2196,13 +2251,112 @@ def cmd_mpkeepalive(a: argparse.Namespace) -> int:
                                         ensure_ascii=False), encoding="utf-8")
         except Exception as e:  # noqa: BLE001 - 告警失败不影响保活
             print(f"  ! 账号告警发送失败: {e}")
-    print("\n  机制: 服务端会话 = 登录时间 + 4 天（keepalive 不会延长它）。")
+    print("\n  机制: 服务端会话 = 登录时间 + 寿命（实测 54h~97h，keepalive 不延长）。")
+    print("        策略按观测下限（MP_SESSION_FLOOR_DAYS）估算到期，宁可早提醒。")
     print("        ① permit=1：每 20h switchacct 一次，服务端重签会话；")
-    print("        ② permit=0：到期前自动弹二维码，扫码后重新落库。")
+    print("        ② permit=0：到期前弹二维码，扫码后重新落库。")
     print("        扫码时在手机确认页勾选「免扫码切换」即可拿到 permit=1。")
     # ★ 退出码口径：只要不是“所有号都失败”，本轮就算跑成功（个别号失效已单独告警）。
     #   否则 Task Scheduler 会整轮标记失败，看门狗也分不清“任务没跑”还是“某个号掉了”。
     return 0 if bad < len(accts) else 1
+
+
+def cmd_mprenew_report(a: argparse.Namespace) -> int:
+    """续期流水复盘：成功率 / 观测寿命 / 每个号的下一步。
+
+    这张表是"用数据调策略"的入口：有了它，`MP_SESSION_DAYS=4` 到底是保守还是
+    乐观、switch 成功率高不高、扫码为什么失败，都能看到，而不是靠猜。
+    """
+    import datetime as _dt
+    from publishers import mp_renew, mp_store
+
+    days = int(getattr(a, "days", 14) or 14)
+    only = int(getattr(a, "account", 0) or 0) or None
+    stats = mp_renew.renew_stats(days=days, account_id=only)
+    print(f"== 续期流水（最近 {days} 天）==")
+    if not stats["total"]:
+        print("  还没有流水。先跑一次: python main.py mpkeepalive")
+        return 0
+    print(f"  总尝试 {stats['total']} · 成功 {stats['ok']} · "
+          f"死亡事件 {stats['deaths']}")
+    lifes = stats["lifetimes_h"]
+    if lifes:
+        s = sorted(lifes)
+        med = s[len(s) // 2]
+        print(f"  观测寿命 {min(s):.1f}h ~ {max(s):.1f}h "
+              f"（中位 {med:.1f}h，样本 {len(s)}）")
+    print(f"  策略采用 {mp_renew.learned_session_days():.2f} 天"
+          f"（MP_SESSION_FLOOR_DAYS 起，实测更短继续下调）")
+
+    labels = {int(x.id or 0): x.label for x in mp_store.list_enabled()}
+    for aid, st in stats["accounts"].items():
+        label = st["label"] or labels.get(aid, f"#{aid}")
+        print(f"\n  [{aid}] {label}")
+        print(f"      尝试 {st['attempts']} · 成功 {st['ok']} · "
+              f"switch {st['switched']} · 扫码 {st['qr_ok']}/{st['qr_attempts']} · "
+              f"连续失败 {st['consecutive_fail']}")
+        last = st["last"]
+        ts = _dt.datetime.fromtimestamp(float(last["created_at"] or 0)).strftime("%m-%d %H:%M")
+        flags = []
+        if last["permit"]:
+            flags.append("permit=1")
+        if last["switched"]:
+            flags.append("已switch")
+        if last["ret"]:
+            flags.append(f"ret={int(last['ret'])}")
+        print(f"      最近 {ts} {last['action']} "
+              f"{'✓' if last['ok'] else '✗'}"
+              + (f" {' · '.join(flags)}" if flags else ""))
+        left = last["days_left"]
+        if left is not None:
+            print(f"      保守剩余 {left:.1f} 天 · 登录 "
+                  f"{(last['age_h'] or 0):.1f}h 前")
+        if last["note"]:
+            print(f"      说明: {str(last['note'])[:90]}")
+        print(f"      → {mp_renew.next_action(st)}")
+
+    missing = [f"  [{aid}] {lab}: 无流水" for aid, lab in labels.items()
+               if aid not in stats["accounts"]]
+    if missing:
+        print("\n  未见流水:")
+        print("\n".join(missing))
+    return 0
+
+
+def cmd_mpadopt(a: argparse.Namespace) -> int:
+    """一次 permit=1 登录后，接管该登录上下文可见的所有公众号。
+
+    用于"只允许扫一次/只给一次 cookie"的场景：如果扫码微信确实绑了多个公众号，
+    `get_acct_list` 会列出多个；这里逐个 switch 并把每个号的 cookie 单独落库，
+    之后每个号都能独立自动续期。只绑 1 个号时最多接管 1 个，代码无法变出第二个。
+    """
+    from publishers import mp_renew, mp_store
+
+    acct = mp_store.get(int(getattr(a, "account", 0) or 0))
+    if acct is None:
+        print("  ✗ 请用 --account <id> 指定一个已登录、且 permit=1 的入口号")
+        print("    先用 python main.py mpls --probe 查看 permit 与绑定数量")
+        return 1
+    print(f"== 接管可见公众号：{acct.label} (id={acct.id}, bizuin={acct.bizuin}) ==")
+    ok, rows, err = mp_renew.adopt_visible_accounts(
+        acct, dry_run=not getattr(a, "apply", False))
+    if not ok:
+        print(f"  ✗ {err}")
+        print("  → 本次没有接管任何号。只允许扫一次时，请换绑定≥2个账号的微信重扫，")
+        print("    并在手机确认页勾选「免扫码切换」。")
+        return 2
+    for r in rows:
+        mark = "✓" if r.ok else "✗"
+        print(f"  {mark} {r.nickname or r.username or r.bizuin} "
+              f"(bizuin={r.bizuin or '-'}, id={r.saved_id or '-'}) · {r.verify}")
+    if not getattr(a, "apply", False):
+        print("\n  以上只是可见列表（dry-run，未写库）。确认后加 --apply 执行 switch+落库。")
+        return 0
+    good = sum(1 for r in rows if r.ok)
+    print(f"\n  已接管 {good}/{len(rows)} 个号。建议下一步: python main.py mprenew-report")
+    if good < len(rows):
+        print("  ⚠ 未通过的号未被接管；跨号 switch 后旧会话可能失效，这是实验性限制。")
+    return 0 if good == len(rows) else 1
 
 
 def _title_from_db(html_path) -> dict:
@@ -2948,7 +3102,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--qr", default="", help="二维码图片输出路径")
     p.add_argument("--fast", action="store_true",
                    help="用纯 HTTP 流程(轻量, 但微信已改用非 XHR 轮询, 多数情况会失败)")
+    p.add_argument("--require-permit", action="store_true",
+                   help="这次接入必须拿到 permit=1，否则返回码 2（用于只允许扫一次的场景）")
     p.set_defaults(fn=cmd_mplogin)
+
+    p = sub.add_parser("mpadopt",
+                       help="一次 permit=1 登录后接管该上下文可见的所有公众号（实验）")
+    p.add_argument("--account", type=int, default=0,
+                   help="用哪个已登录号作为入口（需 permit=1）")
+    p.add_argument("--apply", action="store_true",
+                   help="真的 switch 并写库（默认只列出可见账号）")
+    p.set_defaults(fn=cmd_mpadopt)
 
     p = sub.add_parser("mpls", help="列出已登录的号(默认不带探测)")
     p.add_argument("--probe", action="store_true", help="逐个探测登录态是否还有效")
@@ -2963,6 +3127,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--renew", action="store_true", help="导入后立即验证 switch 续期")
     p.add_argument("--dry-run", action="store_true",
                    help="只验证 cookie 与 permit，不写库（单条/批量都支持）")
+    p.add_argument("--require-permit", action="store_true",
+                   help="必须是 permit=1 的 cookie，否则返回码 2（只允许给一次 cookie 时用）")
     p.set_defaults(fn=cmd_mpimport)
 
     p = sub.add_parser("mpimport-haoxu",
@@ -2998,6 +3164,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--qr-visible", action="store_true",
                    help="扫码续期时弹真实浏览器窗口（多账号微信需要在窗口里点选目标号）")
     p.set_defaults(fn=cmd_mpkeepalive)
+
+    p = sub.add_parser("mprenew-report",
+                       help="续期流水复盘: 成功率/观测寿命/每个号下一步")
+    p.add_argument("--days", type=int, default=14, help="回看天数(默认14)")
+    p.add_argument("--account", type=int, default=0, help="只看这个 id 的号")
+    p.set_defaults(fn=cmd_mprenew_report)
 
     p = sub.add_parser("mpprobe", help="探测所有号的登录态(只读)")
     p.set_defaults(fn=cmd_mpprobe)

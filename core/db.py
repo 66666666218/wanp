@@ -145,7 +145,35 @@ CREATE TABLE IF NOT EXISTS trend_samples (
     sampled_at      REAL
 );
 CREATE INDEX IF NOT EXISTS ix_ts_watch ON trend_samples(watch_id, sampled_at);
+
+-- 续期流水: 每次 probe/switch/qr 一行。
+-- ★ 为什么单独建表: 以前只把"最后一次成功"写进 mp_renew_state.json,
+--   没法回答"这个号到底能活多久 / switch 成功率多少 / 扫码为什么失败"。
+--   有了这张表，续期策略才能用真实数据调，而不是拍脑袋按 4 天。
+CREATE TABLE IF NOT EXISTS renew_attempts (
+    id              INTEGER PRIMARY KEY,
+    account_id      INTEGER NOT NULL,
+    account_label   TEXT DEFAULT '',
+    action          TEXT DEFAULT '',            -- renew / qr / import
+    ok              INTEGER DEFAULT 0,
+    permit          INTEGER DEFAULT 0,
+    ret             INTEGER DEFAULT 0,          -- 服务端返回码(200003/201501/0)
+    last_login_ts   REAL DEFAULT 0,             -- 服务端 last_login_time
+    age_h           REAL,                       -- 本次检查时"登录多久了"
+    days_left       REAL,                       -- 按策略算出的剩余天数
+    write_ok        INTEGER DEFAULT 0,
+    switched        INTEGER DEFAULT 0,
+    changed         INTEGER DEFAULT 0,          -- cookie 是否有更新
+    duration_ms     INTEGER DEFAULT 0,
+    note            TEXT DEFAULT '',
+    created_at      REAL
+);
+CREATE INDEX IF NOT EXISTS ix_ra_acct ON renew_attempts(account_id, created_at);
 """
+
+
+#: 明确表示"服务端会话已死"的返回码（续期流水用它算真实寿命）
+DEAD_RETS = (200003, 45166, 412)
 
 
 def connect() -> sqlite3.Connection:
@@ -798,3 +826,43 @@ def prune_decisions(days: int = 30) -> int:
         #   静默回滚(实测 rowcount 报 118, 表里一行没少)。
         c.commit()
         return n
+
+
+# ---------------------------------------------------------------- 续期流水
+def log_renew(*, account_id: int, account_label: str = "", action: str = "renew",
+              ok: bool = False, permit: bool = False, ret: int = 0,
+              last_login_ts: float = 0.0, age_h: float | None = None,
+              days_left: float | None = None, write_ok: bool = False,
+              switched: bool = False, changed: bool = False,
+              duration_ms: int = 0, note: str = "") -> None:
+    """追加一条续期流水。写失败不影响续期主流程（流水不是业务依赖）。"""
+    with closing(connect()) as c:
+        c.execute(
+            "INSERT INTO renew_attempts (account_id, account_label, action, ok, "
+            "permit, ret, last_login_ts, age_h, days_left, write_ok, switched, "
+            "changed, duration_ms, note, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (int(account_id or 0), account_label or "", action or "",
+             1 if ok else 0, 1 if permit else 0, int(ret or 0),
+             float(last_login_ts or 0),
+             None if age_h is None else float(age_h),
+             None if days_left is None else float(days_left),
+             1 if write_ok else 0, 1 if switched else 0, 1 if changed else 0,
+             int(duration_ms or 0), (note or "")[:500], time.time()))
+        c.commit()
+
+
+def renew_attempts(days: int = 14, account_id: int | None = None,
+                   limit: int = 5000) -> list[sqlite3.Row]:
+    """最近的续期流水（默认 14 天），按时间升序，方便直接算间隔。"""
+    cut = time.time() - max(1, int(days)) * 86400
+    sql = "SELECT * FROM renew_attempts WHERE created_at >= ?"
+    args: list = [cut]
+    if account_id is not None:
+        sql += " AND account_id=?"
+        args.append(int(account_id))
+    sql += " ORDER BY created_at ASC LIMIT ?"
+    args.append(int(limit))
+    with closing(connect()) as c:
+        return list(c.execute(sql, tuple(args)))
+

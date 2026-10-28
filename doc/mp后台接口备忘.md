@@ -223,8 +223,33 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 - 导入后 `mpkeepalive` 每 4h 检查、每 20h `switchacct`，和号续完全同一套机制。
 - permit=0 的 cookie 没有任何代码办法变成 permit=1；`switch` 固定返回 201501。
 
-### 本项目的续期策略（2026-10-27 起）
-- **真实到期** = `last_login_time + MP_SESSION_DAYS`（默认 4 天）。
+### 只允许扫一次 / 只给一次 cookie（2026-10-28）
+这是最苛刻的约束，结论先说死：
+- **一次扫码只能接管一个公众号**，除非扫码微信本身能看到多个公众号。
+  `get_acct_list` 的 `biz_list` 有几项，`mpadopt --apply` 就能逐个 `switch`
+  并把每个号的 cookie 单独落库；只绑 1 个号时，代码不可能变出第二个号。
+- **必须同时满足**：① 扫码微信绑定 ≥2 个公众号/服务号/小程序；
+  ② 手机确认页勾选「登录后，免扫码切换…」→ `permit=1`。
+  只满足 ① 不勾选，仍是 permit=0；只满足 ② 但只绑 1 个，微信根本不显示该选项。
+- 一次性流程（permit=0 会当场失败，返回码 2，不会假装成功）：
+  ```bash
+  python main.py mplogin --account 1 --require-permit   # 一次扫码 + 当场验证 permit
+  python main.py mpadopt --account 1                    # 看这个上下文可见几个号
+  python main.py mpadopt --account 1 --apply            # 逐个 switch 接管（实验）
+  python main.py mprenew-report                         # 确认每个号 permit/剩余
+  ```
+- cookie 同理：`mpimport --require-permit --dry-run` 只验不写；
+  `mpimport --require-permit --renew` 写入并立即 switch；不是 permit=1 返回 2。
+- ⚠ 跨号 `switch` 后旧号的会话是否保留，微信没有公开承诺：`mpadopt --apply`
+  会对每个落库的 cookie **再探测一次**，失效的会标出来，不视为已接管。
+
+### 本项目的续期策略（2026-10-28 起：按观测寿命而不是固定 4 天）
+- **真实到期** = `last_login_time + 会话寿命`。寿命不是固定 4 天：
+  号 4/5 实测 **97h（4.05 天）**，号 6 实测 **54h（2.25 天）**，所以 4 天只是上限。
+- **保守估算**：以 `MP_SESSION_FLOOR_DAYS`（默认 **2.25 天**，号 6 实测 54h）为起点；
+  `renew_attempts` 出现更短的死亡样本时继续下调，**只向下学、不向上放松**
+  （不会因为最近样本都长寿就回到 4 天，否则号 6 这类短寿命会被平均掉）。
+  按 4 天算会在号已经死后 18 小时才弹码（号 6 就是这样错过的）。
 - **permit=1**：每 20h `switchacct` 一次，成功即刷新 `last_login_time`；全自动。
 - **permit=0**：剩余 ≤ `MP_RENEW_QR_BEFORE_HOURS`（默认 24h）时，`mpkeepalive` 自动：
   1. headless 生成二维码（`scan_login_browser`，复用 mplogin 同一条链路）；
@@ -232,10 +257,13 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
   3. 飞书/ServerChan 发提醒（带本地文件路径）；
   4. 等待扫码（默认 180 秒）→ 校验 bizuin → 加密落库。
   每轮最多弹 2 个号（`MP_RENEW_QR_MAX_PER_RUN`），避免超过计划任务 20 分钟上限。
+- **续期流水**：每次 probe/switch/扫码写一条 `renew_attempts`（成功、permit、ret、
+  登录时间、剩余寿命、耗时）。`python main.py mprenew-report` 可看成功率、观测寿命
+  和每个号的下一步；这是后续调策略/判断 permit 瓶颈的数据基础。
 - **看门狗**：只有“真正续上”（switch 或扫码成功）才写 `last_ok`；
   keepalive 通但服务端会话将死**不算成功**，避免假成功掩盖告警。
 - **退出码**：只要不是所有号都失败，本轮就算任务成功（个别号失效另行告警）。
-- 代码：`publishers/mp_renew.py`（`renew` / `qr_renew` / `needs_qr_renew`）。
+- 代码：`publishers/mp_renew.py`（`renew` / `qr_renew` / `needs_qr_renew` / `renew_stats`）。
 
 ### 命令
 ```bash
@@ -246,6 +274,9 @@ python main.py mpkeepalive --force-switch   # 有 permit 时忽略 20h 间隔立
 python main.py mpkeepalive --qr             # 强制弹二维码（即使还没到期）
 python main.py mpkeepalive --no-qr          # 只检测，不自动弹码
 python main.py mpkeepalive --account 4 --qr --qr-timeout 300  # 单号扫码续期
+python main.py mprenew-report --days 14     # 续期流水: 成功率/观测寿命/下一步
+python main.py mplogin --account 1 --require-permit  # 一次扫码必须 permit=1，否则返回 2
+python main.py mpadopt --account 1 [--apply]         # 一次登录接管可见的所有公众号（实验）
 python main.py mpimport-haoxu --list        # 列出号续里的账号（只读）
 python main.py mpimport-haoxu --renew       # 导入匹配的号续 cookie 并验证 switch
 python main.py mpexport --account 4 --out 4.json   # 导出 cookie（含 token，仅本机保存）

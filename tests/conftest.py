@@ -10,3 +10,6 @@ os.environ["GZH_METRICS"] = "0"
 # ★ 借封面会实时抓 mp 文章页（同类高流量封面）。测试必须全离线，
 #   所以这里默认关掉；要测借封面逻辑的测试自己 monkeypatch。
 os.environ["COVER_BORROW"] = "0"
+
+# ★ 续期流水写库会污染真实 data/gzhzdfw.db；测试默认关掉，需要测流水的用例自己打开。
+os.environ["GZH_RENEW_LOG"] = "0"

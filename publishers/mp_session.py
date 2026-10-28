@@ -290,31 +290,40 @@ def scan_login_browser(name: str, timeout: float = 300,
         #   找到带“免扫码切换”文字且包含 checkbox 的容器就点一下，找不到不影响登录。
         checked = False
         selected = False
+        selected_at = 0.0
         deadline = time.time() + int(timeout)
         while time.time() < deadline:
-            if _HOME_HINT in pg.url or "token=" in pg.url:
+            # ★ 只认真正进了首页。以前还认 "token=" in url —— 但**账号选择页**
+            #   也带 token，结果扫码后立刻 break，根本没点目标号，登录落到了
+            #   列表第一项（实测 10-27 两次扫成 3713663548 / 3322059370 小程序）。
+            if _HOME_HINT in pg.url:
                 break
-            # ★ 多账号列表：按昵称自动点选目标公众号（不要落到默认的小程序/别的号）
-            if select_account and not selected:
+            # 多账号列表：按昵称点选目标公众号；点完 4s 没跳转就重试
+            # （列表可能还没渲染完，一次没点中不能直接放弃）。
+            if select_account and (not selected or time.time() - selected_at > 4):
                 try:
-                    selected = bool(pg.evaluate("""(name) => {
-                        const nodes = [...document.querySelectorAll('a,button,li,div,span,p')];
-                        const tab = nodes.find(n => n.textContent
-                            && n.textContent.trim() === '公众号');
-                        if (tab) { try { tab.click(); } catch (e) {} }
-                        const exact = nodes.find(n => n.textContent
+                    picked = bool(pg.evaluate("""(name) => {
+                        const all = [...document.querySelectorAll('a,button,li,div,span,p')];
+                        const exact = all.filter(n => n.textContent
                             && n.textContent.trim() === name);
-                        const loose = nodes.find(n => n.textContent
-                            && n.textContent.includes(name)
-                            && n.textContent.trim().length <= name.length + 12);
-                        const hit = exact || loose;
+                        const inList = exact.find(n => n.closest(
+                            '[class*="account"],[class*="list"],[role="list"],li'));
+                        const hit = inList || exact[0];
                         if (!hit) return false;
-                        const clickable = hit.closest('a,button,li,[role="button"],[class*="account"]') || hit;
+                        const clickable = hit.closest(
+                            'a,button,li,[role="button"],[class*="account"]') || hit;
                         try { clickable.click(); } catch (e) { hit.click(); }
+                        // 有些版本选完还要点「进入/确定」才跳转
+                        const btn = [...document.querySelectorAll('a,button')].find(
+                            n => /^(进入|确定|下一步|确认)$/.test(
+                                (n.textContent || '').trim()));
+                        if (btn) { try { btn.click(); } catch (e) {} }
                         return true;
                     }""", select_account))
-                    if selected:
-                        log(f"  ✓ 已点选目标账号: {select_account}")
+                    if picked:
+                        selected = True
+                        selected_at = time.time()
+                        log(f"  → 已点选目标账号: {select_account}（等待页面跳转）")
                 except Exception:  # noqa: BLE001 - 点选失败不影响手动操作
                     pass
             if not checked:

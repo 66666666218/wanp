@@ -111,6 +111,11 @@ class Settings:
     #   跟着延长**。所以不能只看“Expires/上次续期成功”，要按登录时间算真实到期。
     mp_session_days: float = field(
         default_factory=lambda: float(_get("MP_SESSION_DAYS", "4")))
+    # 观测到的**最短**会话寿命。号 6 实测约 54h（2.25 天）就失效，
+    # 说明"登录后 4 天"只是上限。样本不足时按这个下限提前弹码，
+    # 否则按 4 天算会在号已经死了之后才提醒（差 18 小时）。
+    mp_session_floor_days: float = field(
+        default_factory=lambda: float(_get("MP_SESSION_FLOOR_DAYS", "2.25")))
     # permit=0 的号没有任何服务端续期接口，只能重新扫码。剩余这么多小时就主动弹码。
     mp_renew_qr_before_hours: float = field(
         default_factory=lambda: float(_get("MP_RENEW_QR_BEFORE_HOURS", "24")))
