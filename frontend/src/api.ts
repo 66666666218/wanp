@@ -15,6 +15,7 @@ import type {
   MpAccountsResponse,
   MpHealth,
   MpIdentityResponse,
+  MpIsolationResponse,
   MpJob,
   MpProxiesResponse,
   MpReport,
@@ -226,7 +227,30 @@ export const api = {
   /* ------------------------------------------------------------ mp 登录态 / 续期 */
   mpHealth: () => request<MpHealth>("/mp/health"),
 
-  mpAccounts: (days = 14) => request<MpAccountsResponse>(`/mp/accounts?${q({ days })}`),
+  mpAccounts: (days = 14, tag = "") =>
+    request<MpAccountsResponse>(`/mp/accounts?${q({ days, ...(tag ? { tag } : {}) })}`),
+
+  mpTags: () => request<{ items: { tag: string; count: number }[] }>("/mp/tags"),
+
+  mpSetTags: (id: number, tags: string) =>
+    request<{ ok: boolean; tags: string; tags_list: string[] }>(`/mp/accounts/${id}/tags`, {
+      method: "POST",
+      body: JSON.stringify({ tags }),
+    }),
+
+  mpBulkAccounts: (
+    ids: number[],
+    body: { enabled?: boolean | null; add_tags?: string; remove_tags?: string },
+  ) =>
+    request<{ ok: boolean; changed: number }>("/mp/accounts/bulk", {
+      method: "POST",
+      body: JSON.stringify({ ids, ...body }),
+    }),
+
+  mpIsolation: (includeDisabled = false) =>
+    request<MpIsolationResponse>(
+      `/mp/isolation?${q({ include_disabled: includeDisabled })}`,
+    ),
 
   mpEnable: (aid: number, enabled: boolean, note = "") =>
     request<{ ok: boolean; enabled: boolean }>(`/mp/accounts/${aid}/enable`, {
@@ -311,6 +335,28 @@ export const api = {
   mpAddProxy: (body: { label: string; url: string; group?: string; note?: string }) =>
     request<{ ok: boolean; id: number }>("/mp/proxies", {
       method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  mpImportProxies: (text: string, group = "") =>
+    request<{
+      ok: boolean;
+      created: number;
+      updated: number;
+      skipped: number;
+      count: number;
+      errors: string[];
+    }>("/mp/proxies/import", {
+      method: "POST",
+      body: JSON.stringify({ text, group }),
+    }),
+
+  mpUpdateProxy: (
+    id: number,
+    body: { expires_on?: string | null; extract_url?: string | null; note?: string | null },
+  ) =>
+    request<{ ok: boolean; days_left: number | null }>(`/mp/proxies/${id}`, {
+      method: "PATCH",
       body: JSON.stringify(body),
     }),
 

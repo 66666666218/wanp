@@ -50,6 +50,10 @@
 | 任务详情 | GET | `/jobs/{job_id}` | 进度与结果 |
 | mp 账号列表 | GET | `/mp/accounts` | 登录态、身份、最近续期 |
 | 启用/停用 mp 账号 | POST | `/mp/accounts/{aid}/enable` | body: `{"enabled": true, "note": ""}` |
+| 账号标签 | POST | `/mp/accounts/{aid}/tags` | body: `{"tags": "项目A,重点"}` |
+| 批量账号操作 | POST | `/mp/accounts/bulk` | 启停 / 加标签 / 去标签 |
+| 标签列表 | GET | `/mp/tags` | 标签及账号数 |
+| 多号防关联 | GET | `/mp/isolation` | 两两重合评分与处理建议 |
 | 删除 mp 账号 | DELETE | `/mp/accounts/{aid}` | 只删登录态 |
 | 导入 Cookie | POST | `/mp/import` | 同步验证并续期 |
 | 扫码登录 | POST | `/mp/login` | 长任务，返回 `job_id` |
@@ -61,6 +65,8 @@
 | 续期报告 | GET | `/mp/renew/report` | 成功率/寿命/原因 |
 | 代理列表 | GET | `/mp/proxies` | 掩码显示 |
 | 新增代理 | POST | `/mp/proxies` | 手动填写 |
+| 批量导入代理 | POST | `/mp/proxies/import` | 文本/CSV/JSON，逐行校验 |
+| 更新代理信息 | PATCH | `/mp/proxies/{pid}` | 到期日 / 提取链接 / 备注 |
 | 删除代理 | DELETE | `/mp/proxies/{pid}` | |
 | 代理体检 | POST | `/mp/proxies/check` | 空 ids = 全部 |
 | 绑定代理 | POST | `/mp/proxies/assign` | 号固定出口 |
@@ -314,6 +320,78 @@
   "count": 1
 }
 ```
+
+### POST `/mp/accounts/{aid}/tags` — 账号标签
+
+```json
+{"tags": "项目A,重点"}
+```
+
+```json
+{"ok": true, "tags": "项目A,重点", "tags_list": ["项目A", "重点"]}
+```
+
+- 逗号/顿号/分号分隔，自动去重；**空串 = 清空**；单标签 ≤20 字、最多 12 个。
+- `GET /mp/accounts?tag=项目A` 按标签精确筛选；`GET /mp/tags` 返回标签及账号数。
+
+### POST `/mp/accounts/bulk` — 批量启停/标签
+
+```json
+{"ids": [1, 2, 3], "enabled": false, "add_tags": "矩阵1", "remove_tags": "重点"}
+```
+
+```json
+{"ok": true, "changed": 3}
+```
+
+### GET `/mp/isolation` — 多号防关联评分
+
+```json
+{
+  "items": [{
+    "id": 1, "label": "演示一号", "score": 100, "level": "high",
+    "issues": ["登录指纹相同", "代理出口相同", "浏览器指纹档案相同", "UA 相同"],
+    "conflicts_with": [2]
+  }],
+  "pairs": [{
+    "a_id": 1, "b_id": 2, "a_label": "演示一号", "b_label": "演示二号",
+    "score": 100, "level": "high",
+    "issues": ["登录指纹相同", "代理出口相同"]
+  }],
+  "summary": {"high": 2, "medium": 1, "low": 0, "clear": 0, "accounts": 3, "pairs": 3}
+}
+```
+
+- 维度权重：登录指纹 40 / 代理 30 / exit IP 25 / 浏览器档案 20 / UA 10 / 地理 10；
+  本机 IP 10、无指纹 8。
+- ≥60 高关联、≥30 中关联；默认排除停用号，`?include_disabled=true` 可纳入。
+
+### POST `/mp/proxies/import` — 批量导入代理
+
+```json
+{"text": "上海,socks5://u:p@1.2.3.4:1080,项目A,2026-12-31\nhttp://2.2.2.2:8080", "group": "项目A"}
+```
+
+```json
+{"ok": true, "created": 2, "updated": 0, "skipped": 0, "count": 2, "errors": []}
+```
+
+- 行格式：`url` / `标签,url,分组[,到期日[,备注]]`（逗号、Tab、`|` 均可）；
+  也接受 JSON 数组；重复 URL 按更新处理。
+- 到期日必须是 `YYYY-MM-DD`；已过期代理不会被 `pick_proxy` 分配。
+
+### PATCH `/mp/proxies/{pid}` — 到期/提取链接
+
+```json
+{"expires_on": "2026-12-31", "extract_url": "https://provider.example/extract?token=..."}
+```
+
+```json
+{"ok": true, "days_left": 63}
+```
+
+- `extract_url` 只落库、列表只返回 `has_extract_url`，不会回显明文。
+- `expires_on=""` 清空到期日；`extract_url=""` 清空链接。
 
 ### POST `/mp/renew/switch` — 手动续期（会切换会话）
 

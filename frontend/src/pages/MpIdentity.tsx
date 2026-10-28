@@ -7,12 +7,20 @@ import type { MpAccount } from "../types";
 
 export default function MpIdentity() {
   const { data, error, loading, reload } = useFetch(() => api.mpIdentity(), []);
+  const iso = useFetch(() => api.mpIsolation(), []);
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState<{ kind: "" | "ok" | "warn" | "err"; text: string } | null>(null);
 
   if (loading && !data) return <Loading rows={4} />;
   if (error) return <Notice kind="err">{error}</Notice>;
   if (!data) return null;
+
+  const isoById = new Map((iso.data?.items || []).map((x) => [x.id, x]));
+  const levelTag = (level?: string) =>
+    level === "high" ? <Tag kind="err">高关联</Tag>
+      : level === "medium" ? <Tag kind="warn">中关联</Tag>
+        : level === "low" ? <Tag kind="info">低关联</Tag>
+          : <Tag kind="ok">无重合</Tag>;
 
   const refresh = async (a: MpAccount) => {
     if (!confirm(`刷新「${a.label}」的 UA/屏幕/噪声身份？\n\n旧登录指纹会被清空，必须重新扫码登录才能生效。`)) return;
@@ -22,6 +30,7 @@ export default function MpIdentity() {
       const r = await api.mpRefreshProfile({ account_id: a.id });
       setMsg({ kind: "warn", text: r.warning });
       reload();
+      iso.reload();
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -53,7 +62,7 @@ export default function MpIdentity() {
           <table>
             <thead>
               <tr>
-                <th>号</th><th>身份</th><th>屏幕 / 硬件</th><th>GPU</th>
+                <th>号</th><th>身份</th><th>关联</th><th>屏幕 / 硬件</th><th>GPU</th>
                 <th>代理 / 组</th><th>问题</th><th>操作</th>
               </tr>
             </thead>
@@ -73,6 +82,10 @@ export default function MpIdentity() {
                     <div className="sub">
                       {a.ua ? a.ua.split("Chrome/").pop()?.split(" ")[0] : "全局 UA"}
                     </div>
+                  </td>
+                  <td>
+                    {levelTag(isoById.get(a.id)?.level)}
+                    <div className="num sub">{isoById.get(a.id)?.score ?? 0} 分</div>
                   </td>
                   <td>
                     <div className="num">{a.profile.viewport}</div>
@@ -105,6 +118,56 @@ export default function MpIdentity() {
               ))}
             </tbody>
           </table>
+        )}
+      </Card>
+
+      <Card
+        title="多号防关联评分"
+        sub={iso.data?.note || "登录指纹 / UA / 浏览器档案 / 代理 / exit IP / 地理坐标的重合度"}
+        extra={<button className="btn ghost sm" onClick={() => iso.reload()}>重新评分</button>}
+      >
+        {iso.error && <Notice kind="err">{iso.error}</Notice>}
+        {iso.loading && !iso.data && <Loading rows={2} />}
+        {iso.data && (
+          <>
+            <div className="row" style={{ marginBottom: 10 }}>
+              <Tag kind="err">高风险 {iso.data.summary.high}</Tag>
+              <Tag kind="warn">中风险 {iso.data.summary.medium}</Tag>
+              <Tag kind="info">低风险 {iso.data.summary.low}</Tag>
+              <Tag kind="ok">无重合 {iso.data.summary.clear}</Tag>
+              <span className="sub">
+                {iso.data.summary.accounts} 个号 · {iso.data.summary.pairs} 对重合
+              </span>
+            </div>
+            {iso.data.pairs.length === 0 ? (
+              <Empty title="没有发现关联重合" hint="各号的指纹、UA、代理与出口 IP 都不同" />
+            ) : (
+              <table>
+                <thead>
+                  <tr><th>风险</th><th>账号 A</th><th>账号 B</th><th>重合项</th><th>分数</th></tr>
+                </thead>
+                <tbody>
+                  {iso.data.pairs.map((p) => (
+                    <tr key={`${p.a_id}-${p.b_id}`}>
+                      <td>{levelTag(p.level)}</td>
+                      <td>{p.a_label}<div className="sub">id={p.a_id}</div></td>
+                      <td>{p.b_label}<div className="sub">id={p.b_id}</div></td>
+                      <td>
+                        <div className="row tight">
+                          {p.issues.map((x) => <Tag key={x} kind="warn">{x}</Tag>)}
+                        </div>
+                      </td>
+                      <td className="num">{p.score}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            <div className="sub" style={{ marginTop: 8 }}>
+              处理顺序：先换代理（代理池页），再刷新身份并重登；同一台电脑不要同时登录关联号。
+              ≥60 分建议立即处理。
+            </div>
+          </>
         )}
       </Card>
     </div>

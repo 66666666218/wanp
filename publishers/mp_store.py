@@ -24,6 +24,7 @@ def _row(r) -> MPAccount:
         note=r["note"] or "",
         updated_at=float(r["updated_at"] or 0.0),
         enabled=bool(r["enabled"]) if r["enabled"] is not None else True,
+        tags=r["tags"] or "",
     )
     blob = _decrypt(r["cookies_blob"] or "")
     if isinstance(blob, dict):
@@ -51,17 +52,17 @@ def save(acct: MPAccount) -> int:
                         (acct.bizuin,)).fetchone()
         if row:
             c.execute("""UPDATE mp_accounts SET name=?, nickname=?, cookies_blob=?,
-                         token=?, note=?, updated_at=? WHERE id=?""",
+                         token=?, note=?, tags=?, updated_at=? WHERE id=?""",
                       (acct.name, acct.nickname, blob, acct.token,
-                       acct.note, time.time(), row["id"]))
+                       acct.note, acct.tags or "", time.time(), row["id"]))
             c.commit()
             acct.id = int(row["id"])
             return acct.id
         cur = c.execute("""INSERT INTO mp_accounts
-                       (name, bizuin, nickname, cookies_blob, token, note,
-                        updated_at, created_at) VALUES (?,?,?,?,?,?,?,?)""",
+                       (name, bizuin, nickname, cookies_blob, token, note, tags,
+                        updated_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
                     (acct.name, acct.bizuin, acct.nickname, blob, acct.token,
-                     acct.note, time.time(), time.time()))
+                     acct.note, acct.tags or "", time.time(), time.time()))
         c.commit()
         acct.id = int(cur.lastrowid)
         return acct.id
@@ -120,6 +121,63 @@ def set_default(account_id: int) -> None:
         c.execute("UPDATE mp_accounts SET is_default=0")
         c.execute("UPDATE mp_accounts SET is_default=1 WHERE id=?", (int(account_id),))
         c.commit()
+
+
+# ---------------------------------------------------------------- 标签 / 批量
+def normalize_tags(text: str) -> str:
+    """逗号/顿号/分号分隔，去空去重，单标签 ≤20 字，最多 12 个。"""
+    raw = (text or "").replace("，", ",").replace("、", ",").replace(";", ",")
+    out: list[str] = []
+    for part in raw.split(","):
+        tag = part.strip()[:20]
+        if tag and tag not in out:
+            out.append(tag)
+    return ",".join(out[:12])
+
+
+def apply_tag_change(current: str, add: str = "", remove: str = "") -> str:
+    tags = [x for x in normalize_tags(current).split(",") if x]
+    add_list = [x for x in normalize_tags(add).split(",") if x]
+    remove_list = {x for x in normalize_tags(remove).split(",") if x}
+    for tag in add_list:
+        if tag not in tags:
+            tags.append(tag)
+    tags = [x for x in tags if x not in remove_list]
+    return normalize_tags(",".join(tags))
+
+
+def set_tags(account_id: int, tags: str) -> str | None:
+    value = normalize_tags(tags)
+    with closing_conn() as c:
+        cur = c.execute("UPDATE mp_accounts SET tags=? WHERE id=?",
+                        (value, int(account_id)))
+        c.commit()
+        return value if cur.rowcount > 0 else None
+
+
+def bulk_update(ids: Iterable[int], *, enabled: bool | None = None,
+                add_tags: str = "", remove_tags: str = "") -> int:
+    """批量启停/加标签/去标签。只动登录态行，不碰 cookie。"""
+    id_list = [int(x) for x in ids]
+    if not id_list:
+        return 0
+    marks = ",".join("?" for _ in id_list)
+    changed = 0
+    with closing_conn() as c:
+        rows = c.execute(f"SELECT id, tags FROM mp_accounts WHERE id IN ({marks})",
+                         id_list).fetchall()
+        for row in rows:
+            new_tags = apply_tag_change(row["tags"] or "", add_tags, remove_tags)
+            fields = ["tags=?"]
+            args: list = [new_tags]
+            if enabled is not None:
+                fields.append("enabled=?")
+                args.append(1 if enabled else 0)
+            args.append(int(row["id"]))
+            c.execute(f"UPDATE mp_accounts SET {', '.join(fields)} WHERE id=?", args)
+            changed += 1
+        c.commit()
+    return changed
 
 
 def default() -> MPAccount | None:

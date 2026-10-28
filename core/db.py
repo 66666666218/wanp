@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS mp_accounts (
     cookies_blob TEXT DEFAULT '',          -- Fernet 加密的 cookie json
     token        TEXT DEFAULT '',
     note         TEXT DEFAULT '',
+    tags         TEXT DEFAULT '',           -- 账号标签/分组，逗号分隔（项目A,矩阵1）
     enabled      INTEGER DEFAULT 1,
     is_default   INTEGER DEFAULT 0,
     updated_at   REAL,
@@ -184,6 +185,8 @@ CREATE TABLE IF NOT EXISTS mp_proxies (
     last_check  REAL DEFAULT 0,
     enabled     INTEGER DEFAULT 1,
     note        TEXT DEFAULT '',
+    expires_on  TEXT DEFAULT '',               -- YYYY-MM-DD；空 = 不过期
+    extract_url TEXT DEFAULT '',               -- 代理服务商的提取/续期链接（含 token，不返回前端）
     created_at  REAL
 );
 CREATE INDEX IF NOT EXISTS ix_mp_proxy_status ON mp_proxies(status, enabled);
@@ -306,6 +309,15 @@ def _migrate(c: sqlite3.Connection) -> None:
     pcols = {r[1] for r in c.execute("PRAGMA table_info(mp_proxies)")}
     if pcols and "group_name" not in pcols:
         c.execute("ALTER TABLE mp_proxies ADD COLUMN group_name TEXT DEFAULT ''")
+    if pcols and "expires_on" not in pcols:
+        c.execute("ALTER TABLE mp_proxies ADD COLUMN expires_on TEXT DEFAULT ''")
+    if pcols and "extract_url" not in pcols:
+        c.execute("ALTER TABLE mp_proxies ADD COLUMN extract_url TEXT DEFAULT ''")
+
+    # 账号标签（老库补齐）
+    acols = {r[1] for r in c.execute("PRAGMA table_info(mp_accounts)")}
+    if acols and "tags" not in acols:
+        c.execute("ALTER TABLE mp_accounts ADD COLUMN tags TEXT DEFAULT ''")
 
 
 @contextmanager
@@ -932,22 +944,54 @@ def renew_attempts(days: int = 14, account_id: int | None = None,
 
 
 # ---------------------------------------------------------------- 代理池
-def add_proxy(label: str, url: str, note: str = "", group_name: str = "") -> int:
+def add_proxy(label: str, url: str, note: str = "", group_name: str = "",
+              expires_on: str = "", extract_url: str = "") -> int:
     """新增/复用一个代理（按 url 去重）。"""
+    pid, _ = add_proxy_ex(label, url, note=note, group_name=group_name,
+                          expires_on=expires_on, extract_url=extract_url)
+    return pid
+
+
+def add_proxy_ex(label: str, url: str, note: str = "", group_name: str = "",
+                 expires_on: str = "", extract_url: str = "") -> tuple[int, bool]:
+    """返回 (id, 是否新建)。批量导入时用 created 区分新增/更新。"""
     with closing(connect()) as c:
         row = c.execute("SELECT id FROM mp_proxies WHERE url=?", (url,)).fetchone()
         if row:
-            c.execute("UPDATE mp_proxies SET label=?, note=?, group_name=?, "
-                      "enabled=1 WHERE id=?",
-                      (label or "", note or "", group_name or "", int(row[0])))
+            c.execute(
+                "UPDATE mp_proxies SET label=?, note=?, group_name=?, enabled=1, "
+                "expires_on=COALESCE(NULLIF(?, ''), expires_on), "
+                "extract_url=COALESCE(NULLIF(?, ''), extract_url) WHERE id=?",
+                (label or "", note or "", group_name or "", expires_on or "",
+                 extract_url or "", int(row[0])))
             c.commit()
-            return int(row[0])
+            return int(row[0]), False
         cur = c.execute(
-            "INSERT INTO mp_proxies (label, url, group_name, note, created_at) "
-            "VALUES (?,?,?,?,?)",
-            (label or "", url, group_name or "", note or "", time.time()))
+            "INSERT INTO mp_proxies (label, url, group_name, note, expires_on, "
+            "extract_url, created_at) VALUES (?,?,?,?,?,?,?)",
+            (label or "", url, group_name or "", note or "", expires_on or "",
+             extract_url or "", time.time()))
         c.commit()
-        return int(cur.lastrowid)
+        return int(cur.lastrowid), True
+
+
+def update_proxy_meta(proxy_id: int, *, expires_on: str | None = None,
+                      extract_url: str | None = None,
+                      note: str | None = None) -> bool:
+    fields: list[str] = []
+    args: list = []
+    for col, val in (("expires_on", expires_on), ("extract_url", extract_url),
+                     ("note", note)):
+        if val is not None:
+            fields.append(f"{col}=?")
+            args.append(val)
+    if not fields:
+        return False
+    args.append(int(proxy_id))
+    with closing(connect()) as c:
+        cur = c.execute(f"UPDATE mp_proxies SET {', '.join(fields)} WHERE id=?", args)
+        c.commit()
+        return cur.rowcount > 0
 
 
 def list_proxies(enabled_only: bool = False,
@@ -985,14 +1029,18 @@ def delete_proxy(proxy_id: int) -> bool:
 def pick_proxy(seed: str, group_name: str = "") -> str:
     """按 seed 稳定选一个可用代理：优先 healthy，其次 slow/unknown。
 
-    ★ 失败代理（status=failed）**永不分配**；全组都失败时返回空（宁可本机 IP，
-      也不要把请求打到已知坏代理上）。group_name 为空表示全池。
+    ★ 失败代理（status=failed）**永不分配**；已过期的代理也不会分配；
+      全组都不可用时返回空（宁可本机 IP，也不要把请求打到坏代理上）。
     """
     rows = list_proxies(enabled_only=True, group_name=group_name or None)
     if not rows:
         return ""
-    usable = [r for r in rows if (r["status"] or "unknown") in
-              ("healthy", "slow", "unknown", "")]
+    today = time.strftime("%Y-%m-%d")
+    usable = [
+        r for r in rows
+        if (r["status"] or "unknown") in ("healthy", "slow", "unknown", "")
+        and (not r["expires_on"] or str(r["expires_on"]) >= today)
+    ]
     if not usable:
         return ""
     healthy = [r for r in usable if (r["status"] or "") == "healthy"]

@@ -25,6 +25,8 @@ export default function MpProxy() {
   const [bind, setBind] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState<{ kind: "" | "ok" | "warn" | "err"; text: string } | null>(null);
+  const [importText, setImportText] = useState("");
+  const [importGroup, setImportGroup] = useState("");
 
   if (loading && !data) return <Loading rows={4} />;
   if (error) return <Notice kind="err">{error}</Notice>;
@@ -69,6 +71,49 @@ export default function MpProxy() {
     setBusy(`del-${id}`);
     try {
       await api.mpDeleteProxy(id);
+      reload();
+    } catch (e) {
+      setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const importMany = async () => {
+    setBusy("import");
+    setMsg(null);
+    try {
+      const r = await api.mpImportProxies(importText, importGroup);
+      setMsg({
+        kind: r.errors.length ? "warn" : "ok",
+        text: `新增 ${r.created} 个，更新 ${r.updated} 个，跳过 ${r.skipped} 个` +
+          (r.errors.length ? `；${r.errors.slice(0, 3).join("；")}` : ""),
+      });
+      if (r.count) setImportText("");
+      reload();
+    } catch (e) {
+      setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const setMeta = async (p: { id: number; expires_on: string; has_extract_url: boolean }) => {
+    const expires = prompt("到期日 YYYY-MM-DD（留空 = 不过期）", p.expires_on || "");
+    if (expires === null) return;
+    const extract = prompt(
+      "提取/续期链接（留空 = 不变；输入 - 清空）\n注意：链接通常含服务商 token，只存本机。",
+      "",
+    );
+    if (extract === null) return;
+    setBusy(`meta-${p.id}`);
+    try {
+      await api.mpUpdateProxy(p.id, {
+        expires_on: expires.trim(),
+        ...(extract.trim() === "-" ? { extract_url: "" }
+          : extract.trim() ? { extract_url: extract.trim() } : {}),
+      });
+      setMsg({ kind: "ok", text: "代理信息已保存" });
       reload();
     } catch (e) {
       setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
@@ -132,6 +177,24 @@ export default function MpProxy() {
         </div>
       </Card>
 
+      <Card title="批量导入" sub="每行一条：url 或 标签,url,分组,到期日；也支持 JSON 数组">
+        <div className="row">
+          <div className="field" style={{ flex: 3 }}>
+            <label>代理列表</label>
+            <textarea rows={5} value={importText} onChange={(e) => setImportText(e.target.value)}
+              placeholder={"socks5://user:pass@1.2.3.4:1080\n上海电信,socks5://user:pass@5.6.7.8:1080,项目A,2026-12-31"}
+              style={{ fontFamily: "ui-monospace, Consolas, monospace", fontSize: 12 }} />
+          </div>
+          <div className="field" style={{ flex: 1 }}>
+            <label>默认分组</label>
+            <input value={importGroup} onChange={(e) => setImportGroup(e.target.value)} placeholder="项目A" />
+            <button className="btn" disabled={busy === "import" || !importText.trim()} onClick={importMany}>
+              {busy === "import" ? "导入中…" : "批量导入"}
+            </button>
+          </div>
+        </div>
+      </Card>
+
       <Card
         title="代理池"
         sub=">500ms=slow；failed 永不分配，不跨组回退"
@@ -145,7 +208,7 @@ export default function MpProxy() {
           <table>
             <thead>
               <tr>
-                <th>id</th><th>标签</th><th>URL</th><th>分组</th><th>状态</th>
+                <th>id</th><th>标签</th><th>URL</th><th>分组</th><th>到期</th><th>状态</th>
                 <th>延迟 / exit IP</th><th>最近体检</th><th>绑定账号</th><th>操作</th>
               </tr>
             </thead>
@@ -156,6 +219,25 @@ export default function MpProxy() {
                   <td>{p.label || "-"}</td>
                   <td className="sub" style={{ maxWidth: 260, wordBreak: "break-all" }}>{p.url}</td>
                   <td>{p.group || "-"}</td>
+                  <td>
+                    {p.expires_on ? (
+                      <>
+                        <Tag kind={(p.days_left ?? 99) <= 3 ? "err" : (p.days_left ?? 99) <= 7 ? "warn" : "plain"}>
+                          {p.expires_on}
+                        </Tag>
+                        <div className="sub">
+                          {p.days_left == null ? "" : p.days_left < 0 ? `已过期 ${-p.days_left} 天` : `剩 ${p.days_left} 天`}
+                        </div>
+                      </>
+                    ) : <span className="sub">不过期</span>}
+                    <div className="row tight" style={{ marginTop: 4 }}>
+                      <button className="btn ghost sm" style={{ height: 24 }}
+                        disabled={busy === `meta-${p.id}`} onClick={() => setMeta(p)}>
+                        设置
+                      </button>
+                      {p.has_extract_url && <Tag kind="info">提取链接</Tag>}
+                    </div>
+                  </td>
                   <td><Tag kind={kindOf(p.status)}>{p.status}</Tag></td>
                   <td>
                     <div className="num">{p.latency_ms}ms</div>

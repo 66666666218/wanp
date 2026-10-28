@@ -474,8 +474,9 @@ export interface MpAccount {
   has_fingerprint: boolean;
   ua: string;
   proxy: string;
-  proxy_raw: string;
   proxy_group: string;
+  tags: string;
+  tags_list: string[];
   profile: MpProfileBrief;
   note: string;
   updated_at: number;
@@ -511,6 +512,10 @@ export interface MpProxy {
   exit_ip: string;
   last_check: number;
   enabled: boolean;
+  expires_on: string;
+  days_left: number | null;
+  has_extract_url: boolean;
+  note: string;
 }
 
 export interface MpProxiesResponse {
@@ -618,4 +623,45 @@ export interface BackupItem {
   counts: Record<string, number>;
   files: string[];
   download_url: string;
+}
+
+export interface MpIsolationItem {
+  id: number;
+  label: string;
+  enabled: boolean;
+  proxy: string;
+  proxy_group: string;
+  fingerprint: boolean;
+  ua: string;
+  profile: MpProfileBrief;
+  own_issues: string[];
+  issues: string[];
+  conflicts_with: number[];
+  score: number;
+  level: "high" | "medium" | "low" | "clear";
+}
+
+export interface MpIsolationPair {
+  a_id: number;
+  b_id: number;
+  a_label: string;
+  b_label: string;
+  score: number;
+  level: "high" | "medium" | "low";
+  issues: string[];
+}
+
+export interface MpIsolationResponse {
+  items: MpIsolationItem[];
+  pairs: MpIsolationPair[];
+  summary: {
+    high: number;
+    medium: number;
+    low: number;
+    clear: number;
+    accounts: number;
+    pairs: number;
+  };
+  weights: Record<string, number>;
+  note: string;
 }

@@ -17,19 +17,23 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from config.settings import settings
-from core import db, licensing
+from core import db, licensing, mp_isolation, proxy_pool
 from publishers import mp_renew, mp_session, mp_store
 from publishers.mp_session import MPLoginError
 from server import mp_jobs
 from server.schemas import (
+    MpBulkIn,
     MpEnableIn,
     MpImportIn,
     MpLoginIn,
     MpProxyAssignIn,
     MpProxyCheckIn,
+    MpProxyImportIn,
     MpProxyIn,
+    MpProxyMetaIn,
     MpRefreshProfileIn,
     MpSwitchIn,
+    MpTagsIn,
 )
 
 router = APIRouter(tags=["mp"])
@@ -119,8 +123,9 @@ def _account_view(a) -> dict:
         "has_fingerprint": bool(a.fingerprint),
         "ua": a.ua,
         "proxy": _mask_proxy(a.proxy),
-        "proxy_raw": a.proxy,
         "proxy_group": a.proxy_group,
+        "tags": a.tags or "",
+        "tags_list": [x for x in (a.tags or "").split(",") if x],
         "profile": _profile_brief(prof),
         "note": a.note,
         "updated_at": a.updated_at,
@@ -160,8 +165,12 @@ def _res_dict(res) -> dict:
 
 # ---------------------------------------------------------------- 账号
 @router.get("/mp/accounts")
-def list_accounts(days: int = Query(14, ge=1, le=90)) -> dict:
+def list_accounts(days: int = Query(14, ge=1, le=90),
+                  tag: str = Query("", description="按标签精确筛选")) -> dict:
     accts = mp_store.list_all()
+    tag = (tag or "").strip()
+    if tag:
+        accts = [a for a in accts if tag in (a.tags or "").split(",")]
     latest = _latest_map(days)
     items = []
     for a in accts:
@@ -169,6 +178,37 @@ def list_accounts(days: int = Query(14, ge=1, le=90)) -> dict:
         v.update(latest.get(int(a.id or 0), {}))
         items.append(v)
     return {"items": items, "count": len(items)}
+
+
+@router.get("/mp/tags")
+def list_tags() -> dict:
+    tags: dict[str, int] = {}
+    for a in mp_store.list_all():
+        for tag in (a.tags or "").split(","):
+            if tag:
+                tags[tag] = tags.get(tag, 0) + 1
+    return {"items": [{"tag": k, "count": v}
+                      for k, v in sorted(tags.items(), key=lambda x: (-x[1], x[0]))]}
+
+
+@router.post("/mp/accounts/bulk")
+def bulk_accounts(body: MpBulkIn) -> dict:
+    changed = mp_store.bulk_update(
+        body.ids, enabled=body.enabled,
+        add_tags=body.add_tags, remove_tags=body.remove_tags,
+    )
+    return {"ok": True, "changed": changed}
+
+
+@router.post("/mp/accounts/{aid}/tags")
+def set_account_tags(aid: int, body: MpTagsIn) -> dict:
+    if mp_store.get(aid) is None:
+        raise HTTPException(404, detail="账号不存在")
+    tags = mp_store.set_tags(aid, body.tags)
+    if tags is None:
+        raise HTTPException(404, detail="账号不存在")
+    return {"ok": True, "tags": tags,
+            "tags_list": [x for x in tags.split(",") if x]}
 
 
 @router.post("/mp/accounts/{aid}/enable")
@@ -336,6 +376,12 @@ def identity() -> dict:
             "count": len(items)}
 
 
+@router.get("/mp/isolation")
+def isolation(include_disabled: bool = Query(False)) -> dict:
+    """多号防关联评分：登录指纹/UA/档案/代理/exit IP/地理重合度。"""
+    return mp_isolation.audit(include_disabled=include_disabled)
+
+
 @router.post("/mp/refresh-profile")
 def refresh_profile(body: MpRefreshProfileIn) -> dict:
     acct = mp_store.get(body.account_id)
@@ -405,6 +451,10 @@ def list_proxies() -> dict:
         "exit_ip": r["exit_ip"] or "",
         "last_check": r["last_check"] or 0,
         "enabled": bool(r["enabled"]),
+        "expires_on": r["expires_on"] or "",
+        "days_left": proxy_pool.days_left(r["expires_on"] or ""),
+        "has_extract_url": bool(r["extract_url"]),
+        "note": r["note"] or "",
     } for r in rows]
     counts: dict[str, int] = {}
     for x in items:
@@ -414,9 +464,38 @@ def list_proxies() -> dict:
 
 @router.post("/mp/proxies")
 def add_proxy(body: MpProxyIn) -> dict:
-    pid = db.add_proxy(body.label or _mask_proxy(body.url), body.url,
-                       body.note, body.group)
+    try:
+        url = proxy_pool.validate_url(body.url)
+        pid = db.add_proxy(body.label or _mask_proxy(url), url,
+                           body.note, body.group)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, detail=f"保存失败: {exc}") from exc
     return {"ok": True, "id": pid}
+
+
+@router.post("/mp/proxies/import")
+def import_proxies(body: MpProxyImportIn) -> dict:
+    result = proxy_pool.import_text(body.text, body.group)
+    return {"ok": not result.errors or (result.created + result.updated) > 0,
+            **result.as_dict()}
+
+
+@router.patch("/mp/proxies/{pid}")
+def update_proxy(pid: int, body: MpProxyMetaIn) -> dict:
+    if body.expires_on is not None and body.expires_on:
+        try:
+            from datetime import date
+
+            date.fromisoformat(body.expires_on)
+        except ValueError as exc:
+            raise HTTPException(400, detail="到期日格式应为 YYYY-MM-DD") from exc
+    ok = db.update_proxy_meta(
+        pid, expires_on=body.expires_on, extract_url=body.extract_url,
+        note=body.note,
+    )
+    if not ok:
+        raise HTTPException(404, detail="代理不存在或没有可更新字段")
+    return {"ok": True, "days_left": proxy_pool.days_left(body.expires_on or "")}
 
 
 @router.delete("/mp/proxies/{pid}")

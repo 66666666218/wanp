@@ -277,6 +277,8 @@ class MPAccount:
     proxy_group: str = ""
     #: 登录时使用的浏览器 profile（JSON：viewport/device_scale_factor/locale/timezone）
     browser_profile: str = ""
+    #: 账号标签/分组（逗号分隔），用于筛选与批量操作
+    tags: str = ""
 
     @property
     def configured(self) -> bool:

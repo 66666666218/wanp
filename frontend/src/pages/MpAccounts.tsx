@@ -255,6 +255,8 @@ export default function MpAccounts() {
   const [busy, setBusy] = useState("");
   const [loginFor, setLoginFor] = useState<MpAccount | null | undefined>(undefined);
   const [importOpen, setImportOpen] = useState(false);
+  const [tagFilter, setTagFilter] = useState("");
+  const [selected, setSelected] = useState<number[]>([]);
 
   if (loading && !data) return <Loading rows={5} />;
   if (error) return <Notice kind="err">{error}</Notice>;
@@ -290,6 +292,39 @@ export default function MpAccounts() {
     });
   };
 
+  const allTags = Array.from(new Set(
+    accounts.items.flatMap((a) => a.tags_list || []),
+  )).sort();
+  const shown = tagFilter
+    ? accounts.items.filter((a) => (a.tags_list || []).includes(tagFilter))
+    : accounts.items;
+
+  const toggle = (id: number) => setSelected((prev) =>
+    prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]);
+
+  const bulk = (body: { enabled?: boolean | null; add_tags?: string; remove_tags?: string }) => {
+    if (selected.length === 0) return;
+    setBusy("bulk");
+    setMsg(null);
+    api.mpBulkAccounts(selected, body)
+      .then((r) => {
+        setMsg({ kind: "ok", text: `已更新 ${r.changed} 个账号` });
+        setSelected([]);
+        reload();
+      })
+      .catch((e) => setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) }))
+      .finally(() => setBusy(""));
+  };
+
+  const editTags = (a: MpAccount) => {
+    const next = prompt(`给「${a.label}」设置标签（逗号分隔）`, a.tags || "");
+    if (next === null) return;
+    act(`tags-${a.id}`, async () => {
+      await api.mpSetTags(a.id, next);
+      setMsg({ kind: "ok", text: "标签已保存" });
+    });
+  };
+
   return (
     <div style={{ display: "grid", gap: 14 }}>
       {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
@@ -308,6 +343,40 @@ export default function MpAccounts() {
         <Stat label="失败代理" value={healthData.proxies.counts.failed || 0} />
       </div>
 
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <div className="row tight">
+          <span className="sub">标签筛选</span>
+          <select value={tagFilter} onChange={(e) => setTagFilter(e.target.value)}>
+            <option value="">全部（{accounts.items.length}）</option>
+            {allTags.map((t) => (
+              <option key={t} value={t}>
+                {t}（{accounts.items.filter((a) => (a.tags_list || []).includes(t)).length}）
+              </option>
+            ))}
+          </select>
+        </div>
+        {selected.length > 0 && (
+          <div className="row tight">
+            <span className="sub">已选 {selected.length}</span>
+            <button className="btn ghost sm" disabled={busy === "bulk"}
+              onClick={() => bulk({ enabled: true })}>启用</button>
+            <button className="btn ghost sm" disabled={busy === "bulk"}
+              onClick={() => bulk({ enabled: false })}>停用</button>
+            <button className="btn ghost sm" disabled={busy === "bulk"}
+              onClick={() => {
+                const t = prompt("给选中账号添加标签（逗号分隔）");
+                if (t) bulk({ add_tags: t });
+              }}>加标签</button>
+            <button className="btn ghost sm" disabled={busy === "bulk"}
+              onClick={() => {
+                const t = prompt("从选中账号移除标签（逗号分隔）");
+                if (t) bulk({ remove_tags: t });
+              }}>去标签</button>
+            <button className="btn ghost sm" onClick={() => setSelected([])}>取消选择</button>
+          </div>
+        )}
+      </div>
+
       <Card
         title="账号与续期"
         sub="只建草稿 · 永不群发"
@@ -324,21 +393,35 @@ export default function MpAccounts() {
           <table>
             <thead>
               <tr>
+                <th style={{ width: 34 }}>
+                  <input type="checkbox"
+                    checked={shown.length > 0 && shown.every((a) => selected.includes(a.id))}
+                    onChange={(e) => setSelected(e.target.checked ? shown.map((a) => a.id) : [])} />
+                </th>
                 <th>号</th><th>状态</th><th>续期</th><th>指纹 / UA</th>
                 <th>代理 / 组</th><th>最近</th><th>下一步</th><th>操作</th>
               </tr>
             </thead>
             <tbody>
-              {accounts.items.map((a) => {
+              {shown.map((a) => {
                 const last = a.last;
                 const permit = last?.permit === 1;
                 const write = last?.write_ok === 1;
                 return (
                   <tr key={a.id}>
                     <td>
+                      <input type="checkbox" checked={selected.includes(a.id)}
+                        onChange={() => toggle(a.id)} />
+                    </td>
+                    <td>
                       <b>{a.label}</b>
                       <div className="sub">id={a.id} · bizuin={a.bizuin}</div>
                       {!a.nickname && <div className="sub">别名：{a.name}</div>}
+                      <div className="row tight" style={{ marginTop: 4 }}>
+                        {(a.tags_list || []).map((t) => <Tag key={t} kind="plain">{t}</Tag>)}
+                        <button className="btn ghost sm" style={{ height: 22, padding: "0 6px" }}
+                          onClick={() => editTags(a)}>标签</button>
+                      </div>
                     </td>
                     <td>
                       <div className="row tight">

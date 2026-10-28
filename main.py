@@ -2615,6 +2615,24 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
     from core import db
 
     action = getattr(a, "action", "list") or "list"
+    if action == "import":
+        from core import proxy_pool
+
+        path = (getattr(a, "file", "") or "").strip()
+        if not path:
+            print("  ✗ 缺 --file（每行 url 或 标签,url,分组[,到期日]）")
+            return 1
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"  ✗ 读取失败: {exc}")
+            return 1
+        res = proxy_pool.import_text(text, getattr(a, "group", "") or "")
+        print(f"  ✓ 新增 {res.created} · 更新 {res.updated} · 跳过 {res.skipped}")
+        for err in res.errors[:10]:
+            print(f"  ✗ {err}")
+        return 0 if (res.created + res.updated) or not res.errors else 1
+
     if action == "add":
         url = (getattr(a, "url", "") or "").strip()
         label = (getattr(a, "label", "") or "").strip()
@@ -2623,9 +2641,11 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
             return 1
         pid = db.add_proxy(label or _mask_proxy(url), url,
                            getattr(a, "note", "") or "",
-                           getattr(a, "group", "") or "")
+                           getattr(a, "group", "") or "",
+                           getattr(a, "expires", "") or "")
         print(f"  ✓ 代理已保存 id={pid} · {label or '-'} · "
-              f"组={getattr(a, 'group', '') or '-'} · {_mask_proxy(url)}")
+              f"组={getattr(a, 'group', '') or '-'} · {_mask_proxy(url)}"
+              + (f" · 到期 {a.expires}" if getattr(a, "expires", "") else ""))
         return 0
     if action == "delete":
         pid = int(getattr(a, "id", 0) or 0)
@@ -3590,13 +3610,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true", help="真的写库（默认 dry-run）")
     p.set_defaults(fn=cmd_mprefresh_profile)
 
-    p = sub.add_parser("mpproxy", help="代理池: list/add/check/assign/delete")
+    p = sub.add_parser("mpproxy", help="代理池: list/add/import/check/assign/delete")
     p.add_argument("action", nargs="?", default="list",
-                   choices=["list", "add", "check", "assign", "delete"])
+                   choices=["list", "add", "import", "check", "assign", "delete"])
     p.add_argument("--label", default="", help="代理标签, 如 上海·电信")
     p.add_argument("--url", default="", help="socks5://user:pass@host:port")
     p.add_argument("--note", default="")
     p.add_argument("--group", default="", help="代理分组（按项目/账号组隔离）")
+    p.add_argument("--expires", default="", help="到期日 YYYY-MM-DD（add）")
+    p.add_argument("--file", default="", help="批量导入文件（import）")
     p.add_argument("--id", type=int, default=0, help="代理 id（check/delete）")
     p.add_argument("--account", type=int, default=0, help="账号 id（assign）")
     p.add_argument("--proxy-id", type=int, default=0, help="代理 id（assign；0=清空）")

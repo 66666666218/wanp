@@ -166,3 +166,25 @@ class BackupCreateIn(BaseModel):
 
 class BackupRestoreIn(BaseModel):
     confirm: bool = Field(False, description="必须显式 true，防止误触")
+
+
+class MpTagsIn(BaseModel):
+    tags: str = Field("", max_length=300, description="逗号分隔；空 = 清空")
+
+
+class MpBulkIn(BaseModel):
+    ids: list[int] = Field(..., min_length=1, max_length=200)
+    enabled: bool | None = None
+    add_tags: str = Field("", max_length=300)
+    remove_tags: str = Field("", max_length=300)
+
+
+class MpProxyImportIn(BaseModel):
+    text: str = Field(..., min_length=1, description="每行一条；支持 label,url,group,expires")
+    group: str = Field("", description="未写分组时的默认组")
+
+
+class MpProxyMetaIn(BaseModel):
+    expires_on: str | None = Field(None, description="YYYY-MM-DD；空串 = 清空")
+    extract_url: str | None = Field(None, description="服务商提取/续期链接；不返回前端")
+    note: str | None = None
