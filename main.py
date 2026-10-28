@@ -1697,10 +1697,35 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     #   以前 mplogin 没传 select_account，等于自动点选功能只存在于 mpkeepalive 里，
     #   手工登录反而更容易落到列表第一项（小程序/别的号）。
     target_name = ""
-    if a.account:
-        old = mp_store.get(a.account)
-        if old:
-            target_name = old.nickname or old.name or ""
+    old_acct = mp_store.get(a.account) if a.account else None
+    if old_acct:
+        target_name = old_acct.nickname or old_acct.name or ""
+
+    # ---- 账号级浏览器身份：UA / 分辨率 / 指纹噪声 / 出口代理 ----
+    # 同一账号重登复用旧 profile；新账号按 bizuin/名称稳定生成，避免多号同指纹。
+    import json as _json
+    prof: dict = {}
+    if old_acct and old_acct.browser_profile:
+        try:
+            prof = _json.loads(old_acct.browser_profile)
+        except Exception:  # noqa: BLE001
+            prof = {}
+    seed = ((old_acct.bizuin if old_acct else "")
+            or (old_acct.name if old_acct else "")
+            or name or f"tmp-{int(time.time())}")
+    if not prof:
+        prof = mp_session.browser_profile(seed)
+    ua = (getattr(a, "ua", "") or (old_acct.ua if old_acct else "")
+          or prof.get("ua") or settings.mp_ua)
+    proxy = (getattr(a, "proxy", "") or (old_acct.proxy if old_acct else "")
+             or prof.get("proxy") or settings.mp_proxy)
+    vp = prof.get("viewport") or {"width": 1280, "height": 1024}
+    dpr = float(prof.get("device_scale_factor") or 1.0)
+    init_script = mp_session.profile_init_script(seed)
+    print(f"  浏览器身份: UA=Chrome/{ua.split('Chrome/')[-1].split(' ')[0] if 'Chrome/' in ua else '?'}"
+          f" · {vp.get('width')}x{vp.get('height')} · DPR={dpr:g}"
+          f" · 代理={'有' if proxy else '本机'}"
+          f" · seed={seed[:12]}")
     if not a.fast:
         print("  (用浏览器登录, 微信改接口也不受影响; 想走纯 HTTP 加 --fast)")
     try:
@@ -1716,11 +1741,20 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
                     print(f"  （弹二维码失败，请打开 {p}: {e}）")
 
             acct = fn(name, timeout=a.timeout, qr_png=qr, log=print,
-                      select_account=target_name, on_qr=_pop_qr)
+                      select_account=target_name, on_qr=_pop_qr,
+                      ua=ua, proxy=proxy, viewport=vp,
+                      device_scale_factor=dpr,
+                      timezone_id=prof.get("timezone_id", "Asia/Shanghai"),
+                      locale=prof.get("locale", "zh-CN"),
+                      init_script=init_script)
     except mp_session.MPLoginError as e:
         print(f"\n  ✗ 登录失败: {e}")
         print(f"  → 下一步: {e.hint}")
         return 1
+    # 无论浏览器/纯 HTTP，都把这次的身份固定到账号上。
+    acct.ua = ua
+    acct.proxy = proxy
+    acct.browser_profile = _json.dumps(prof, ensure_ascii=False)
 
     # ★ 扫码后先打印这个登录上下文能看到什么：测试号有没有生效、permit 是多少，
     #   在"按 bizuin 校验/保存"之前就能看到，避免又白扫一次。
@@ -2063,6 +2097,12 @@ def _mpimport_batch(a: argparse.Namespace) -> int:
             acct.nickname = str(ent["nickname"])
         if ent.get("fingerprint"):
             acct.fingerprint = str(ent["fingerprint"])
+        if ent.get("ua"):
+            acct.ua = str(ent["ua"])
+        if ent.get("proxy"):
+            acct.proxy = str(ent["proxy"])
+        if ent.get("browser_profile"):
+            acct.browser_profile = str(ent["browser_profile"])
         want_biz = str(ent.get("bizuin") or "")
         if want_biz and acct.bizuin and want_biz != acct.bizuin:
             print(f"    ✗ bizuin 不一致：文件 {want_biz}，实际 {acct.bizuin}，未保存")
@@ -2130,6 +2170,10 @@ def cmd_mpimport(a: argparse.Namespace) -> int:
         print(f"\n  ✗ 导入失败: {e}")
         print(f"  → 下一步: {e.hint}")
         return 1
+    # 账号级身份：显式参数优先，否则用全局默认；每个号可不同。
+    acct.ua = getattr(a, "ua", "") or acct.ua or settings.mp_ua
+    acct.proxy = (getattr(a, "proxy", "") or acct.proxy
+                  or settings.mp_proxy)
     if getattr(a, "dry_run", False):
         from publishers import mp_renew
         desc = mp_renew.describe_permit(acct)
@@ -2187,6 +2231,9 @@ def cmd_mpexport(a: argparse.Namespace) -> int:
             "cookie": "; ".join(f"{k}={v}" for k, v in x.cookies.items()),
             "token": x.token,
             "fingerprint": x.fingerprint or "",
+            "ua": x.ua or "",
+            "proxy": x.proxy or "",
+            "browser_profile": x.browser_profile or "",
             "note": x.note,
             "enabled": bool(x.enabled),
         })
@@ -3214,6 +3261,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="覆盖库里已有的号(按 id 取名字, 扫码成功按 bizuin 覆盖)")
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--qr", default="", help="二维码图片输出路径")
+    p.add_argument("--ua", default="",
+                   help="覆盖这个号的 UA（默认按账号生成独立的 Chrome 身份）")
+    p.add_argument("--proxy", default="",
+                   help="覆盖这个号的出口代理（如 socks5://u:p@host:port）")
     p.add_argument("--fast", action="store_true",
                    help="用纯 HTTP 流程(轻量, 但微信已改用非 XHR 轮询, 多数情况会失败)")
     p.add_argument("--require-permit", action="store_true",
@@ -3236,6 +3287,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cookie", default="", help="直接给 cookie 字符串")
     p.add_argument("--file", default="", help="从文本文件读 cookie")
     p.add_argument("--name", default="", help="给这个号起个名字")
+    p.add_argument("--ua", default="", help="这个号的 UA（默认用全局 MP_UA）")
+    p.add_argument("--proxy", default="", help="这个号的出口代理")
     p.add_argument("--batch", default="",
                    help="批量导入 JSON（[{name,cookie,nickname?,bizuin?}] 或 {name: cookie}）")
     p.add_argument("--renew", action="store_true", help="导入后立即验证 switch 续期")

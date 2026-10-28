@@ -30,6 +30,9 @@ def _row(r) -> MPAccount:
         a.cookies = blob.get("cookies") or {}
         a.fingerprint = blob.get("fingerprint") or ""
         a.renew_owner = str(blob.get("renew_owner") or "self")
+        a.ua = str(blob.get("ua") or "")
+        a.proxy = str(blob.get("proxy") or "")
+        a.browser_profile = str(blob.get("browser_profile") or "")
     return a
 
 
@@ -37,7 +40,10 @@ def save(acct: MPAccount) -> int:
     """按 bizuin 覆盖保存(同一号重复登录 = 刷新, 不堆行)。"""
     blob = _encrypt({"cookies": acct.cookies,
                      "fingerprint": acct.fingerprint or "",
-                     "renew_owner": acct.renew_owner or "self"})
+                     "renew_owner": acct.renew_owner or "self",
+                     "ua": acct.ua or "",
+                     "proxy": acct.proxy or "",
+                     "browser_profile": acct.browser_profile or ""})
     with closing_conn() as c:
         row = c.execute("SELECT id FROM mp_accounts WHERE bizuin=?",
                         (acct.bizuin,)).fetchone()

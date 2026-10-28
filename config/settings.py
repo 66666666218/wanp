@@ -85,6 +85,9 @@ class Settings:
     # ★ 号续的每个号都走固定 SOCKS5（如广州电信），cookie+指纹+代理三者一致才像
     #   同一台设备；只换 cookie 不改出口，服务端可能把 switch 当成异常登录。
     mp_proxy: str = field(default_factory=lambda: _get("MP_PROXY", "") or _get("WX_PROXY", ""))
+    # 每号独立代理池（逗号分隔），按 bizuin/账号名稳定分配，避免多号同 IP。
+    # 留空则用 MP_PROXY（全局）/本机直连；显式 --proxy 优先于池。
+    mp_proxy_pool: str = field(default_factory=lambda: _get("MP_PROXY_POOL", ""))
     # mp 后台请求的 User-Agent。默认对齐号续内置浏览器的 Chrome 140；
     # 改这里会同时改 sec-ch-ua 头，避免 UA 与客户端提示头不一致。
     mp_ua: str = field(default_factory=lambda: _get(

@@ -1,5 +1,10 @@
 # 变更日志
 
+- [2026-10-28 21:24] FEAT: **多号不被关联**——账号级 `ua/proxy/browser_profile` 加密落库；`browser_profile(seed)` 按 bizuin/名称稳定生成 UA/分辨率/DPR/时区，`profile_init_script` 注入 Canvas/WebGL 噪声；`MP_PROXY_POOL` 按 bizuin 稳定分配代理；`session_from()` 与登录浏览器都使用账号自己的 UA/代理。实测 3 个 seed 的登录页 fingerprint 分别为 `34c045f9…/dd8dce1c…/1dce1e4e…`，互不相同 (Files: publishers/mp_session.py, publishers/mp_store.py, main.py, config/settings.py, .env.example, tests/test_mp_session.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 21:24] FEAT: `mplogin`/`mpimport`/`mpexport` 支持账号级 `--ua/--proxy`，批量导入 JSON 也接受 `ua/proxy/browser_profile` (Files: main.py)
+- [2026-10-28 21:24] DOCS: 写明“不填代理池仍共用本机 IP；要完全隔离必须每号一个固定出口” (Files: README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 21:24] TEST: 新增 3 条身份生成/应用测试；全量 838 passed / 1 skipped
+
 - [2026-10-28 20:23] CHORE: 自研 switch 闭环验证通过——顺心漫笔 switch 后新 session 仍 `permit=1/写可用`，`已更新存库的 cookie/token`；三层根因（旧cookie混用、未落库、指纹）全部修复，不再依赖号续。顺心鮟鱇待用其**自己的微信**重扫（测试号已绑到 wxid_2o7r3l0dhzod22） (Runtime: mp 草稿箱)
 - [2026-10-28 20:13] FIX: **自研 switch 的核心根因**——switch 后 cookie jar 同时存在登录时导入的**无域名旧 `slave_sid`** 与 `mp.weixin.qq.com` 下发的**新 `slave_sid`**；同一 session 发请求带两个值，服务端取旧的 → `get_acct_list` 200003/写不可用。修复：`_cookies_to_dict` 域名匹配 `weixin.qq.com` 的 cookie 优先；`switch_account` 成功后清空 jar 并用新值重建；switch 后重新刷 token 再复读. 实测对照：旧 session 200003，用新 cookie 新建 session `ret=0 permit=True` (Files: publishers/mp_session.py, publishers/mp_renew.py)
 - [2026-10-28 20:13] DOCS: 明确不依赖号续——号续只当过一次性 cookie 来源；本项目 `mpkeepalive` 自己 switch。破解号续 VIP 不做（绕过商业软件付费授权），只走自研链路 (Files: README.md, doc/mp后台接口备忘.md)

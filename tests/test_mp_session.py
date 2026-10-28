@@ -416,3 +416,43 @@ def test_sess_applies_proxy_and_ua_headers(monkeypatch):
     assert "Chrome/140" in s.headers["User-Agent"]
     assert '"140"' in s.headers["sec-ch-ua"]
     assert s.headers["sec-ch-ua-platform"] == '"Windows"'
+
+
+def test_browser_profile_is_stable_and_distinct():
+    """每个号要有自己稳定的浏览器身份，避免多号同指纹。"""
+    from publishers import mp_session
+
+    a = mp_session.browser_profile("biz-1")
+    assert a == mp_session.browser_profile("biz-1")
+    bs = [mp_session.browser_profile(f"biz-{i}") for i in range(8)]
+    combos = {(x["ua"], tuple(x["viewport"].values())) for x in bs}
+    assert len(combos) >= 3
+    assert all(x["locale"] == "zh-CN" and x["timezone_id"] == "Asia/Shanghai"
+               for x in bs)
+
+
+def test_browser_profile_assigns_proxy_from_pool(monkeypatch):
+    from config.settings import settings
+    from publishers import mp_session
+
+    monkeypatch.setattr(settings, "mp_proxy_pool",
+                        "socks5://p1:1,socks5://p2:2")
+    p = mp_session.browser_profile("biz-1")
+    assert p["proxy"] in {"socks5://p1:1", "socks5://p2:2"}
+
+
+def test_session_from_applies_account_identity(monkeypatch):
+    """HTTP 请求必须用账号自己的 UA/代理（和登录浏览器一致）。"""
+    from config.settings import settings
+    from publishers import mp_session
+
+    monkeypatch.setattr(settings, "mp_proxy", "")
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36")
+    acct = mp_session.MPAccount(name="号X", ua=ua,
+                                proxy="socks5://u:p@1.2.3.4:1080",
+                                cookies={"a": "b"})
+    s = mp_session.session_from(acct)
+    assert s.headers["User-Agent"] == ua
+    assert s.proxies["https"] == "socks5://u:p@1.2.3.4:1080"
+    assert '"139"' in s.headers["sec-ch-ua"]

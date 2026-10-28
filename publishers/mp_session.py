@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import time
 from dataclasses import dataclass, field, asdict
@@ -35,6 +36,84 @@ MP = "https://mp.weixin.qq.com"
 UA = (settings.mp_ua or
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+
+#: 每号独立浏览器身份库（多号不被关联）。seed = bizuin / 账号名。
+_PROFILE_UAS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+)
+_PROFILE_VIEWPORTS = (
+    (1280, 1024), (1366, 768), (1440, 900), (1536, 864), (1600, 900),
+)
+_PROFILE_GPUS = (
+    "ANGLE (AMD Radeon RX 5500 XT Direct3D11 vs_5_0 ps_5_0)",
+    "ANGLE (Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0)",
+    "ANGLE (NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0)",
+    "ANGLE (Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0)",
+)
+
+
+def _seed_int(seed: str) -> int:
+    return int(hashlib.md5(("gzhzdfw-profile:" + (seed or "default"))
+                           .encode("utf-8")).hexdigest()[:12], 16)
+
+
+def browser_profile(seed: str) -> dict:
+    """按账号生成稳定的浏览器身份（UA/分辨率/DPR/时区/代理）。"""
+    n = _seed_int(seed)
+    ua = _PROFILE_UAS[n % len(_PROFILE_UAS)]
+    w, h = _PROFILE_VIEWPORTS[(n >> 8) % len(_PROFILE_VIEWPORTS)]
+    dpr = (1.0, 1.25)[(n >> 16) % 2]
+    pool = [x.strip() for x in (settings.mp_proxy_pool or "").split(",") if x.strip()]
+    proxy = pool[(n >> 24) % len(pool)] if pool else ""
+    return {
+        "ua": ua,
+        "viewport": {"width": w, "height": h},
+        "device_scale_factor": dpr,
+        "locale": "zh-CN",
+        "timezone_id": "Asia/Shanghai",
+        "proxy": proxy,
+    }
+
+
+def profile_init_script(seed: str) -> str:
+    """给每个号注入确定的 Canvas/WebGL 噪声，让页面指纹真正不同。"""
+    n = _seed_int(seed)
+    gpu = _PROFILE_GPUS[(n >> 20) % len(_PROFILE_GPUS)]
+    noise = (n % 13) + 1
+    return f"""(() => {{
+      const NOISE = {noise};
+      try {{
+        const orig = HTMLCanvasElement.prototype.toDataURL;
+        HTMLCanvasElement.prototype.toDataURL = function(...a) {{
+          try {{
+            const ctx = this.getContext('2d');
+            if (ctx && this.width && this.height) {{
+              const d = ctx.getImageData(0, 0, this.width, this.height);
+              for (let i = 0; i < d.data.length; i += 997) {{
+                d.data[i] = (d.data[i] + NOISE) % 256;
+              }}
+              ctx.putImageData(d, 0, 0);
+            }}
+          }} catch (e) {{}}
+          return orig.apply(this, a);
+        }};
+      }} catch (e) {{}}
+      try {{
+        const g = WebGLRenderingContext.prototype.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function(p) {{
+          if (p === 37445) return 'Google Inc. (AMD)';
+          if (p === 37446) return {json.dumps(gpu)};
+          return g.apply(this, arguments);
+        }};
+      }} catch (e) {{}}
+    }})();"""
 
 # 扫码登录各阶段返回的 wx_errcode 含义(实测归纳, 官方无文档)
 _ERRCODE_HINT = {
@@ -96,6 +175,11 @@ class MPAccount:
     #: 谁负责续期：self=本项目 switch；haoxu=号续续期，本项目只同步凭证、不 switch
     #: ★ 两边同时 switch 会互相作废 session，必须二选一。
     renew_owner: str = "self"
+    #: 账号级浏览器身份（每号独立，避免多号被关联）
+    ua: str = ""
+    proxy: str = ""
+    #: 登录时使用的浏览器 profile（JSON：viewport/device_scale_factor/locale/timezone）
+    browser_profile: str = ""
 
     @property
     def configured(self) -> bool:
@@ -220,7 +304,13 @@ _HOME_HINT = "cgi-bin/home"
 def scan_login_browser(name: str, timeout: float = 300,
                        qr_png: str = "", log=print,
                        headless: bool = False, on_qr=None,
-                       select_account: str = "") -> MPAccount:
+                       select_account: str = "",
+                       ua: str = "", proxy: str = "",
+                       viewport: dict | None = None,
+                       device_scale_factor: float = 1.0,
+                       timezone_id: str = "Asia/Shanghai",
+                       locale: str = "zh-CN",
+                       init_script: str = "") -> MPAccount:
     """用 Playwright 打开真实登录页, 等扫码成功后导出 cookie。
 
     ★ headless=False(默认): 直接弹浏览器窗口, 用户扫窗口里的二维码最顺手。
@@ -229,6 +319,8 @@ def scan_login_browser(name: str, timeout: float = 300,
     ★ select_account: 扫码后若出现多账号列表，自动按昵称点选目标号。
       实测坑：微信同时有小程序/多个公众号时，默认会落在列表第一项，
       2026-10-27 两次扫成了 bizuin=3713663548 / 3322059370（后者是小程序）。
+    ★ ua/proxy/viewport/device_scale_factor/init_script: 账号级浏览器身份。
+      多号不被关联时，每个号用自己的一套（见 `browser_profile()`）。
 
     返回的 MPAccount 与 scan_login() 完全同构, 后续建草稿走同一套代码。
     """
@@ -238,13 +330,15 @@ def scan_login_browser(name: str, timeout: float = 300,
         raise MPLoginError("加载playwright", f"{e}",
                            "pip install playwright && playwright install chromium")
 
+    ua_or = ua or UA
+    proxy_or = proxy or settings.mp_proxy
     with sync_playwright() as p:
         launch_kw: dict = {"headless": headless}
-        if settings.mp_proxy:
-            # 号续登录/续期都走固定代理；登录浏览器也要走，否则 cookie 的
-            # 登录 IP 与后续请求 IP 不一致，服务端更容易判异常。
+        if proxy_or:
+            # 登录浏览器必须和后续 HTTP 请求走同一个出口，否则服务端会看到
+            # “登录 IP / 续期 IP”不一致。
             from urllib.parse import urlparse
-            u = urlparse(settings.mp_proxy)
+            u = urlparse(proxy_or)
             if u.scheme and u.hostname:
                 pd = {"server": f"{u.scheme}://{u.hostname}:{u.port or 1080}"}
                 if u.username:
@@ -253,12 +347,16 @@ def scan_login_browser(name: str, timeout: float = 300,
                     pd["password"] = u.password
                 launch_kw["proxy"] = pd
             else:
-                launch_kw["proxy"] = {"server": settings.mp_proxy}
+                launch_kw["proxy"] = {"server": proxy_or}
         b = p.chromium.launch(**launch_kw)
-        # device_scale_factor 调大, 二维码截图才够清晰(否则 122px 手机难扫)
-        ctx = b.new_context(user_agent=UA, device_scale_factor=3,
-                            locale="zh-CN", timezone_id="Asia/Shanghai",
-                            viewport={"width": 560, "height": 760})
+        vp = viewport or {"width": 1280, "height": 1024}
+        ctx = b.new_context(user_agent=ua_or, device_scale_factor=device_scale_factor,
+                            locale=locale, timezone_id=timezone_id, viewport=vp)
+        if init_script:
+            try:
+                ctx.add_init_script(init_script)
+            except Exception:  # noqa: BLE001 - 噪声注入失败不影响登录
+                pass
         pg = ctx.new_page()
         try:
             pg.bring_to_front()   # 计划任务/多窗口时把登录页提到最前，避免用户看不到
@@ -310,6 +408,16 @@ def scan_login_browser(name: str, timeout: float = 300,
         if qr_png:
             try:
                 el.screenshot(path=qr_png)
+                # 登录 profile 的 DPR 可能是 1.0（真实设备），二维码截图会偏小；
+                # 只为“弹到桌面给人扫”放大，不影响浏览器真实 DPR。
+                try:
+                    from PIL import Image
+                    im = Image.open(qr_png)
+                    if im.width < 400:
+                        im = im.resize((im.width * 3, im.height * 3), Image.LANCZOS)
+                        im.save(qr_png)
+                except Exception:  # noqa: BLE001
+                    pass
                 log(f"  二维码已存: {qr_png}")
                 if on_qr:
                     try:
@@ -398,7 +506,8 @@ def scan_login_browser(name: str, timeout: float = 300,
                        if "weixin.qq.com" in (c.get("domain") or "")}
         final_url = pg.url
         acct = MPAccount(name=name, cookies=raw_cookies,
-                         updated_at=_now(), note="browser")
+                         updated_at=_now(), note="browser",
+                         ua=ua_or, proxy=proxy_or)
         if captured["fingerprint"]:
             acct.fingerprint = captured["fingerprint"]
             log(f"  ✓ 已捕获登录指纹: {acct.fingerprint[:8]}…（switch 会原样复用）")
@@ -431,23 +540,24 @@ class MPLoginError(RuntimeError):
         super().__init__(f"[{step}] {detail}" + (f" → {hint}" if hint else ""))
 
 
-def _apply_identity(s: requests.Session) -> None:
-    """补齐出口代理 + UA-CH 头，尽量和号续内置浏览器的身份一致。
+def _apply_identity(s: requests.Session, ua: str = "", proxy: str = "") -> None:
+    """补齐 UA + 出口代理 + UA-CH 头；支持账号级覆盖。
 
-    ★ 号续的续期不是浏览器点页面，而是纯 HTTP；它把 cookie、fingerprint、
-      代理 IP、UA 四样固定成同一台“设备”。只带 cookie 不改出口/UA 时，
-      switchacct 可能被当成异常登录（同样的 cookie 在号续里却正常）。
+    ★ 多号不被关联：每个号必须用自己稳定的 UA / 指纹 / 代理。
+      传空则回退到全局 `MP_UA` / `MP_PROXY`。
     """
-    if settings.mp_proxy:
-        s.proxies.update({"http": settings.mp_proxy, "https": settings.mp_proxy})
-    m = re.search(r"Chrome/(\d+)", UA)
+    ua = ua or UA
+    s.headers["User-Agent"] = ua
+    proxy = proxy or settings.mp_proxy
+    if proxy:
+        s.proxies.update({"http": proxy, "https": proxy})
+    m = re.search(r"Chrome/(\d+)", ua)
     if m:
         v = m.group(1)
-        s.headers.setdefault(
-            "sec-ch-ua",
+        s.headers["sec-ch-ua"] = (
             f'"Chromium";v="{v}", "Not=A?Brand";v="24", "Google Chrome";v="{v}"')
-        s.headers.setdefault("sec-ch-ua-mobile", "?0")
-        s.headers.setdefault("sec-ch-ua-platform", '"Windows"')
+        s.headers["sec-ch-ua-mobile"] = "?0"
+        s.headers["sec-ch-ua-platform"] = '"Windows"'
 
 
 def _sess() -> requests.Session:
@@ -854,8 +964,10 @@ def import_cookie(raw: str, name: str = "", log=print) -> MPAccount:
 
 # ---------------- 登录态有效性 ----------------
 def session_from(acct: MPAccount) -> requests.Session:
-    """用存档 cookie 重建 session。"""
+    """用存档 cookie 重建 session；账号级 UA/代理优先。"""
     s = _sess()
+    if acct.ua or acct.proxy:
+        _apply_identity(s, acct.ua, acct.proxy)
     if acct.cookies:
         s.cookies.update(cookiejar_from_dict(acct.cookies))
     return s

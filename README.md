@@ -502,10 +502,9 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > 以及导入号续时带上的 `fingerprint`。三层不一致时，即使 cookie 有效，
 > `switch` 也可能被当成异常登录。
 >
-> **自研续期优先（不依赖号续会员）**：`mplogin` 登录后由本项目 `mpkeepalive` 每 20h
-> 执行 `switchacct`。已修复 switch 后“无域名旧 `slave_sid` + 域名新 `slave_sid`”混用
-> 导致 200003/写不可用的问题（域名 cookie 优先 + switch 后重建 jar + 刷新 token）。
-> 号续只作为可选的一次性 cookie 来源；`mpimport-haoxu --sync` 仅作备份方案，不依赖它续期。
+> **多号不被关联**：每号独立 UA / 分辨率 / DPR / Canvas·WebGL 噪声 / 指纹，
+> 以及账号级代理（`MP_PROXY_POOL` 按 bizuin 稳定分配，或 `mplogin --proxy`）。
+> 不填代理池时各号仍共用本机 IP；要完全隔离，必须每号一个固定出口。
 
 结论三选一：`publish`（≥62 分且无拦截且还有配额）/ `hold`（先存着）/ `skip`（不值得发）。
 **硬性拦截**永远优先于分数：已出过稿、同资源或同标题 14 天内发过、本批重复、未换取我方盘链、标题踩平台硬红线。

@@ -320,6 +320,19 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
   标 `renew_owner=haoxu`，`mpkeepalive` 会跳过这些号。**不作为主路径，不依赖会员。**
 - 破解号续 VIP 不做：那是绕过商业软件付费授权；本项目只走自研链路。
 
+### 多号不被关联：每号独立身份（2026-10-28）
+- 账号级身份字段（加密落库）：`ua` / `proxy` / `browser_profile`。
+- `browser_profile(seed)` 按 bizuin/账号名**稳定生成** UA、分辨率、DPR、时区；
+  `profile_init_script(seed)` 注入确定性的 Canvas/WebGL 噪声。实测三个 seed 的
+  登录页 `fingerprint` 分别为 `34c045f9…` / `dd8dce1c…` / `1dce1e4e…`，互不相同。
+- 出口代理：`MP_PROXY_POOL`（逗号分隔）按 bizuin 稳定分配；`MP_PROXY` 全局兜底；
+  `mplogin --proxy` / `mpimport --proxy` / 批量 JSON 的 `proxy` 显式优先。
+- `session_from(acct)` 用账号自己的 UA/代理；`scan_login_browser` 登录浏览器同样；
+  switch/编辑器/probe 全部一致。
+- ⚠ 不填代理池时，各号仍共用本机 IP，只是指纹不同；要完全不被关联，
+  必须给每个号配独立出口（一个号一个固定代理，不要轮换）。
+- 重登同一账号会复用已存的 `browser_profile`；新账号按 bizuin 生成新身份。
+
 ### switch 后写会话 200003 的根因（2026-10-28）
 - `switchacct` 成功（ret=0）后，cookie jar 里会同时存在：
   - 登录时导入的**无域名旧 `slave_sid`**；
