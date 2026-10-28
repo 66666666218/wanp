@@ -1,5 +1,8 @@
 # 变更日志
 
+- [2026-10-28 13:11] CHORE: 导入号6（有梦的男孩）cookie——验证可写，`permit=0`（该微信可见 1 个公众号 + 3 个小程序，但登录时未勾选「免扫码切换」），保守剩余约 2.2 天；已提醒用户这份 cookie 已在聊天中出现，建议用后重新登录作废 (Runtime: data/gzhzdfw.db)
+- [2026-10-28 13:11] DOCS: 新增 `doc/数据判断力评估-2026-10-28.md`——161 篇/17201 阅读、151 篇两日可比数据：能做账号分工/题材粗排/标题方向/渠道判断，不能做单篇预测/因果/权重调优（125/151 篇日增为 0，Top5 占 58.1%） (Files: doc/数据判断力评估-2026-10-28.md)
+
 - [2026-10-28 13:01] FEAT: 面向"只允许扫一次/只给一次 cookie"的接入闭环——`mplogin --require-permit`、`mpimport --require-permit` 会在登录/导入后立即验证 permit，permit=0 返回码 2 不假装成功；新增 `mpadopt [--apply]`，一次 permit=1 登录后把该上下文可见的多个公众号逐个 switch 并分别落库（实验，每个都复查 cookie） (Files: main.py, publishers/mp_renew.py, tests/test_mp_renew.py, tests/test_cli.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 13:01] FIX: 修正 `mplogin` 里"每 4h 保活即可长期免扫码"的过时文案；改为如实说明服务端会话按登录时间到期（54h~97h），一次扫码必须拿 permit=1 才能无人值守续期 (Files: main.py)
 - [2026-10-28 13:01] FIX: `mplogin` 未把目标昵称传给浏览器选号——自动点选只存在于 `mpkeepalive`，手工登录更容易落到列表第一项；现在按 `--account` 的昵称点选 (Files: main.py)
