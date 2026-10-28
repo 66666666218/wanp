@@ -1,5 +1,10 @@
 # 变更日志
 
+- [2026-10-28 20:13] FIX: **自研 switch 的核心根因**——switch 后 cookie jar 同时存在登录时导入的**无域名旧 `slave_sid`** 与 `mp.weixin.qq.com` 下发的**新 `slave_sid`**；同一 session 发请求带两个值，服务端取旧的 → `get_acct_list` 200003/写不可用。修复：`_cookies_to_dict` 域名匹配 `weixin.qq.com` 的 cookie 优先；`switch_account` 成功后清空 jar 并用新值重建；switch 后重新刷 token 再复读. 实测对照：旧 session 200003，用新 cookie 新建 session `ret=0 permit=True` (Files: publishers/mp_session.py, publishers/mp_renew.py)
+- [2026-10-28 20:13] DOCS: 明确不依赖号续——号续只当过一次性 cookie 来源；本项目 `mpkeepalive` 自己 switch。破解号续 VIP 不做（绕过商业软件付费授权），只走自研链路 (Files: README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 20:13] CHORE: 顺心漫笔(id=4) 在诊断 switch 时服务端已轮换 session，需一次重扫恢复；测试号/指纹仍在. 顺心鮟鱇测试号已确认成功，待用其微信登录 (Runtime: mp 草稿箱, data/gzhzdfw.db)
+- [2026-10-28 20:13] TEST: 全量 835 passed / 1 skipped
+
 - [2026-10-28 19:53] FEAT: 扫码登录捕获**真实设备指纹**（登录页 `prelogin/startlogin/ask` 的 `fingerprint`），落库后 `switch` 原样复用；解决“switch 用派生假指纹 → 会话被判 200003/写不可用” (Files: publishers/mp_session.py)
 - [2026-10-28 19:53] FIX: 扫码登录后**默认不再自动 switch**——实测登录后立刻 switch 会作废写会话；现在只做只读 permit/写权限验证并保留可写登录态，日常 switch 交给 `mpkeepalive` 每 20h（`_verify_renew_after_login(verify_switch=False)`） (Files: main.py)
 - [2026-10-28 19:53] FIX: 扫码落到同微信下另一个已存在号时不再丢弃——保存到该号自己的行并提示，顺心漫笔/顺心鮟鱇这类默认选中不再白扫；`mp_store.save` 回填 `acct.id`，续期流水归属正确 (Files: main.py, publishers/mp_store.py)

@@ -605,9 +605,22 @@ def scan_login(name: str, timeout: float = 180,
 
 
 def _cookies_to_dict(s: requests.Session) -> dict[str, str]:
-    out = {}
+    """导出 session cookie 为 dict。
+
+    ★ 2026-10-28 实测：switch 之后 jar 里会同时存在
+      - 登录时导入的**无域名**旧 `slave_sid`
+      - 服务端 Set-Cookie 下发的 `mp.weixin.qq.com` **新** `slave_sid`
+      直接按迭代顺序覆盖，可能把旧值写回库 → 新会话 200003（看起来像 switch 失败）。
+      所以**域名匹配 mp.weixin.qq.com 的 cookie 优先**，无域名的只补缺。
+    """
+    out: dict[str, str] = {}
     for c in s.cookies:
-        out[c.name] = c.value
+        domain = getattr(c, "domain", "") or ""
+        if domain and "weixin.qq.com" in domain:
+            out[c.name] = c.value
+    for c in s.cookies:
+        if c.name not in out:
+            out[c.name] = c.value
     return out
 
 

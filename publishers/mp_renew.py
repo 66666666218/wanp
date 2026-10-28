@@ -45,7 +45,7 @@ from core.log import log as _log
 from publishers import mp_session, mp_store
 from publishers.mp_draft import _fingerprint
 from publishers.mp_session import (MP, MPAccount, _cookies_to_dict, _safe_json,
-                                   session_from)
+                                   cookiejar_from_dict, session_from)
 
 SWITCH_URL = MP + "/cgi-bin/switchacct"
 # 201501 = 未授权使用切换账号能力（permit=0 时服务端固定返回）
@@ -246,6 +246,12 @@ def switch_account(acct: MPAccount, info: AcctInfo, s=None, token: str = "") -> 
     ret, err = _post_switch(s, token, info.username, _fingerprint(acct))
     if ret == 0:
         acct.cookies = _cookies_to_dict(s)
+        # ★ 关键：清掉 jar 里登录时的无域名旧 cookie，只留 switch 下发的新值。
+        #   否则下一次请求会同时带新旧 slave_sid，服务端取旧的 → 200003。
+        #   只对真正的 RequestsCookieJar 做；测试里的假 session 跳过。
+        if hasattr(s.cookies, "set_cookie"):
+            s.cookies.clear()
+            s.cookies.update(cookiejar_from_dict(acct.cookies))
         acct.updated_at = time.time()
         return True, "switch 续期成功（服务端已重签 slave 会话）"
     if ret == RET_NO_SWITCH_PERMIT:
@@ -491,7 +497,12 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
             switched = ok
             notes.append(msg)
             if switched:
-                # switch 成功后服务端会刷新 last_login_time，重新读一次才能算准
+                # switch 成功后服务端会刷新 last_login_time / 可能轮换 token，
+                # 重新刷一次 token 并用清理过旧 cookie 的 session 复读，才不会被
+                # 登录时导入的无域名旧 slave_sid 污染。
+                nt, _ = mp_session.refresh_token(acct, s)
+                if nt:
+                    token = nt
                 info2 = acct_info(acct, s=s, token=token)
                 if info2.ret == 0 and info2.last_login_ts:
                     info = info2

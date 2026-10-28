@@ -312,24 +312,26 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 - 第三方平台 `authorizer_refresh_token` 是官方长期方案，但需要企业主体、
   第三方平台 AppID/Secret、号主授权，属于另一套（官方 API）路线，不是 cookie 路线。
 
-### 模式选择：号续负责续期 vs 本项目接管（2026-10-28）
-- **前提**：号必须已经在号续里登录过，号续库里才有它的 cookie/token/fingerprint。
-  本项目只读 `%APPDATA%/haoxu/haoxu.db`，不修改号续。
-- **模式 A（推荐，零冲突）：号续续期，本项目只同步**
-  ```bash
-  python main.py mpimport-haoxu --sync        # 号续每天 00:01 续完后跑一次
-  ```
-  - 同步会导入最新 cookie/token/fingerprint，并把账号标成 `renew_owner=haoxu`；
-  - `mpkeepalive` 会**自动跳过**这些号，不会两边同时 `switch` 互相顶号；
-  - 本项目用这份凭证发稿，凭证随号续每天刷新。
-- **模式 B（本项目接管）**
-  ```bash
-  python main.py mpimport-haoxu --account 6 --renew
-  ```
-  - 立即 `switch` 验证一次，`renew_owner` 改成 `self`；
-  - **必须在号续里关掉该号的自动续期**，否则两边会互相作废 session。
-- 默认导入（不带 `--sync`/`--renew`）按**模式 A**处理（owner=haoxu），避免误接管。
-- 当前 5 个号不在号续库里；要读凭证，先把它们逐个登进号续。
+### 模式选择：自研续期优先（不依赖号续会员）
+- **自研（默认）**：`mplogin` 登录后由本项目 `mpkeepalive` 每 20h `switchacct`。
+  已修复 switch 后新旧 `slave_sid` 混用的问题（见下节）。
+- **号续同步（仅备份）**：号已经在号续里登录过时，可用
+  `python main.py mpimport-haoxu --sync` 只读同步最新 cookie/token/fingerprint，
+  标 `renew_owner=haoxu`，`mpkeepalive` 会跳过这些号。**不作为主路径，不依赖会员。**
+- 破解号续 VIP 不做：那是绕过商业软件付费授权；本项目只走自研链路。
+
+### switch 后写会话 200003 的根因（2026-10-28）
+- `switchacct` 成功（ret=0）后，cookie jar 里会同时存在：
+  - 登录时导入的**无域名旧 `slave_sid`**；
+  - 服务端 `Set-Cookie` 下发的 `mp.weixin.qq.com` **新 `slave_sid`**。
+- 同一个 session 再发请求会同时带两个值，服务端取到旧的 → `get_acct_list` 200003、
+  编辑器打不开，看起来像 switch 失败。实测对照：旧 session 200003，
+  用新 cookie 新建 session 立即 `ret=0 / permit=1`。
+- 修复：
+  1. `_cookies_to_dict()` 域名匹配 `weixin.qq.com` 的 cookie 优先，无域名只补缺；
+  2. `switch_account()` 成功后清空 jar，用新值重建；
+  3. switch 后重新刷 token 再复读 `get_acct_list`。
+- 这也是“号续能续、我们自己 switch 后写不可用”的真正原因，不是 permit/指纹问题。
 
 ### 本项目的续期策略（2026-10-28 起：按观测寿命而不是固定 4 天）
 - **真实到期** = `last_login_time + 会话寿命`。寿命不是固定 4 天：
