@@ -60,12 +60,14 @@ def test_renew_owner_roundtrip(tmp_path, monkeypatch):
     a = MPAccount(name="号X", bizuin="123456", cookies={"slave_sid": "s"},
                   token="tok", fingerprint="fp", renew_owner="haoxu",
                   ua="UA-TEST", proxy="socks5://u:p@1.2.3.4:1080",
+                  proxy_group="G1",
                   browser_profile='{"viewport":{"width":1280,"height":1024}}')
     aid = mp_store.save(a)
     got = mp_store.get(aid)
     assert got is not None and got.renew_owner == "haoxu"
     assert got.ua == "UA-TEST"
     assert got.proxy == "socks5://u:p@1.2.3.4:1080"
+    assert got.proxy_group == "G1"
     assert "1280" in got.browser_profile
     got.renew_owner = "self"
     mp_store.save(got)

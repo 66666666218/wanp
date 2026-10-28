@@ -1,5 +1,8 @@
 # 变更日志
 
+- [2026-10-28 22:51] FEAT(P1-4): 代理分组 + 失败自动转移——`mp_proxies.group_name`；`mpproxy add --group`；`pick_proxy(seed, group)` 只在本组选、failed 永不分配、不跨组回退；账号新增 `proxy_group`，`mplogin --group`/`mprefresh-profile --group` 指定；登录/刷新身份时旧代理 failed 或换组自动在本组重选；`mpls`/`mpidentity` 显示组 (Files: core/db.py, publishers/mp_session.py, publishers/mp_store.py, publishers/mp_renew.py, main.py, tests/test_proxies.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md, doc/号续机制拆解与自研对比-2026-10-28.md)
+- [2026-10-28 22:51] TEST: 新增代理分组/失败排除测试；全量 846 passed / 1 skipped
+
 - [2026-10-28 22:07] FEAT(P0): 续期判定对齐号续——① switch 后显式 GET home 同步（302/登录页判定），失败记 `home_sync_failed` 且新 cookie 仍落库；② `RenewResult.reason` + `renew_attempts.reason` 结构化原因（ok/dead/suspended/not_permitted/no_fingerprint/already_renewed_today/not_due/home_sync_failed/switch_failed/network/token/backoff）；③ 退避状态 15m→1h→4h，终端原因 24h 不重试，成功清空；④ `_same_local_day` 实现每天只续一次；⑤ 无指纹拒绝硬 switch (Files: publishers/mp_renew.py, core/db.py, main.py, tests/conftest.py, tests/test_mp_renew.py)
 - [2026-10-28 22:07] FEAT(P0): 指纹档案补齐号续维度——UA Chrome 142-138、1920×1080/2560×1440/4096×2304、DPR 1/1.25/1.5、hardwareConcurrency 4/8/10/12、deviceMemory 4/8/16、电池、地理、Canvas/WebGL/Audio 噪声、WebRTC 禁用；实测 3 seed 指纹互不相同、CPU/内存覆盖生效；新增 `mprefresh-profile --account N --apply`（清空旧指纹，需重登） (Files: publishers/mp_session.py, main.py, tests/test_mp_session.py, tests/test_cli.py)
 - [2026-10-28 22:07] FEAT(P1): 代理池表 `mp_proxies`（label/url/status/latency/exit_ip/last_check/enabled）+ `mpproxy list/add/check/assign/delete`；>500ms 判 slow，healthy 优先分配；`browser_profile` 优先从池选代理；新增 `mpidentity` 身份体检（指纹/UA/代理/屏幕）；`mpls` 显示代理归属；requirements 补 PySocks (Files: core/db.py, publishers/mp_session.py, main.py, tests/test_cli.py, requirements.txt, README.md, doc/mp后台接口备忘.md)

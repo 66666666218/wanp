@@ -816,8 +816,9 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
     except Exception:  # noqa: BLE001
         prof = {}
     seed = acct.bizuin or acct.name or "renew"
+    qr_group = acct.proxy_group or ""
     if not prof:
-        prof = mp_session.browser_profile(seed)
+        prof = mp_session.browser_profile(seed, qr_group)
     qr_ua = acct.ua or prof.get("ua") or settings.mp_ua
     qr_proxy = acct.proxy or prof.get("proxy") or settings.mp_proxy
     qr_vp = prof.get("viewport") or {"width": 1280, "height": 1024}
@@ -832,7 +833,7 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
             device_scale_factor=qr_dpr,
             timezone_id=prof.get("timezone_id", "Asia/Shanghai"),
             locale=prof.get("locale", "zh-CN"),
-            init_script=mp_session.profile_init_script(seed))
+            init_script=mp_session.profile_init_script(seed, qr_group))
     except Exception as e:  # noqa: BLE001 - 扫码失败返回结果，不抛出
 
         mark_qr_attempt(acct, False, f"{type(e).__name__}: {e}")
@@ -860,6 +861,7 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
     new.enabled = acct.enabled
     new.ua = qr_ua
     new.proxy = qr_proxy
+    new.proxy_group = qr_group
     new.browser_profile = json.dumps(prof, ensure_ascii=False)
     try:
         mp_store.save(new)

@@ -1706,6 +1706,9 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     # ---- 账号级浏览器身份：UA / 分辨率 / 指纹噪声 / 出口代理 ----
     # 同一账号重登复用旧 profile；新账号按 bizuin/名称稳定生成，避免多号同指纹。
     import json as _json
+    from core import db as _db
+    group = (getattr(a, "group", "") or
+             (old_acct.proxy_group if old_acct else ""))
     prof: dict = {}
     if old_acct and old_acct.browser_profile:
         try:
@@ -1716,14 +1719,31 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
             or (old_acct.name if old_acct else "")
             or name or f"tmp-{int(time.time())}")
     if not prof:
-        prof = mp_session.browser_profile(seed)
+        prof = mp_session.browser_profile(seed, group)
+    else:
+        prof.setdefault("proxy_group", group)
+    # 代理自动失败转移：旧代理 failed 或换了组时，重新从池里选一个可用代理。
+    old_proxy_failed = False
+    if old_acct and old_acct.proxy:
+        try:
+            pr = next((r for r in _db.list_proxies()
+                       if str(r["url"]) == old_acct.proxy), None)
+            old_proxy_failed = pr is not None and (pr["status"] or "") == "failed"
+        except Exception:  # noqa: BLE001
+            pass
+    group_changed = bool(getattr(a, "group", "") and old_acct
+                         and a.group != (old_acct.proxy_group or ""))
+    if (old_proxy_failed or group_changed) and not getattr(a, "proxy", ""):
+        prof["proxy"] = _db.pick_proxy(seed, group)
     ua = (getattr(a, "ua", "") or (old_acct.ua if old_acct else "")
           or prof.get("ua") or settings.mp_ua)
-    proxy = (getattr(a, "proxy", "") or (old_acct.proxy if old_acct else "")
+    proxy = (getattr(a, "proxy", "")
+             or ("" if (old_proxy_failed or group_changed)
+                 else (old_acct.proxy if old_acct else ""))
              or prof.get("proxy") or settings.mp_proxy)
     vp = prof.get("viewport") or {"width": 1280, "height": 1024}
     dpr = float(prof.get("device_scale_factor") or 1.0)
-    init_script = mp_session.profile_init_script(seed)
+    init_script = mp_session.profile_init_script(seed, group)
     print(f"  浏览器身份: UA=Chrome/{ua.split('Chrome/')[-1].split(' ')[0] if 'Chrome/' in ua else '?'}"
           f" · {vp.get('width')}x{vp.get('height')} · DPR={dpr:g}"
           f" · 代理={'有' if proxy else '本机'}"
@@ -1756,6 +1776,7 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     # 无论浏览器/纯 HTTP，都把这次的身份固定到账号上。
     acct.ua = ua
     acct.proxy = proxy
+    acct.proxy_group = group
     acct.browser_profile = _json.dumps(prof, ensure_ascii=False)
 
     # ★ 扫码后先打印这个登录上下文能看到什么：测试号有没有生效、permit 是多少，
@@ -1838,7 +1859,9 @@ def cmd_mpls(a: argparse.Namespace) -> int:
         off = "" if x.enabled else "  （已停用，不参与调度/续期）"
         owner = ("  [续期由号续负责]" if getattr(x, "renew_owner", "self") == "haoxu"
                  else "")
-        net = (f"  [代理:{_mask_proxy(x.proxy)}]" if x.proxy else "  [本机IP]")
+        net = (f"  [代理:{_mask_proxy(x.proxy)}"
+               + (f" 组:{x.proxy_group}" if x.proxy_group else "") + "]"
+               if x.proxy else "  [本机IP]")
         print(f"  {star} id={x.id}  {shown}  bizuin={x.bizuin}  "
               f"更新于 {x.age_text()}{alias}{tag}{off}{owner}{net}")
     if a.probe:
@@ -2543,7 +2566,8 @@ def cmd_mprefresh_profile(a: argparse.Namespace) -> int:
         print("  ✗ 请用 --account <id> 指定账号")
         return 1
     seed = f"{acct.bizuin or acct.name}-{int(_time.time())}"
-    prof = mp_session.browser_profile(seed)
+    group = getattr(a, "group", "") or acct.proxy_group
+    prof = mp_session.browser_profile(seed, group)
     if getattr(a, "ua", ""):
         prof["ua"] = a.ua
     if getattr(a, "proxy", ""):
@@ -2560,6 +2584,7 @@ def cmd_mprefresh_profile(a: argparse.Namespace) -> int:
         return 0
     acct.ua = prof["ua"]
     acct.proxy = prof.get("proxy", "")
+    acct.proxy_group = group
     acct.browser_profile = _json.dumps(prof, ensure_ascii=False)
     acct.fingerprint = ""   # 强制重登捕获新指纹
     acct.note = "profile-refreshed"
@@ -2597,8 +2622,10 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
             print("  ✗ --url 需要 socks5://user:pass@host:port 或 http://...")
             return 1
         pid = db.add_proxy(label or _mask_proxy(url), url,
-                           getattr(a, "note", "") or "")
-        print(f"  ✓ 代理已保存 id={pid} · {label or '-'} · {_mask_proxy(url)}")
+                           getattr(a, "note", "") or "",
+                           getattr(a, "group", "") or "")
+        print(f"  ✓ 代理已保存 id={pid} · {label or '-'} · "
+              f"组={getattr(a, 'group', '') or '-'} · {_mask_proxy(url)}")
         return 0
     if action == "delete":
         pid = int(getattr(a, "id", 0) or 0)
@@ -2624,8 +2651,10 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
             print(f"  ✗ 代理 id={pid} 不存在")
             return 1
         acct.proxy = str(row["url"])
+        acct.proxy_group = str(row["group_name"] or "")
         mp_store.save(acct)
-        print(f"  ✓ {acct.label}: 绑定代理 id={pid} {_mask_proxy(acct.proxy)}")
+        print(f"  ✓ {acct.label}: 绑定代理 id={pid} {_mask_proxy(acct.proxy)} "
+              f"组={acct.proxy_group or '-'}")
         print("  ⚠ 当前已登录会话的 IP/指纹不会变；建议重新扫码登录后生效。")
         return 0
     if action == "check":
@@ -2663,6 +2692,7 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
             db.update_proxy_check(int(r["id"]), status, lat, ip)
             mark = {"healthy": "✓", "slow": "⚠", "failed": "✗"}.get(status, "?")
             print(f"  {mark} id={r['id']} {r['label'] or '-':12} "
+                  f"组={r['group_name'] or '-':8} "
                   f"{_mask_proxy(url):40} {status:8} {lat:5}ms exit={ip or '-'}"
                   + (f"  {err[:60]}" if err else ""))
             if status == "failed":
@@ -2680,6 +2710,7 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
         mark = {"healthy": "✓", "slow": "⚠", "failed": "✗"}.get(
             r["status"] or "", "?")
         print(f"  {mark} id={r['id']} {r['label'] or '-':12} "
+              f"组={r['group_name'] or '-':8} "
               f"{_mask_proxy(str(r['url'])):40} {r['status'] or 'unknown':8} "
               f"{int(r['latency_ms'] or 0):5}ms exit={r['exit_ip'] or '-'} "
               f"enabled={int(r['enabled'])}")
@@ -2719,6 +2750,7 @@ def cmd_mpidentity(a: argparse.Namespace) -> int:
         print(f"  [{x.id}] {x.label}: UA={ua_short} "
               f"指纹={'有' if x.fingerprint else '无'} "
               f"代理={_mask_proxy(x.proxy) or '本机'} "
+              f"组={x.proxy_group or '-'} "
               f"屏幕={vp.get('width', '?')}x{vp.get('height', '?')} "
               f"DPR={prof.get('device_scale_factor', '?')}")
         if issues:
@@ -3472,6 +3504,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="覆盖这个号的 UA（默认按账号生成独立的 Chrome 身份）")
     p.add_argument("--proxy", default="",
                    help="覆盖这个号的出口代理（如 socks5://u:p@host:port）")
+    p.add_argument("--group", default="",
+                   help="代理分组（按项目/账号组隔离，池里同组的代理才会被选）")
     p.add_argument("--fast", action="store_true",
                    help="用纯 HTTP 流程(轻量, 但微信已改用非 XHR 轮询, 多数情况会失败)")
     p.add_argument("--require-permit", action="store_true",
@@ -3552,6 +3586,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", type=int, default=0, help="账号 id")
     p.add_argument("--ua", default="", help="覆盖 UA")
     p.add_argument("--proxy", default="", help="覆盖代理")
+    p.add_argument("--group", default="", help="代理分组")
     p.add_argument("--apply", action="store_true", help="真的写库（默认 dry-run）")
     p.set_defaults(fn=cmd_mprefresh_profile)
 
@@ -3561,6 +3596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--label", default="", help="代理标签, 如 上海·电信")
     p.add_argument("--url", default="", help="socks5://user:pass@host:port")
     p.add_argument("--note", default="")
+    p.add_argument("--group", default="", help="代理分组（按项目/账号组隔离）")
     p.add_argument("--id", type=int, default=0, help="代理 id（check/delete）")
     p.add_argument("--account", type=int, default=0, help="账号 id（assign）")
     p.add_argument("--proxy-id", type=int, default=0, help="代理 id（assign；0=清空）")

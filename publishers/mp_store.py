@@ -32,6 +32,7 @@ def _row(r) -> MPAccount:
         a.renew_owner = str(blob.get("renew_owner") or "self")
         a.ua = str(blob.get("ua") or "")
         a.proxy = str(blob.get("proxy") or "")
+        a.proxy_group = str(blob.get("proxy_group") or "")
         a.browser_profile = str(blob.get("browser_profile") or "")
     return a
 
@@ -43,6 +44,7 @@ def save(acct: MPAccount) -> int:
                      "renew_owner": acct.renew_owner or "self",
                      "ua": acct.ua or "",
                      "proxy": acct.proxy or "",
+                     "proxy_group": acct.proxy_group or "",
                      "browser_profile": acct.browser_profile or ""})
     with closing_conn() as c:
         row = c.execute("SELECT id FROM mp_accounts WHERE bizuin=?",

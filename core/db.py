@@ -177,6 +177,7 @@ CREATE TABLE IF NOT EXISTS mp_proxies (
     id          INTEGER PRIMARY KEY,
     label       TEXT DEFAULT '',
     url         TEXT NOT NULL UNIQUE,          -- socks5://user:pass@host:port
+    group_name  TEXT DEFAULT '',               -- 代理分组（按项目/账号组隔离）
     status      TEXT DEFAULT 'unknown',        -- healthy / slow / failed / unknown
     latency_ms  INTEGER DEFAULT 0,
     exit_ip     TEXT DEFAULT '',
@@ -264,6 +265,11 @@ def _migrate(c: sqlite3.Connection) -> None:
     rcols = {r[1] for r in c.execute("PRAGMA table_info(renew_attempts)")}
     if rcols and "reason" not in rcols:
         c.execute("ALTER TABLE renew_attempts ADD COLUMN reason TEXT DEFAULT ''")
+
+    # 代理池后加的列（老库补齐）
+    pcols = {r[1] for r in c.execute("PRAGMA table_info(mp_proxies)")}
+    if pcols and "group_name" not in pcols:
+        c.execute("ALTER TABLE mp_proxies ADD COLUMN group_name TEXT DEFAULT ''")
 
 
 @contextmanager
@@ -890,29 +896,36 @@ def renew_attempts(days: int = 14, account_id: int | None = None,
 
 
 # ---------------------------------------------------------------- 代理池
-def add_proxy(label: str, url: str, note: str = "") -> int:
+def add_proxy(label: str, url: str, note: str = "", group_name: str = "") -> int:
     """新增/复用一个代理（按 url 去重）。"""
     with closing(connect()) as c:
         row = c.execute("SELECT id FROM mp_proxies WHERE url=?", (url,)).fetchone()
         if row:
-            c.execute("UPDATE mp_proxies SET label=?, note=?, enabled=1 WHERE id=?",
-                      (label or "", note or "", int(row[0])))
+            c.execute("UPDATE mp_proxies SET label=?, note=?, group_name=?, "
+                      "enabled=1 WHERE id=?",
+                      (label or "", note or "", group_name or "", int(row[0])))
             c.commit()
             return int(row[0])
         cur = c.execute(
-            "INSERT INTO mp_proxies (label, url, note, created_at) VALUES (?,?,?,?)",
-            (label or "", url, note or "", time.time()))
+            "INSERT INTO mp_proxies (label, url, group_name, note, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (label or "", url, group_name or "", note or "", time.time()))
         c.commit()
         return int(cur.lastrowid)
 
 
-def list_proxies(enabled_only: bool = False) -> list[sqlite3.Row]:
-    sql = "SELECT * FROM mp_proxies"
+def list_proxies(enabled_only: bool = False,
+                 group_name: str | None = None) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM mp_proxies WHERE 1=1"
+    args: list = []
     if enabled_only:
-        sql += " WHERE enabled=1"
+        sql += " AND enabled=1"
+    if group_name is not None:
+        sql += " AND COALESCE(group_name,'')=?"
+        args.append(group_name)
     sql += " ORDER BY status='healthy' DESC, latency_ms ASC, id"
     with closing(connect()) as c:
-        return list(c.execute(sql))
+        return list(c.execute(sql, tuple(args)))
 
 
 def update_proxy_check(proxy_id: int, status: str, latency_ms: int = 0,
@@ -933,15 +946,21 @@ def delete_proxy(proxy_id: int) -> bool:
         return cur.rowcount > 0
 
 
-def pick_proxy(seed: str) -> str:
-    """按 seed 稳定选一个可用代理：优先 healthy，其次 slow/unknown。"""
-    rows = list_proxies(enabled_only=True)
+def pick_proxy(seed: str, group_name: str = "") -> str:
+    """按 seed 稳定选一个可用代理：优先 healthy，其次 slow/unknown。
+
+    ★ 失败代理（status=failed）**永不分配**；全组都失败时返回空（宁可本机 IP，
+      也不要把请求打到已知坏代理上）。group_name 为空表示全池。
+    """
+    rows = list_proxies(enabled_only=True, group_name=group_name or None)
     if not rows:
         return ""
     usable = [r for r in rows if (r["status"] or "unknown") in
               ("healthy", "slow", "unknown", "")]
+    if not usable:
+        return ""
     healthy = [r for r in usable if (r["status"] or "") == "healthy"]
-    pool = healthy or usable or rows
+    pool = healthy or usable
     n = int(hashlib.md5((seed or "default").encode("utf-8")).hexdigest()[:8], 16)
     return str(pool[n % len(pool)]["url"])
 

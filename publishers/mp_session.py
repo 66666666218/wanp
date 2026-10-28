@@ -78,20 +78,24 @@ def _seed_int(seed: str) -> int:
                            .encode("utf-8")).hexdigest()[:12], 16)
 
 
-def _pick_pool_proxy(seed: str, n: int) -> str:
-    """优先用代理池表（带健康状态），其次 MP_PROXY_POOL，最后空。"""
+def _pick_pool_proxy(seed: str, n: int, group_name: str = "") -> str:
+    """优先用代理池表（带健康状态/分组），其次 MP_PROXY_POOL，最后空。
+
+    ★ 池里已有代理时**不跨组回退**：指定了 group 但该组没有可用代理，
+      宁可返回空（本机 IP），也不要把别的组的 IP 混进来。
+    """
     try:
         from core import db as _db
-        u = _db.pick_proxy(seed)
-        if u:
-            return u
+        rows = _db.list_proxies(enabled_only=True)
+        if rows:
+            return _db.pick_proxy(seed, group_name or "")
     except Exception:  # noqa: BLE001 - 池表不存在/未迁移时回退环境变量
         pass
     pool = [x.strip() for x in (settings.mp_proxy_pool or "").split(",") if x.strip()]
     return pool[(n >> 24) % len(pool)] if pool else ""
 
 
-def browser_profile(seed: str) -> dict:
+def browser_profile(seed: str, group_name: str = "") -> dict:
     """按账号生成稳定的完整浏览器身份（对齐号续 fingerprint_profile 维度）。"""
     n = _seed_int(seed)
     ua = _PROFILE_UAS[n % len(_PROFILE_UAS)]
@@ -108,7 +112,8 @@ def browser_profile(seed: str) -> dict:
         "device_scale_factor": dpr,
         "locale": "zh-CN",
         "timezone_id": "Asia/Shanghai",
-        "proxy": _pick_pool_proxy(seed, n),
+        "proxy": _pick_pool_proxy(seed, n, group_name),
+        "proxy_group": group_name or "",
         "hardware_concurrency": hw,
         "device_memory": mem,
         "languages": ["zh-CN", "zh", "en-US", "en"],
@@ -125,9 +130,9 @@ def browser_profile(seed: str) -> dict:
     }
 
 
-def profile_init_script(seed: str) -> str:
+def profile_init_script(seed: str, group_name: str = "") -> str:
     """把 profile 的硬件/噪声/地理/WebRTC 覆盖注入页面，让指纹真正不同。"""
-    p = browser_profile(seed)
+    p = browser_profile(seed, group_name)
     noise = int(p["canvas_noise"])
     vendor = json.dumps(p["webgl_vendor"])
     renderer = json.dumps(p["webgl_renderer"])
@@ -268,6 +273,8 @@ class MPAccount:
     #: 账号级浏览器身份（每号独立，避免多号被关联）
     ua: str = ""
     proxy: str = ""
+    #: 代理分组（按项目/账号组隔离，避免同组同 IP）
+    proxy_group: str = ""
     #: 登录时使用的浏览器 profile（JSON：viewport/device_scale_factor/locale/timezone）
     browser_profile: str = ""
 

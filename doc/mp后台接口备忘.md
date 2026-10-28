@@ -334,14 +334,16 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 ### 代理池与身份体检（2026-10-28）
 ```bash
 python main.py mpproxy list                         # 看池（健康/延迟/exit IP）
-python main.py mpproxy add --label 上海 --url socks5://u:p@host:port
+python main.py mpproxy add --label 上海 --url socks5://u:p@host:port --group 项目A
 python main.py mpproxy check                        # 实测延迟/exit IP，>500ms=slow
 python main.py mpproxy assign --account 4 --proxy-id 1  # 每号固定出口（0=清空）
 python main.py mpidentity                           # 指纹/UA/代理/屏幕体检
-python main.py mprefresh-profile --account 4 --apply    # 换一套身份（需重登）
+python main.py mprefresh-profile --account 4 --apply --group 项目A  # 换身份（需重登）
 ```
-- `mp_proxies` 表存 label/url/status/latency/exit_ip/last_check/enabled；
-  分配优先 healthy，其次 slow/unknown；每号固定，避免同 IP。
+- `mp_proxies` 表存 label/url/group_name/status/latency/exit_ip/last_check/enabled；
+  分配优先 healthy，其次 slow/unknown；**failed 永不分配、不跨组回退**；
+  登录/刷新身份时旧代理 failed 或换组会自动在本组重选。
+- `mplogin --group 项目A` / `mprefresh-profile --group 项目A` 指定账号所属代理组。
 - `browser_profile(seed)` 现在包含 UA 142-138、1920×1080~4096×2304、DPR 1/1.25/1.5、
   CPU 4/8/10/12、内存 4/8/16、电池、地理、Canvas/WebGL/Audio 噪声、WebRTC 禁用。
 - `mprefresh-profile` 会清空旧 fingerprint，必须重扫码捕获新指纹。
