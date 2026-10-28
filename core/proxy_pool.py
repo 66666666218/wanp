@@ -11,11 +11,23 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import date
 from urllib.parse import urlparse
 
 from core import db
 
 _SCHEMES = {"socks5", "socks5h", "http", "https"}
+
+
+def _check_expiry(text: str) -> str:
+    value = (text or "").strip()
+    if not value:
+        return ""
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("到期日格式应为 YYYY-MM-DD") from exc
+    return value
 
 
 @dataclass
@@ -67,7 +79,7 @@ def _from_mapping(obj: dict) -> dict:
         "url": url,
         "group": str(obj.get("group") or obj.get("group_name") or "").strip(),
         "note": str(obj.get("note") or "").strip(),
-        "expires_on": str(obj.get("expires_on") or "").strip(),
+        "expires_on": _check_expiry(str(obj.get("expires_on") or "")),
         "extract_url": str(obj.get("extract_url") or "").strip(),
     }
 
@@ -128,7 +140,7 @@ def parse(text: str, default_group: str = "") -> tuple[list[dict], list[str]]:
                     "label": label.strip(),
                     "url": url,
                     "group": (rest[0] if rest else default_group).strip() or default_group,
-                    "expires_on": rest[1].strip() if len(rest) > 1 else "",
+                    "expires_on": _check_expiry(rest[1]) if len(rest) > 1 else "",
                     "note": rest[2].strip() if len(rest) > 2 else "",
                     "extract_url": "",
                 }

@@ -45,6 +45,12 @@ def test_parse_json_and_duplicates():
     assert any("重复" in e for e in errors)
 
 
+def test_parse_rejects_bad_expiry():
+    items, errors = proxy_pool.parse("A,socks5://u:p@1.1.1.1:1,项目A,2026-13-99")
+    assert items == []
+    assert any("到期日" in e for e in errors)
+
+
 def test_import_creates_then_updates(proxy_db):
     r1 = proxy_pool.import_text("socks5://u:p@1.1.1.1:1080")
     assert r1.created == 1
