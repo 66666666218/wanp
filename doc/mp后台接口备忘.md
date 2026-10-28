@@ -320,6 +320,32 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
   标 `renew_owner=haoxu`，`mpkeepalive` 会跳过这些号。**不作为主路径，不依赖会员。**
 - 破解号续 VIP 不做：那是绕过商业软件付费授权；本项目只走自研链路。
 
+### 续期原因码 / 退避 / 每日一次（2026-10-28）
+- `RenewResult.reason` 与 `renew_attempts.reason` 结构化记录：
+  `ok / dead / suspended / not_permitted / no_fingerprint / already_renewed_today /
+   not_due / home_sync_failed / switch_failed / network / token / backoff`。
+- switch 后显式 GET home（302/登录页判定）；失败记 `home_sync_failed`，
+  新 cookie 仍落库，但本次不算续期成功。
+- 退避：网络类 15m → 1h → 4h；终端原因（dead/suspended/no_fingerprint/
+  not_permitted）24h 不自动重试；成功清空。
+- 每天一次：`last_login_time` 落在本地今天时跳过 switch（`already_renewed_today`）。
+- 查看：`python main.py mprenew-report`。
+
+### 代理池与身份体检（2026-10-28）
+```bash
+python main.py mpproxy list                         # 看池（健康/延迟/exit IP）
+python main.py mpproxy add --label 上海 --url socks5://u:p@host:port
+python main.py mpproxy check                        # 实测延迟/exit IP，>500ms=slow
+python main.py mpproxy assign --account 4 --proxy-id 1  # 每号固定出口（0=清空）
+python main.py mpidentity                           # 指纹/UA/代理/屏幕体检
+python main.py mprefresh-profile --account 4 --apply    # 换一套身份（需重登）
+```
+- `mp_proxies` 表存 label/url/status/latency/exit_ip/last_check/enabled；
+  分配优先 healthy，其次 slow/unknown；每号固定，避免同 IP。
+- `browser_profile(seed)` 现在包含 UA 142-138、1920×1080~4096×2304、DPR 1/1.25/1.5、
+  CPU 4/8/10/12、内存 4/8/16、电池、地理、Canvas/WebGL/Audio 噪声、WebRTC 禁用。
+- `mprefresh-profile` 会清空旧 fingerprint，必须重扫码捕获新指纹。
+
 ### 多号不被关联：每号独立身份（2026-10-28）
 - 账号级身份字段（加密落库）：`ua` / `proxy` / `browser_profile`。
 - `browser_profile(seed)` 按 bizuin/账号名**稳定生成** UA、分辨率、DPR、时区；

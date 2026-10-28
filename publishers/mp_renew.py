@@ -96,6 +96,9 @@ class RenewResult:
 
     ok: bool = False
     text: str = ""
+    #: 结构化原因码：ok/dead/network/token/not_permitted/no_fingerprint/
+    #: already_renewed_today/home_sync_failed/switch_failed/suspended
+    reason: str = "ok"
     changed: bool = False          # cookie/token 是否有更新（决定是否落库）
     write_ok: bool = False         # 能否打开编辑器（写权限）
     permit: bool = False           # 服务端是否允许 switchacct 续期
@@ -232,31 +235,62 @@ def _post_switch(s, token: str, username: str, fingerprint: str
     return int(base.get("ret") or 0), str(base.get("err_msg") or "")
 
 
-def switch_account(acct: MPAccount, info: AcctInfo, s=None, token: str = "") -> tuple[bool, str]:
-    """POST switchacct?action=switch，让服务端重新签发 slave_sid/data_ticket。
+def _home_sync(s, token: str) -> tuple[bool, str]:
+    """switch 后必须 GET home 同步会话（号续的 fetchMpHomeAfterRenew）。
 
-    成功后 acct.cookies 会被更新（由 requests 的 cookie jar 收下 Set-Cookie），
-    调用方负责 `mp_store.save(acct)` 落库。
+    号续实测 home 返回 302 视为成功；如果落到登录页/请重新登录，
+    记 `home_sync_failed`，本次续期不算成功。
+    """
+    try:
+        r = s.get(MP + "/cgi-bin/home",
+                  params={"t": "home/index", "lang": "zh_CN", "token": token},
+                  timeout=20)
+    except Exception as e:  # noqa: BLE001
+        return False, f"网络错误: {type(e).__name__}: {e}"
+    if r.status_code not in (200, 302):
+        return False, f"HTTP {r.status_code}"
+    body = (r.text or "")[:4000]
+    if mp_session._looks_logged_out(body) or "请重新登录" in body:
+        return False, "home 落到登录页"
+    return True, f"home HTTP {r.status_code}"
+
+
+def switch_account_ex(acct: MPAccount, info: AcctInfo, s=None, token: str = ""
+                      ) -> tuple[bool, bool, str]:
+    """switch + home 同步。返回 (是否已 switch, home 是否成功, 说明)。
+
+    ★ switch 成功但 home 失败时，也返回 switched=True —— 新 cookie 必须落库，
+      但本次续期按失败处理（号续的 `home_sync_failed` 口径）。
     """
     if not info.username:
-        return False, "账号列表里没有 username，无法切换续期"
+        return False, False, "账号列表里没有 username，无法切换续期"
     s = s or session_from(acct)
     if not token:
         token = mp_session.fetch_root_token(s) or acct.token
     ret, err = _post_switch(s, token, info.username, _fingerprint(acct))
-    if ret == 0:
-        acct.cookies = _cookies_to_dict(s)
-        # ★ 关键：清掉 jar 里登录时的无域名旧 cookie，只留 switch 下发的新值。
-        #   否则下一次请求会同时带新旧 slave_sid，服务端取旧的 → 200003。
-        #   只对真正的 RequestsCookieJar 做；测试里的假 session 跳过。
-        if hasattr(s.cookies, "set_cookie"):
-            s.cookies.clear()
-            s.cookies.update(cookiejar_from_dict(acct.cookies))
-        acct.updated_at = time.time()
-        return True, "switch 续期成功（服务端已重签 slave 会话）"
-    if ret == RET_NO_SWITCH_PERMIT:
-        return False, "该号没有切换续期权限(201501)，只能到期前重新扫码"
-    return False, f"switch 失败 ret={ret}" + (f" {err}" if err else "")
+    if ret != 0:
+        if ret == RET_NO_SWITCH_PERMIT:
+            return False, False, "该号没有切换续期权限(201501)，只能到期前重新扫码"
+        return False, False, f"switch 失败 ret={ret}" + (f" {err}" if err else "")
+
+    acct.cookies = _cookies_to_dict(s)
+    # ★ 关键：清掉 jar 里登录时的无域名旧 cookie，只留 switch 下发的新值。
+    #   否则下一次请求会同时带新旧 slave_sid，服务端取旧的 → 200003。
+    #   只对真正的 RequestsCookieJar 做；测试里的假 session 跳过。
+    if hasattr(s.cookies, "set_cookie"):
+        s.cookies.clear()
+        s.cookies.update(cookiejar_from_dict(acct.cookies))
+    acct.updated_at = time.time()
+    home_ok, home_msg = _home_sync(s, token)
+    if not home_ok:
+        return True, False, f"home_sync_failed: {home_msg}"
+    return True, True, "switch 续期成功（服务端已重签 slave 会话）"
+
+
+def switch_account(acct: MPAccount, info: AcctInfo, s=None, token: str = "") -> tuple[bool, str]:
+    """兼容旧调用：switch 成功且 home 同步成功才算成功。"""
+    switched, home_ok, msg = switch_account_ex(acct, info, s=s, token=token)
+    return (switched and home_ok, msg)
 
 
 @dataclass
@@ -418,46 +452,118 @@ def _log_attempt(acct: MPAccount, action: str, res: RenewResult,
 
         db.log_renew(
             account_id=int(acct.id or 0), account_label=acct.label,
-            action=action, ok=res.ok, permit=res.permit, ret=res.ret,
-            last_login_ts=res.last_login_ts, age_h=res.last_login_age_h,
-            days_left=res.login_days_left, write_ok=res.write_ok,
-            switched=res.switched, changed=res.changed,
+            action=action, ok=res.ok, reason=res.reason, permit=res.permit,
+            ret=res.ret, last_login_ts=res.last_login_ts,
+            age_h=res.last_login_age_h, days_left=res.login_days_left,
+            write_ok=res.write_ok, switched=res.switched, changed=res.changed,
             duration_ms=int((time.time() - started) * 1000), note=res.text)
     except Exception:  # noqa: BLE001
         pass
 
 
+def _same_local_day(ts: float) -> bool:
+    """服务端登录时间是否落在本地“今天”（号续 already_renewed_today 口径）。"""
+    if not ts:
+        return False
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(float(ts)).date() == _dt.date.today()
+
+
+_TERMINAL_REASONS = ("dead", "suspended", "no_fingerprint", "not_permitted")
+
+
+def _backoff_enabled() -> bool:
+    return os.environ.get("GZH_RENEW_BACKOFF", "1") != "0"
+
+
+def retry_due(acct: MPAccount, state: dict | None = None) -> tuple[bool, float]:
+    """是否已过退避时间；返回 (可重试, next_try 时间戳)。"""
+    if not _backoff_enabled():
+        return True, 0.0
+    st = state if state is not None else load_state()
+    row = st.get(str(acct.id)) or {}
+    nt = float(row.get("next_try") or 0)
+    return nt <= time.time(), nt
+
+
+def note_failure(acct: MPAccount, reason: str) -> None:
+    """失败退避：网络类 15m→1h→4h；终端原因 24h 内不自动重试。"""
+    if not _backoff_enabled():
+        return
+    st = load_state()
+    row = st.get(str(acct.id)) or {}
+    if not isinstance(row, dict):
+        row = {}
+    n = int(row.get("fail_count") or 0) + 1
+    if reason in _TERMINAL_REASONS:
+        delay = 24 * 3600
+    elif n <= 1:
+        delay = 15 * 60
+    elif n == 2:
+        delay = 3600
+    else:
+        delay = 4 * 3600
+    row.update({"fail_count": n, "next_try": time.time() + delay,
+                "reason": reason, "label": acct.label})
+    st[str(acct.id)] = row
+    save_state(st)
+
+
+def note_success(acct: MPAccount) -> None:
+    """成功后清掉退避状态（保留 last_ok 等看门狗字段）。"""
+    if not _backoff_enabled():
+        return
+    st = load_state()
+    row = st.get(str(acct.id)) or {}
+    if isinstance(row, dict):
+        for k in ("fail_count", "next_try", "reason"):
+            row.pop(k, None)
+        st[str(acct.id)] = row
+        save_state(st)
+
+
+def clear_retry(acct: MPAccount) -> None:
+    """登录/扫码后强制清退避（新会话，旧失败不再拦）。"""
+    note_success(acct)
+
+
 def renew(acct: MPAccount, *, force_switch: bool = False,
           check_hours: float | None = None) -> RenewResult:
-    """完整续期流程（带流水记录）。实现见 `_renew_impl`。"""
+    """完整续期流程（带流水/退避记录）。实现见 `_renew_impl`。"""
     started = time.time()
-    res = _renew_impl(acct, force_switch=force_switch, check_hours=check_hours)
+    due, nt = retry_due(acct)
+    if not force_switch and not due:
+        import datetime as _dt
+        when = _dt.datetime.fromtimestamp(nt).strftime("%m-%d %H:%M")
+        res = RenewResult(ok=False, reason="backoff",
+                          text=f"退避中：下次自动重试不早于 {when}")
+    else:
+        res = _renew_impl(acct, force_switch=force_switch, check_hours=check_hours)
+    if res.ok:
+        note_success(acct)
+    elif res.reason and res.reason != "backoff":
+        note_failure(acct, res.reason)
     _log_attempt(acct, "renew", res, started)
     return res
 
 
 def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
                 check_hours: float | None = None) -> RenewResult:
-    """完整续期流程：列账号 → 必要时 switch → 首页/编辑器保活。
-
-    `check_hours`：服务端最近登录超过多少小时才 switch（默认读配置 20h）。
-    permit=1 时 switch 会刷新 last_login_time，是真正的续期；
-    permit=0 时 keepalive 只是探测，**不会延长服务端会话**，需要调用方再走扫码。
-    """
+    """完整续期流程：列账号 → 必要时 switch + home → 首页/编辑器保活。"""
     from config.settings import settings
 
     check_hours = (settings.mp_renew_check_hours
                    if check_hours is None else float(check_hours))
-    # ★ 用观测寿命（不是拍脑袋的 4 天）算"还剩多久"。号 6 实测 54h 就死，
-    #   按 4 天算会在它死后 18 小时才触发弹码。
     sess_days = learned_session_days(acct.id)
     s = session_from(acct)
     token, _ = mp_session.refresh_token(acct, s)
     if not token:
-        return RenewResult(ok=False, text="根目录页拿不到 token，登录态可能已失效")
+        return RenewResult(ok=False, reason="token",
+                           text="根目录页拿不到 token，登录态可能已失效")
 
     info = acct_info(acct, s=s, token=token)
     notes: list[str] = []
+    same_day = (not force_switch) and _same_local_day(info.last_login_ts)
 
     def _mk(**kw) -> RenewResult:
         kw.setdefault("permit", info.permit)
@@ -465,41 +571,59 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
         kw.setdefault("last_login_age_h", info.last_login_age_h)
         kw.setdefault("last_login_ts", info.last_login_ts)
         kw.setdefault("ret", info.ret)
+        kw.setdefault("reason", "ok")
         kw.setdefault("login_days_left", _login_days_left(info, sess_days))
         kw.setdefault("theory_days_left", _login_days_left(info, settings.mp_session_days))
         return RenewResult(**kw)
 
     if info.ret != 0:
-        # ★ 200003/45166/412 是确定的会话失效，不能再被“能读列表”骗过去：
-        #   实测号A/B/C 的 appmsg 列表仍返回 200，但 switchacct 列表已经
-        #   invalid session，编辑器也打不开 —— 此时保活会误报“有效”。
         dead = (info.ret in (200003, 45166, 412)
                 or "invalid session" in (info.err_msg or "").lower())
         if dead:
+            low = (info.err_msg or "").lower()
+            reason = ("suspended"
+                      if any(k in low for k in ("suspend", "封", "停用"))
+                      else "dead")
             return _mk(
-                ok=False,
+                ok=False, reason=reason,
                 text=f"会话已失效(ret={info.ret} {info.err_msg})，需重新扫码/导入",
                 notes=["账号列表返回 invalid session，keepalive 无法恢复"],
             )
         # 网络抖动/接口临时异常时才交给保活做最终判定。
         ok, msg, changed = mp_session.keepalive(acct, s=s, token=token)
         if not ok:
-            return _mk(ok=False, text=f"会话失效({info.err_msg or info.ret}): {msg}")
-        return _mk(ok=True, text=msg, changed=changed,
+            return _mk(ok=False, reason="network",
+                       text=f"会话失效({info.err_msg or info.ret}): {msg}")
+        return _mk(ok=True, text=msg, changed=changed, reason="network",
                    notes=["账号列表读取失败，未做切换续期"])
 
     age_h = info.last_login_age_h
     switched = False
+    due = False
+    switch_failed = False
     if info.permit:
         due = force_switch or age_h is None or age_h >= check_hours
+        if same_day:
+            due = False
+            notes.append("今日已续期(already_renewed_today)")
         if due:
-            ok, msg = switch_account(acct, info, s=s, token=token)
-            switched = ok
+            # 号续的 no_fingerprint：没有登录指纹时 switch 会被判异常设备，
+            # 不再用 md5(bizuin) 派生值硬试。
+            if not acct.fingerprint:
+                return _mk(
+                    ok=False, reason="no_fingerprint",
+                    text="缺少登录指纹(no_fingerprint)，不能安全 switch；"
+                         "请重新扫码登录或 mprefresh-profile 后重登",
+                    notes=["fingerprint 为空，switch 会使用派生值，服务端可能判失效"],
+                )
+            sw, home_ok, msg = switch_account_ex(acct, info, s=s, token=token)
+            switched = sw
             notes.append(msg)
-            if switched:
-                # switch 成功后服务端会刷新 last_login_time / 可能轮换 token，
-                # 重新刷一次 token 并用清理过旧 cookie 的 session 复读，才不会被
-                # 登录时导入的无域名旧 slave_sid 污染。
+            if sw and not home_ok:
+                # switch 已成功、新 cookie 必须落库；但本次续期按失败处理。
+                return _mk(ok=False, reason="home_sync_failed", text=msg,
+                           changed=True, switched=True, notes=notes)
+            if sw:
                 nt, _ = mp_session.refresh_token(acct, s)
                 if nt:
                     token = nt
@@ -507,21 +631,25 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
                 if info2.ret == 0 and info2.last_login_ts:
                     info = info2
                     age_h = info.last_login_age_h
+            else:
+                switch_failed = True
         else:
-            notes.append(f"服务端登录 {age_h:.1f}h，未到续期时间")
+            if not same_day:
+                notes.append(f"服务端登录 {age_h:.1f}h，未到续期时间")
     else:
         notes.append("无切换权限(permit=0)：keepalive 不会延长服务端会话，"
                      f"按保守寿命 {sess_days:g} 天估算到期，需扫码续期")
+
     ok, msg, changed = mp_session.keepalive(acct, s=s, token=token)
     if not ok and "网络错误" in msg:
-        # 单次网络抖动不该让整次续期失败；隔 1.5s 重试一次（计划任务 4h 才一跑）。
         time.sleep(1.5)
         ok2, msg2, changed2 = mp_session.keepalive(acct, s=s, token=token)
         if ok2:
             ok, msg, changed = ok2, msg2, (changed or changed2)
     if not ok:
+        reason = "dead" if ("失效" in msg or "200003" in msg) else "network"
         return _mk(ok=False, text=msg, changed=bool(changed or switched),
-                   switched=switched, notes=notes)
+                   switched=switched, notes=notes, reason=reason)
 
     write_ok = "写可用" in msg
     days_left = None
@@ -531,11 +659,22 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
     text = msg
     if switched and "服务端下发了新 cookie" not in msg:
         text += "，switch 续期成功"
-    # ★ switch 已经重签了 slave_sid，必须落库；keepalive 里 jar 已重建，
-    #   比较出来可能是“没变化”，不能让 changed=False 把新会话丢掉。
+
+    if switch_failed:
+        return _mk(ok=False, reason="switch_failed", text=text,
+                   changed=bool(changed or switched), write_ok=write_ok,
+                   switched=switched, days_left=days_left, notes=notes)
+    if not info.permit:
+        reason = "not_permitted"
+    elif switched:
+        reason = "ok"
+    elif same_day:
+        reason = "already_renewed_today"
+    else:
+        reason = "not_due"
     return _mk(ok=True, text=text, changed=bool(changed or switched),
                write_ok=write_ok, switched=switched, days_left=days_left,
-               notes=notes)
+               notes=notes, reason=reason)
 
 
 def save_if_changed(acct: MPAccount, res: RenewResult) -> bool:
@@ -669,11 +808,31 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
     def _on_qr(p: str) -> None:
         _qr_notify(acct, p, left0, popup=popup)
 
+    # 扫码续期也要保持账号自己的身份（UA/屏幕/噪声/代理），否则新会话
+    # 会和之前的指纹/IP 不一致，多号容易被关联。
+    prof: dict = {}
+    try:
+        prof = json.loads(acct.browser_profile or "{}")
+    except Exception:  # noqa: BLE001
+        prof = {}
+    seed = acct.bizuin or acct.name or "renew"
+    if not prof:
+        prof = mp_session.browser_profile(seed)
+    qr_ua = acct.ua or prof.get("ua") or settings.mp_ua
+    qr_proxy = acct.proxy or prof.get("proxy") or settings.mp_proxy
+    qr_vp = prof.get("viewport") or {"width": 1280, "height": 1024}
+    qr_dpr = float(prof.get("device_scale_factor") or 1.0)
+
     try:
         new = mp_session.scan_login_browser(
             acct.name or "renew", timeout=timeout, qr_png=str(path),
             headless=headless, log=lambda m: _log(f"  {m}"), on_qr=_on_qr,
-            select_account=acct.nickname or acct.name or "")
+            select_account=acct.nickname or acct.name or "",
+            ua=qr_ua, proxy=qr_proxy, viewport=qr_vp,
+            device_scale_factor=qr_dpr,
+            timezone_id=prof.get("timezone_id", "Asia/Shanghai"),
+            locale=prof.get("locale", "zh-CN"),
+            init_script=mp_session.profile_init_script(seed))
     except Exception as e:  # noqa: BLE001 - 扫码失败返回结果，不抛出
 
         mark_qr_attempt(acct, False, f"{type(e).__name__}: {e}")
@@ -699,6 +858,9 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
     new.id = int(acct.id or 0)
     new.name = acct.name or new.name
     new.enabled = acct.enabled
+    new.ua = qr_ua
+    new.proxy = qr_proxy
+    new.browser_profile = json.dumps(prof, ensure_ascii=False)
     try:
         mp_store.save(new)
     except Exception as e:  # noqa: BLE001
@@ -714,6 +876,7 @@ def _qr_renew_impl(acct: MPAccount, timeout: float | None = None,
                    "permit=0：下次扫码请勾选「免扫码切换」才能全自动续期")
     mark_qr_attempt(new, True, "扫码续期成功")
     mark_renew_ok(new, True, "扫码续期成功")
+    note_success(new)
     return RenewResult(
         ok=True, text="扫码续期成功", changed=True, write_ok=True,
         permit=info.permit, username=info.username,
@@ -835,8 +998,31 @@ def next_action(stat: dict) -> str:
     last = stat.get("last")
     if last is None:
         return "暂无流水，先跑一次 mpkeepalive"
-    if int(last["ret"] or 0) in (200003, 45166, 412):
-        return "会话已失效：重扫(mplogin/--qr)或导入 permit=1 cookie"
+    try:
+        reason = str(last["reason"] or "")
+    except Exception:  # noqa: BLE001
+        reason = ""
+    try:
+        ret = int(last["ret"] or 0)
+    except Exception:  # noqa: BLE001
+        ret = 0
+    # 老流水没有 reason 列：用 ret 兜底判死
+    dead = reason in ("dead", "suspended") or (
+        not reason and ret in (200003, 45166, 412))
+    if dead:
+        return "会话已失效：重扫(mplogin/--qr)或重新导入 permit=1 cookie"
+    if reason == "no_fingerprint":
+        return "缺少登录指纹：重新扫码(mplogin)刷新指纹后再续期"
+    if reason == "not_permitted":
+        return "permit=0：用运营微信申请小程序测试号，再扫码勾选免扫码切换"
+    if reason == "home_sync_failed":
+        return "switch 成功但 home 同步失败：检查网络/代理，下轮会自动重试"
+    if reason == "backoff":
+        return "退避中：等待下次自动重试（终端原因需人工处理）"
+    if reason in ("switch_failed", "network", "token"):
+        return "续期请求失败：检查网络/代理，下轮会自动重试"
+    if reason in ("already_renewed_today", "not_due"):
+        return "今日/本轮未到续期时间，等待下一轮"
     if int(last["permit"] or 0):
         return "自动 switch 续期（每 20h 一次）"
     left = last["days_left"]

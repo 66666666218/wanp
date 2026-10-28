@@ -465,6 +465,8 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > `MP_SESSION_FLOOR_DAYS`（默认 **2.25 天**）保守估算到期；`renew_attempts` 出现更短的
 > 死亡样本时继续下调，**只向下学、不向上放松**——否则号 6 这类短寿命会被平均掉。
 > `python main.py mprenew-report` 可看续期流水（成功率/观测寿命/每个号下一步）。
+> 身份/代理诊断：`mpidentity` / `mpproxy list|check` /
+> `mprefresh-profile --account N --apply`（换身份后需重登捕获新指纹）。
 > 真正的续期只有两条路：
 > 1. **permit=1**：扫码时勾选「登录后，免扫码切换…」，之后每 20h 自动 `switchacct`；
 >    前提是**扫码微信绑定 ≥2 个公众号/服务号/小程序**（只绑 1 个时微信不显示该选项，

@@ -13,3 +13,5 @@ os.environ["COVER_BORROW"] = "0"
 
 # ★ 续期流水写库会污染真实 data/gzhzdfw.db；测试默认关掉，需要测流水的用例自己打开。
 os.environ["GZH_RENEW_LOG"] = "0"
+# ★ 退避状态写 data/mp_renew_state.json 会影响后续用例；测试默认关掉。
+os.environ["GZH_RENEW_BACKOFF"] = "0"

@@ -40,22 +40,36 @@ UA = (settings.mp_ua or
 #: 每号独立浏览器身份库（多号不被关联）。seed = bizuin / 账号名。
 _PROFILE_UAS = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
 )
+#: 号续样本用 4096×2304；这里保留大屏档位，但不超过常见 4K。
 _PROFILE_VIEWPORTS = (
-    (1280, 1024), (1366, 768), (1440, 900), (1536, 864), (1600, 900),
+    (1920, 1080), (2560, 1440), (4096, 2304), (1366, 768), (1536, 864),
 )
-_PROFILE_GPUS = (
-    "ANGLE (AMD Radeon RX 5500 XT Direct3D11 vs_5_0 ps_5_0)",
-    "ANGLE (Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0)",
-    "ANGLE (NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0)",
-    "ANGLE (Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0)",
+_PROFILE_GPU_INFO = (
+    ("Google Inc. (NVIDIA)",
+     "ANGLE (NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0)"),
+    ("Google Inc. (NVIDIA)",
+     "ANGLE (NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0)"),
+    ("Google Inc. (AMD)",
+     "ANGLE (AMD Radeon RX 5500 XT Direct3D11 vs_5_0 ps_5_0)"),
+    ("Google Inc. (Intel)",
+     "ANGLE (Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0)"),
+    ("Google Inc. (Intel)",
+     "ANGLE (Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0)"),
+)
+#: 时区固定 Asia/Shanghai；地理坐标按账号散列到常见城市（号续是 baseIp）。
+_PROFILE_CITIES = (
+    (39.9042, 116.4074), (31.2304, 121.4737), (23.1291, 113.2644),
+    (22.5431, 114.0579), (30.2741, 120.1551),
 )
 
 
@@ -64,31 +78,99 @@ def _seed_int(seed: str) -> int:
                            .encode("utf-8")).hexdigest()[:12], 16)
 
 
+def _pick_pool_proxy(seed: str, n: int) -> str:
+    """优先用代理池表（带健康状态），其次 MP_PROXY_POOL，最后空。"""
+    try:
+        from core import db as _db
+        u = _db.pick_proxy(seed)
+        if u:
+            return u
+    except Exception:  # noqa: BLE001 - 池表不存在/未迁移时回退环境变量
+        pass
+    pool = [x.strip() for x in (settings.mp_proxy_pool or "").split(",") if x.strip()]
+    return pool[(n >> 24) % len(pool)] if pool else ""
+
+
 def browser_profile(seed: str) -> dict:
-    """按账号生成稳定的浏览器身份（UA/分辨率/DPR/时区/代理）。"""
+    """按账号生成稳定的完整浏览器身份（对齐号续 fingerprint_profile 维度）。"""
     n = _seed_int(seed)
     ua = _PROFILE_UAS[n % len(_PROFILE_UAS)]
     w, h = _PROFILE_VIEWPORTS[(n >> 8) % len(_PROFILE_VIEWPORTS)]
-    dpr = (1.0, 1.25)[(n >> 16) % 2]
-    pool = [x.strip() for x in (settings.mp_proxy_pool or "").split(",") if x.strip()]
-    proxy = pool[(n >> 24) % len(pool)] if pool else ""
+    dpr = (1.0, 1.25, 1.5)[(n >> 16) % 3]
+    vendor, renderer = _PROFILE_GPU_INFO[(n >> 20) % len(_PROFILE_GPU_INFO)]
+    lat, lon = _PROFILE_CITIES[(n >> 28) % len(_PROFILE_CITIES)]
+    hw = (4, 8, 10, 12)[(n >> 4) % 4]
+    mem = (4, 8, 16)[(n >> 6) % 3]
+    battery = round(0.85 + 0.1 * ((n >> 3) % 10) / 10, 3)
     return {
         "ua": ua,
         "viewport": {"width": w, "height": h},
         "device_scale_factor": dpr,
         "locale": "zh-CN",
         "timezone_id": "Asia/Shanghai",
-        "proxy": proxy,
+        "proxy": _pick_pool_proxy(seed, n),
+        "hardware_concurrency": hw,
+        "device_memory": mem,
+        "languages": ["zh-CN", "zh", "en-US", "en"],
+        "do_not_track": None,
+        "battery_level": battery,
+        "geolocation": {"latitude": lat, "longitude": lon, "accuracy": 50000},
+        "webgl_vendor": vendor,
+        "webgl_renderer": renderer,
+        "canvas_noise": (n % 13) + 1,
+        "audio_noise": round(1e-4 * ((n % 97) + 1), 8),
+        "font_noise": (n >> 8) % 160,
+        "speech_noise": (n >> 9) % 100,
+        "vendor": f"Google Inc.|{n}",
     }
 
 
 def profile_init_script(seed: str) -> str:
-    """给每个号注入确定的 Canvas/WebGL 噪声，让页面指纹真正不同。"""
-    n = _seed_int(seed)
-    gpu = _PROFILE_GPUS[(n >> 20) % len(_PROFILE_GPUS)]
-    noise = (n % 13) + 1
+    """把 profile 的硬件/噪声/地理/WebRTC 覆盖注入页面，让指纹真正不同。"""
+    p = browser_profile(seed)
+    noise = int(p["canvas_noise"])
+    vendor = json.dumps(p["webgl_vendor"])
+    renderer = json.dumps(p["webgl_renderer"])
+    hw = int(p["hardware_concurrency"])
+    mem = int(p["device_memory"])
+    langs = json.dumps(p["languages"])
+    battery = float(p["battery_level"])
+    geo = p["geolocation"]
+    audio = float(p["audio_noise"])
     return f"""(() => {{
       const NOISE = {noise};
+      const AUDIO = {audio};
+      try {{
+        Object.defineProperty(navigator, 'hardwareConcurrency', {{get: () => {hw}}});
+      }} catch (e) {{}}
+      try {{
+        Object.defineProperty(navigator, 'deviceMemory', {{get: () => {mem}}});
+      }} catch (e) {{}}
+      try {{
+        Object.defineProperty(navigator, 'languages', {{get: () => {langs}}});
+      }} catch (e) {{}}
+      try {{
+        Object.defineProperty(navigator, 'doNotTrack', {{get: () => null}});
+      }} catch (e) {{}}
+      try {{
+        navigator.getBattery = () => Promise.resolve({{
+          charging: true, chargingTime: 0, dischargingTime: null,
+          level: {battery},
+          addEventListener: () => {{}}, removeEventListener: () => {{}}
+        }});
+      }} catch (e) {{}}
+      try {{
+        const geo = {{latitude: {geo['latitude']}, longitude: {geo['longitude']},
+                    accuracy: {geo['accuracy']}}};
+        navigator.geolocation.getCurrentPosition = (ok) => ok({{
+          coords: geo, timestamp: Date.now()
+        }});
+        navigator.geolocation.watchPosition = (ok) => {{ ok({{coords: geo, timestamp: Date.now()}}); return 1; }};
+      }} catch (e) {{}}
+      try {{
+        window.RTCPeerConnection = undefined;
+        window.webkitRTCPeerConnection = undefined;
+      }} catch (e) {{}}
       try {{
         const orig = HTMLCanvasElement.prototype.toDataURL;
         HTMLCanvasElement.prototype.toDataURL = function(...a) {{
@@ -106,10 +188,18 @@ def profile_init_script(seed: str) -> str:
         }};
       }} catch (e) {{}}
       try {{
+        const og = AudioBuffer.prototype.getChannelData;
+        AudioBuffer.prototype.getChannelData = function(ch) {{
+          const d = og.call(this, ch);
+          for (let i = 0; i < Math.min(32, d.length); i++) d[i] += AUDIO;
+          return d;
+        }};
+      }} catch (e) {{}}
+      try {{
         const g = WebGLRenderingContext.prototype.getParameter;
         WebGLRenderingContext.prototype.getParameter = function(p) {{
-          if (p === 37445) return 'Google Inc. (AMD)';
-          if (p === 37446) return {json.dumps(gpu)};
+          if (p === 37445) return {vendor};
+          if (p === 37446) return {renderer};
           return g.apply(this, arguments);
         }};
       }} catch (e) {{}}

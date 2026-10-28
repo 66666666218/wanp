@@ -1361,6 +1361,8 @@ def _verify_renew_after_login(acct, verify_switch: bool = False) -> dict:
     out = {"permit": False, "switched": False, "ok": False, "desc": ""}
     try:
         from publishers import mp_renew
+        # 新登录/新导入 = 新会话，清掉旧的失败退避
+        mp_renew.clear_retry(acct)
         desc = mp_renew.describe_permit(acct)
         out["desc"] = desc
         print(f"  续期能力: {desc}")
@@ -1836,8 +1838,9 @@ def cmd_mpls(a: argparse.Namespace) -> int:
         off = "" if x.enabled else "  （已停用，不参与调度/续期）"
         owner = ("  [续期由号续负责]" if getattr(x, "renew_owner", "self") == "haoxu"
                  else "")
+        net = (f"  [代理:{_mask_proxy(x.proxy)}]" if x.proxy else "  [本机IP]")
         print(f"  {star} id={x.id}  {shown}  bizuin={x.bizuin}  "
-              f"更新于 {x.age_text()}{alias}{tag}{off}{owner}")
+              f"更新于 {x.age_text()}{alias}{tag}{off}{owner}{net}")
     if a.probe:
         print("\n== 逐个探测（只读，不写任何东西）==")
         from publishers import mp_renew
@@ -2459,6 +2462,11 @@ def cmd_mprenew_report(a: argparse.Namespace) -> int:
         last = st["last"]
         ts = _dt.datetime.fromtimestamp(float(last["created_at"] or 0)).strftime("%m-%d %H:%M")
         flags = []
+        try:
+            if last["reason"]:
+                flags.append(str(last["reason"]))
+        except Exception:  # noqa: BLE001 - 老流水没有 reason 列
+            pass
         if last["permit"]:
             flags.append("permit=1")
         if last["switched"]:
@@ -2518,6 +2526,205 @@ def cmd_mpadopt(a: argparse.Namespace) -> int:
     if good < len(rows):
         print("  ⚠ 未通过的号未被接管；跨号 switch 后旧会话可能失效，这是实验性限制。")
     return 0 if good == len(rows) else 1
+
+
+def cmd_mprefresh_profile(a: argparse.Namespace) -> int:
+    """给账号重新生成一套浏览器身份（UA/屏幕/噪声/代理）。
+
+    ★ 指纹刷新后旧登录会话的 fingerprint 不再匹配，必须重新扫码（mplogin）
+      才能拿到新指纹；这里会清空 fingerprint，避免 renew 用旧值硬 switch。
+    """
+    import json as _json
+    import time as _time
+    from publishers import mp_session, mp_store
+
+    acct = mp_store.get(int(getattr(a, "account", 0) or 0))
+    if acct is None:
+        print("  ✗ 请用 --account <id> 指定账号")
+        return 1
+    seed = f"{acct.bizuin or acct.name}-{int(_time.time())}"
+    prof = mp_session.browser_profile(seed)
+    if getattr(a, "ua", ""):
+        prof["ua"] = a.ua
+    if getattr(a, "proxy", ""):
+        prof["proxy"] = a.proxy
+    print(f"== 刷新身份：{acct.label} (id={acct.id}) ==")
+    print(f"  旧 UA: {(acct.ua or '(全局)')[:80]}")
+    print(f"  新 UA: {prof['ua'][:80]}")
+    print(f"  新屏幕: {prof['viewport']['width']}x{prof['viewport']['height']} "
+          f"DPR={prof['device_scale_factor']:g} · 代理={'有' if prof.get('proxy') else '本机'}")
+    print(f"  硬件: CPU={prof['hardware_concurrency']}核 / 内存={prof['device_memory']}GB "
+          f"/ GPU={prof['webgl_renderer'][:48]}")
+    if not getattr(a, "apply", False):
+        print("  （dry-run，未写库；确认后加 --apply）")
+        return 0
+    acct.ua = prof["ua"]
+    acct.proxy = prof.get("proxy", "")
+    acct.browser_profile = _json.dumps(prof, ensure_ascii=False)
+    acct.fingerprint = ""   # 强制重登捕获新指纹
+    acct.note = "profile-refreshed"
+    mp_store.save(acct)
+    print("  ✓ 已保存新身份；旧的登录指纹已清空。")
+    print(f"  → 现在必须重新扫码：python main.py mplogin --account {acct.id} --require-permit")
+    return 0
+
+
+def _mask_proxy(url: str) -> str:
+    """日志/CLI 里脱敏代理 URL（不打印账号密码）。"""
+    if not url:
+        return ""
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(url)
+        host = u.hostname or ""
+        port = f":{u.port}" if u.port else ""
+        if u.username:
+            return f"{u.scheme}://{u.username[:4]}***@{host}{port}"
+        return f"{u.scheme}://{host}{port}" if u.scheme else host
+    except Exception:  # noqa: BLE001
+        return url[:32] + "…"
+
+
+def cmd_mpproxy(a: argparse.Namespace) -> int:
+    """代理池：list/add/check/assign/delete（每号固定出口，带健康/延迟/exit IP）。"""
+    from core import db
+
+    action = getattr(a, "action", "list") or "list"
+    if action == "add":
+        url = (getattr(a, "url", "") or "").strip()
+        label = (getattr(a, "label", "") or "").strip()
+        if not url or "://" not in url:
+            print("  ✗ --url 需要 socks5://user:pass@host:port 或 http://...")
+            return 1
+        pid = db.add_proxy(label or _mask_proxy(url), url,
+                           getattr(a, "note", "") or "")
+        print(f"  ✓ 代理已保存 id={pid} · {label or '-'} · {_mask_proxy(url)}")
+        return 0
+    if action == "delete":
+        pid = int(getattr(a, "id", 0) or 0)
+        if not pid:
+            print("  ✗ 缺 --id")
+            return 1
+        print(f"  {'✓ 已删除' if db.delete_proxy(pid) else '✗ 不存在'} id={pid}")
+        return 0
+    if action == "assign":
+        from publishers import mp_store
+        acct = mp_store.get(int(getattr(a, "account", 0) or 0))
+        if acct is None:
+            print("  ✗ 缺 --account <id>")
+            return 1
+        pid = int(getattr(a, "proxy_id", 0) or 0)
+        if pid == 0:
+            acct.proxy = ""
+            mp_store.save(acct)
+            print(f"  ✓ {acct.label}: 已清空代理（本机 IP）")
+            return 0
+        row = next((r for r in db.list_proxies() if int(r["id"]) == pid), None)
+        if row is None:
+            print(f"  ✗ 代理 id={pid} 不存在")
+            return 1
+        acct.proxy = str(row["url"])
+        mp_store.save(acct)
+        print(f"  ✓ {acct.label}: 绑定代理 id={pid} {_mask_proxy(acct.proxy)}")
+        print("  ⚠ 当前已登录会话的 IP/指纹不会变；建议重新扫码登录后生效。")
+        return 0
+    if action == "check":
+        import time as _time
+        import requests as _rq
+        rows = [r for r in db.list_proxies()
+                if not getattr(a, "id", 0) or int(r["id"]) == int(a.id)]
+        if not rows:
+            print("  没有代理；先 mpproxy add --label 上海 --url socks5://...")
+            return 0
+        bad = 0
+        for r in rows:
+            url = str(r["url"])
+            t0 = _time.time()
+            status, ip, err = "failed", "", ""
+            try:
+                _rq.get("https://mp.weixin.qq.com/",
+                        proxies={"http": url, "https": url}, timeout=12)
+                lat = int((_time.time() - t0) * 1000)
+                status = "healthy" if lat <= 500 else "slow"
+                for iu in ("https://api.ipify.org?format=json",
+                           "https://ifconfig.me/ip"):
+                    try:
+                        resp = _rq.get(iu, proxies={"http": url, "https": url},
+                                       timeout=10)
+                        txt = resp.text.strip()
+                        ip = (resp.json().get("ip", "") if "json" in iu
+                              else txt)[:64]
+                        if ip:
+                            break
+                    except Exception:  # noqa: BLE001
+                        continue
+            except Exception as e:  # noqa: BLE001
+                lat, err = 0, f"{type(e).__name__}: {e}"
+            db.update_proxy_check(int(r["id"]), status, lat, ip)
+            mark = {"healthy": "✓", "slow": "⚠", "failed": "✗"}.get(status, "?")
+            print(f"  {mark} id={r['id']} {r['label'] or '-':12} "
+                  f"{_mask_proxy(url):40} {status:8} {lat:5}ms exit={ip or '-'}"
+                  + (f"  {err[:60]}" if err else ""))
+            if status == "failed":
+                bad += 1
+        print(f"\n  共 {len(rows)} 个，失败 {bad} 个。healthy 优先被分配。")
+        return 0
+
+    # list
+    rows = db.list_proxies()
+    if not rows:
+        print("  代理池为空。示例: python main.py mpproxy add --label 上海 --url socks5://u:p@host:port")
+        return 0
+    print(f"== 代理池（{len(rows)} 个）==")
+    for r in rows:
+        mark = {"healthy": "✓", "slow": "⚠", "failed": "✗"}.get(
+            r["status"] or "", "?")
+        print(f"  {mark} id={r['id']} {r['label'] or '-':12} "
+              f"{_mask_proxy(str(r['url'])):40} {r['status'] or 'unknown':8} "
+              f"{int(r['latency_ms'] or 0):5}ms exit={r['exit_ip'] or '-'} "
+              f"enabled={int(r['enabled'])}")
+    return 0
+
+
+def cmd_mpidentity(a: argparse.Namespace) -> int:
+    """账号身份体检：指纹/UA/代理/屏幕是否齐全，代理是否失败。"""
+    import json as _json
+    from core import db
+    from publishers import mp_store
+
+    proxies = {str(r["url"]): r for r in db.list_proxies()}
+    accts = mp_store.list_enabled()
+    bad = 0
+    print(f"== 账号身份体检（{len(accts)} 个号）==")
+    for x in accts:
+        prof = {}
+        try:
+            prof = _json.loads(x.browser_profile or "{}")
+        except Exception:  # noqa: BLE001
+            prof = {}
+        issues = []
+        if not x.fingerprint:
+            issues.append("无指纹")
+        if not x.ua:
+            issues.append("无UA")
+        if not x.proxy:
+            issues.append("无代理(本机IP)")
+        else:
+            pr = proxies.get(str(x.proxy))
+            if pr is not None and (pr["status"] or "") in ("failed", "slow"):
+                issues.append(f"代理{pr['status']}")
+        vp = prof.get("viewport") or {}
+        ua_short = ("Chrome/" + x.ua.split("Chrome/")[-1].split(" ")[0]
+                    if x.ua and "Chrome/" in x.ua else (x.ua[:40] or "全局"))
+        print(f"  [{x.id}] {x.label}: UA={ua_short} "
+              f"指纹={'有' if x.fingerprint else '无'} "
+              f"代理={_mask_proxy(x.proxy) or '本机'} "
+              f"屏幕={vp.get('width', '?')}x{vp.get('height', '?')} "
+              f"DPR={prof.get('device_scale_factor', '?')}")
+        if issues:
+            bad += 1
+            print(f"      ⚠ {' / '.join(issues)}")
+    return 0 if bad == 0 else 1
 
 
 def _title_from_db(html_path) -> dict:
@@ -3339,6 +3546,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=14, help="回看天数(默认14)")
     p.add_argument("--account", type=int, default=0, help="只看这个 id 的号")
     p.set_defaults(fn=cmd_mprenew_report)
+
+    p = sub.add_parser("mprefresh-profile",
+                       help="给账号重新生成一套浏览器身份（需重登捕获新指纹）")
+    p.add_argument("--account", type=int, default=0, help="账号 id")
+    p.add_argument("--ua", default="", help="覆盖 UA")
+    p.add_argument("--proxy", default="", help="覆盖代理")
+    p.add_argument("--apply", action="store_true", help="真的写库（默认 dry-run）")
+    p.set_defaults(fn=cmd_mprefresh_profile)
+
+    p = sub.add_parser("mpproxy", help="代理池: list/add/check/assign/delete")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "add", "check", "assign", "delete"])
+    p.add_argument("--label", default="", help="代理标签, 如 上海·电信")
+    p.add_argument("--url", default="", help="socks5://user:pass@host:port")
+    p.add_argument("--note", default="")
+    p.add_argument("--id", type=int, default=0, help="代理 id（check/delete）")
+    p.add_argument("--account", type=int, default=0, help="账号 id（assign）")
+    p.add_argument("--proxy-id", type=int, default=0, help="代理 id（assign；0=清空）")
+    p.set_defaults(fn=cmd_mpproxy)
+
+    p = sub.add_parser("mpidentity", help="账号身份体检: 指纹/UA/代理/屏幕")
+    p.set_defaults(fn=cmd_mpidentity)
 
     p = sub.add_parser("mpprobe", help="探测所有号的登录态(只读)")
     p.set_defaults(fn=cmd_mpprobe)

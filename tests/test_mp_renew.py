@@ -55,6 +55,7 @@ def _list_body(permit=1, last_login_ts=None, username="gh_abc", bizuin="111"):
 @pytest.fixture()
 def acct():
     return MPAccount(id=1, name="号T", bizuin="111", token="tok",
+                     fingerprint="fp-test",
                      cookies={"slave_sid": "s", "data_ticket": "d"})
 
 
@@ -501,3 +502,27 @@ def test_qr_renew_can_open_a_visible_browser(acct, monkeypatch):
     res = mp_renew.qr_renew(acct, timeout=1, headless=False)
     assert res.ok
     assert seen.get("headless") is False
+
+
+def test_renew_refuses_switch_without_fingerprint(acct, monkeypatch):
+    """没有登录指纹时不硬 switch（号续的 no_fingerprint 口径）。"""
+    acct.fingerprint = ""
+    s = FakeSession(list_data=_list_body(permit=True,
+                                         last_login_ts=time.time() - 30 * 3600))
+    monkeypatch.setattr(mp_renew, "session_from", lambda a: s)
+    res = mp_renew.renew(acct, check_hours=20)
+    assert res.ok is False and res.reason == "no_fingerprint"
+    assert s.posts == []
+
+
+def test_failure_backoff_and_clear(tmp_path, monkeypatch, acct):
+    monkeypatch.setenv("GZH_RENEW_BACKOFF", "1")
+    monkeypatch.setattr(mp_renew, "state_path", lambda: tmp_path / "s.json")
+    mp_renew.note_failure(acct, "network")
+    due, nt = mp_renew.retry_due(acct)
+    assert not due and nt > time.time()
+    mp_renew.note_success(acct)
+    assert mp_renew.retry_due(acct)[0] is True
+    mp_renew.note_failure(acct, "dead")
+    due, nt = mp_renew.retry_due(acct)
+    assert not due and nt > time.time() + 20 * 3600

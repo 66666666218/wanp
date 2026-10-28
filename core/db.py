@@ -6,6 +6,7 @@ rewrite_tasks: 每篇选题的每个版本一条记录(article_id + variant_no �
 from __future__ import annotations
 
 import sqlite3
+import hashlib
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
@@ -156,6 +157,7 @@ CREATE TABLE IF NOT EXISTS renew_attempts (
     account_label   TEXT DEFAULT '',
     action          TEXT DEFAULT '',            -- renew / qr / import
     ok              INTEGER DEFAULT 0,
+    reason          TEXT DEFAULT '',            -- ok/dead/not_permitted/home_sync_failed/...
     permit          INTEGER DEFAULT 0,
     ret             INTEGER DEFAULT 0,          -- 服务端返回码(200003/201501/0)
     last_login_ts   REAL DEFAULT 0,             -- 服务端 last_login_time
@@ -169,6 +171,21 @@ CREATE TABLE IF NOT EXISTS renew_attempts (
     created_at      REAL
 );
 CREATE INDEX IF NOT EXISTS ix_ra_acct ON renew_attempts(account_id, created_at);
+
+-- 代理池：每个号固定一个出口，记录健康/延迟/exit IP（号续同款治理）
+CREATE TABLE IF NOT EXISTS mp_proxies (
+    id          INTEGER PRIMARY KEY,
+    label       TEXT DEFAULT '',
+    url         TEXT NOT NULL UNIQUE,          -- socks5://user:pass@host:port
+    status      TEXT DEFAULT 'unknown',        -- healthy / slow / failed / unknown
+    latency_ms  INTEGER DEFAULT 0,
+    exit_ip     TEXT DEFAULT '',
+    last_check  REAL DEFAULT 0,
+    enabled     INTEGER DEFAULT 1,
+    note        TEXT DEFAULT '',
+    created_at  REAL
+);
+CREATE INDEX IF NOT EXISTS ix_mp_proxy_status ON mp_proxies(status, enabled);
 """
 
 
@@ -242,6 +259,11 @@ def _migrate(c: sqlite3.Connection) -> None:
     dcols = {r[1] for r in c.execute("PRAGMA table_info(decisions)")}
     if "account_id" not in dcols:
         c.execute("ALTER TABLE decisions ADD COLUMN account_id INTEGER DEFAULT 0")
+
+    # 续期流水后加的列（老库补齐）
+    rcols = {r[1] for r in c.execute("PRAGMA table_info(renew_attempts)")}
+    if rcols and "reason" not in rcols:
+        c.execute("ALTER TABLE renew_attempts ADD COLUMN reason TEXT DEFAULT ''")
 
 
 @contextmanager
@@ -830,7 +852,7 @@ def prune_decisions(days: int = 30) -> int:
 
 # ---------------------------------------------------------------- 续期流水
 def log_renew(*, account_id: int, account_label: str = "", action: str = "renew",
-              ok: bool = False, permit: bool = False, ret: int = 0,
+              ok: bool = False, reason: str = "", permit: bool = False, ret: int = 0,
               last_login_ts: float = 0.0, age_h: float | None = None,
               days_left: float | None = None, write_ok: bool = False,
               switched: bool = False, changed: bool = False,
@@ -839,11 +861,11 @@ def log_renew(*, account_id: int, account_label: str = "", action: str = "renew"
     with closing(connect()) as c:
         c.execute(
             "INSERT INTO renew_attempts (account_id, account_label, action, ok, "
-            "permit, ret, last_login_ts, age_h, days_left, write_ok, switched, "
+            "reason, permit, ret, last_login_ts, age_h, days_left, write_ok, switched, "
             "changed, duration_ms, note, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (int(account_id or 0), account_label or "", action or "",
-             1 if ok else 0, 1 if permit else 0, int(ret or 0),
+             1 if ok else 0, (reason or "")[:40], 1 if permit else 0, int(ret or 0),
              float(last_login_ts or 0),
              None if age_h is None else float(age_h),
              None if days_left is None else float(days_left),
@@ -865,4 +887,61 @@ def renew_attempts(days: int = 14, account_id: int | None = None,
     args.append(int(limit))
     with closing(connect()) as c:
         return list(c.execute(sql, tuple(args)))
+
+
+# ---------------------------------------------------------------- 代理池
+def add_proxy(label: str, url: str, note: str = "") -> int:
+    """新增/复用一个代理（按 url 去重）。"""
+    with closing(connect()) as c:
+        row = c.execute("SELECT id FROM mp_proxies WHERE url=?", (url,)).fetchone()
+        if row:
+            c.execute("UPDATE mp_proxies SET label=?, note=?, enabled=1 WHERE id=?",
+                      (label or "", note or "", int(row[0])))
+            c.commit()
+            return int(row[0])
+        cur = c.execute(
+            "INSERT INTO mp_proxies (label, url, note, created_at) VALUES (?,?,?,?)",
+            (label or "", url, note or "", time.time()))
+        c.commit()
+        return int(cur.lastrowid)
+
+
+def list_proxies(enabled_only: bool = False) -> list[sqlite3.Row]:
+    sql = "SELECT * FROM mp_proxies"
+    if enabled_only:
+        sql += " WHERE enabled=1"
+    sql += " ORDER BY status='healthy' DESC, latency_ms ASC, id"
+    with closing(connect()) as c:
+        return list(c.execute(sql))
+
+
+def update_proxy_check(proxy_id: int, status: str, latency_ms: int = 0,
+                       exit_ip: str = "", ts: float | None = None) -> None:
+    with closing(connect()) as c:
+        c.execute(
+            "UPDATE mp_proxies SET status=?, latency_ms=?, exit_ip=?, last_check=? "
+            "WHERE id=?",
+            (status or "unknown", int(latency_ms or 0), exit_ip or "",
+             float(ts or time.time()), int(proxy_id)))
+        c.commit()
+
+
+def delete_proxy(proxy_id: int) -> bool:
+    with closing(connect()) as c:
+        cur = c.execute("DELETE FROM mp_proxies WHERE id=?", (int(proxy_id),))
+        c.commit()
+        return cur.rowcount > 0
+
+
+def pick_proxy(seed: str) -> str:
+    """按 seed 稳定选一个可用代理：优先 healthy，其次 slow/unknown。"""
+    rows = list_proxies(enabled_only=True)
+    if not rows:
+        return ""
+    usable = [r for r in rows if (r["status"] or "unknown") in
+              ("healthy", "slow", "unknown", "")]
+    healthy = [r for r in usable if (r["status"] or "") == "healthy"]
+    pool = healthy or usable or rows
+    n = int(hashlib.md5((seed or "default").encode("utf-8")).hexdigest()[:8], 16)
+    return str(pool[n % len(pool)]["url"])
 
