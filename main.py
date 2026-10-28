@@ -1348,13 +1348,15 @@ def cmd_source(a: argparse.Namespace) -> int:
 
 
 # ---------- 自研 mp 后台投放层(扫码登录 → 建草稿) ----------
-def _verify_renew_after_login(acct) -> dict:
-    """登录/导入后立即探测续期能力；拿到 permit=1 就当场 switch 验证一次。
+def _verify_renew_after_login(acct, verify_switch: bool = False) -> dict:
+    """登录/导入后立即探测续期能力；拿到 permit=1 就记录，必要时才 switch 验证。
 
-    ★ 为什么要当场验证：permit=0 的号要等几天后才发现续不了，代价是重新扫码。
-      这里把"能不能续期"提前到登录那一刻，失败立刻暴露。
-    返回 {"permit": bool, "switched": bool, "ok": bool, "desc": str}，
-    供 `--require-permit` 判断这次接入是否真的能做到自动续期。
+    ★ 2026-10-28 实测：扫码登录后立刻 `switch`，服务端会作废写会话
+      （get_acct_list 200003、编辑器打不开）。所以默认**不 switch**：
+      先保留可写的登录会话，permit=1 只做只读验证；日常续期由
+      `mpkeepalive` 每 20h 执行。需要专门验证 switch 时传 verify_switch=True。
+
+    返回 {"permit": bool, "switched": bool, "ok": bool, "desc": str}。
     """
     out = {"permit": False, "switched": False, "ok": False, "desc": ""}
     try:
@@ -1364,15 +1366,20 @@ def _verify_renew_after_login(acct) -> dict:
         print(f"  续期能力: {desc}")
         if "permit=1" in desc:
             out["permit"] = True
-            res = mp_renew.renew(acct, force_switch=True)
+            # 普通登录只做 keepalive 探测（不 switch），保住写会话；
+            # --verify-switch / 真续期时才 switch。
+            res = mp_renew.renew(acct, force_switch=verify_switch)
             mp_renew.save_if_changed(acct, res)
             out["ok"] = bool(res.ok)
             out["switched"] = bool(res.switched)
-            print(f"  自动续期验证: {'✓' if res.ok else '✗'} {res.text}")
-            if res.ok and res.switched:
+            print(f"  登录后验证: {'✓' if res.ok else '✗'} {res.text}")
+            if res.switched:
                 print("    已真实执行 switchacct 续期，后续每 20h 自动续一次。")
-            elif not res.ok:
-                print("    ⚠ 续期验证失败，请把上面的输出发给开发排查。")
+            else:
+                print("    已保留登录写会话（本次未 switch）；"
+                      "permit=1 已生效，后续由 mpkeepalive 每 20h 自动 switch。")
+            if not res.ok:
+                print("    ⚠ 登录后验证失败，请把上面的输出发给开发排查。")
         elif "permit=0" in desc:
             print("  ⚠ 未获得 switch 续期权限：这次登录**不能**无人值守续期。")
             print("    原因见上（扫码微信可见账号数/是否勾选）；只有重新扫码并")
@@ -1679,7 +1686,8 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     print("     2) 手机确认页勾选「登录后，免扫码切换我的公众号、服务号、小程序」；")
     print("     3) 浏览器弹出账号列表时点选目标号（脚本也会尝试按昵称自动点选）。")
     print("    拿到 permit=1 后，系统每 20h 自动 switchacct，不再需要扫码。")
-    qr = a.qr or os.path.join("outputs", f"mplogin_{name or 'scan'}.png")
+    qr = a.qr or os.path.join(
+        "outputs", f"mplogin_{name or 'scan'}_{time.strftime('%H%M%S')}.png")
     try:
         os.makedirs(os.path.dirname(qr) or ".", exist_ok=True)
     except Exception:
@@ -1699,17 +1707,58 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
         if a.fast:
             acct = fn(name, timeout=a.timeout, qr_png=qr, log=print)
         else:
+            def _pop_qr(p: str) -> None:
+                """把二维码弹到桌面：浏览器窗口可能被挡住，弹图最直观。"""
+                try:
+                    os.startfile(p)  # type: ignore[attr-defined]
+                    print(f"  · 已弹出二维码图片: {p}")
+                except Exception as e:  # noqa: BLE001
+                    print(f"  （弹二维码失败，请打开 {p}: {e}）")
+
             acct = fn(name, timeout=a.timeout, qr_png=qr, log=print,
-                      select_account=target_name)
+                      select_account=target_name, on_qr=_pop_qr)
     except mp_session.MPLoginError as e:
         print(f"\n  ✗ 登录失败: {e}")
         print(f"  → 下一步: {e.hint}")
         return 1
+
+    # ★ 扫码后先打印这个登录上下文能看到什么：测试号有没有生效、permit 是多少，
+    #   在"按 bizuin 校验/保存"之前就能看到，避免又白扫一次。
+    try:
+        from publishers import mp_renew
+        _probe = mp_renew.acct_info(acct)
+        print(f"  扫码会话可见: permit={_probe.permit} "
+              f"公众号={_probe.visible_accounts} 小程序={_probe.visible_wxa} "
+              f"服务号={_probe.visible_service} 商品={_probe.visible_products}")
+        if _probe.account_names:
+            print("    公众号: " + "、".join(_probe.account_names))
+        if _probe.wxa_names:
+            print("    小程序: " + "、".join(_probe.wxa_names))
+        if _probe.account_names and not acct.nickname:
+            # 浏览器登录页有时提取不到昵称；用 get_acct_list 的真实名称补上，
+            # 避免 mpls 一直显示"真实名称未知"。
+            acct.nickname = _probe.account_names[0]
+    except Exception as e:  # noqa: BLE001 - 诊断失败不影响登录
+        print(f"  （扫码会话探测失败: {e}）")
     # ★ 扫码时如果浏览器弹出“选择账号”（微信管理多个公众号时会出现），很容易点错。
     #   这里按 bizuin 校验，扫错号就不落库，避免把两个号的登录态/名称搞混。
     if a.account:
         old = mp_store.get(a.account)
         if old and old.bizuin and acct.bizuin and str(old.bizuin) != str(acct.bizuin):
+            # ★ 扫到同微信下的另一个已存在号：不要丢弃这次登录，保存到它自己的行。
+            #   以前直接 return，等于白扫一次（实测顺心漫笔/顺心鮟鱇经常被默认选中）。
+            same = mp_store.by_bizuin(acct.bizuin)
+            if same:
+                print(f"\n  ⚠ 你扫的是「{same.label}」(id={same.id}, bizuin={acct.bizuin})，")
+                print(f"    不是目标「{old.label}」(id={old.id}, bizuin={old.bizuin})；")
+                print(f"    已把这次登录保存到「{same.label}」，不会覆盖目标号。")
+                acct.id = same.id
+                acct.name = same.name or acct.name
+                acct.nickname = acct.nickname or same.nickname
+                mp_store.save(acct)
+                _verify_renew_after_login(acct)
+                print("  → 如要登录目标号，请重新扫码，并在手机上手动点选目标公众号。")
+                return 0
             print(f"\n  ✗ 你扫的是「{acct.label}」(bizuin={acct.bizuin})，")
             print(f"    与要覆盖的「{old.label}」(bizuin={old.bizuin}) 不是同一个号。")
             print("    为避免搞混，本次不保存。请用目标账号的管理员/运营者微信重新扫码。")

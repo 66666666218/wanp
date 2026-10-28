@@ -261,6 +261,24 @@ def scan_login_browser(name: str, timeout: float = 300,
                             viewport={"width": 560, "height": 760})
         pg = ctx.new_page()
         try:
+            pg.bring_to_front()   # 计划任务/多窗口时把登录页提到最前，避免用户看不到
+        except Exception:
+            pass
+        # ★ 捕获登录页 JS 生成的真实设备指纹（prelogin/startlogin/ask 都带它）。
+        #   switchacct 必须原样带同一个值；用 md5(bizuin) 派生会被服务端判成
+        #   异常设备（实测 switch 返回 ret=0，但 get_acct_list/编辑器立刻 200003）。
+        captured = {"fingerprint": ""}
+
+        def _on_req(req) -> None:
+            if captured["fingerprint"]:
+                return
+            blob = (req.url or "") + "\n" + (req.post_data or "")
+            m = re.search(r"fingerprint=([0-9a-fA-F]{32})", blob)
+            if m:
+                captured["fingerprint"] = m.group(1).lower()
+
+        pg.on("request", _on_req)
+        try:
             pg.goto(MP + "/", wait_until="domcontentloaded", timeout=60000)
         except Exception as e:
             b.close()
@@ -381,6 +399,9 @@ def scan_login_browser(name: str, timeout: float = 300,
         final_url = pg.url
         acct = MPAccount(name=name, cookies=raw_cookies,
                          updated_at=_now(), note="browser")
+        if captured["fingerprint"]:
+            acct.fingerprint = captured["fingerprint"]
+            log(f"  ✓ 已捕获登录指纹: {acct.fingerprint[:8]}…（switch 会原样复用）")
         acct.token = token_from_redirect(final_url) or ""
         if not acct.token:
             m = re.search(r"[?&]token=(\d+)", final_url)

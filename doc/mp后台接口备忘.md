@@ -268,7 +268,12 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 - 本项目现在补齐了这三层：
   - `MP_PROXY`（留空复用 `WX_PROXY`）—— mp 后台和登录浏览器都走它；
   - `MP_UA`（默认 Chrome 140，自动带匹配的 `sec-ch-ua`）；
-  - `MPAccount.fingerprint`（`mpimport-haoxu` 会导入，`_fingerprint()` 优先用它）。
+  - `MPAccount.fingerprint`（`mplogin` 从登录页 `prelogin/startlogin/ask` 捕获真实值，
+    `mpimport-haoxu` 会导入，`_fingerprint()` 优先用它）。
+- ★ **登录后不要立刻 switch**：实测扫码登录后马上 switch 会把写会话作废
+  （get_acct_list 200003、编辑器打不开）。现在 `mplogin` 默认只验证 permit/写权限、
+  保留可写登录态；真正的 switch 由 `mpkeepalive` 每 20h 执行。
+  如果 20h 后的 switch 仍导致写不可用，优先改用「号续负责续期 + `mpimport-haoxu --sync`」。
 - ★ 但这三层**都不产生 permit=1**：permit 仍来自登录上下文
   “可见 ≥2 个账号 + 勾选免扫码切换”。身份层只保证有 permit 后 switch 不被拒。
 

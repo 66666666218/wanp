@@ -1,5 +1,13 @@
 # 变更日志
 
+- [2026-10-28 19:53] FEAT: 扫码登录捕获**真实设备指纹**（登录页 `prelogin/startlogin/ask` 的 `fingerprint`），落库后 `switch` 原样复用；解决“switch 用派生假指纹 → 会话被判 200003/写不可用” (Files: publishers/mp_session.py)
+- [2026-10-28 19:53] FIX: 扫码登录后**默认不再自动 switch**——实测登录后立刻 switch 会作废写会话；现在只做只读 permit/写权限验证并保留可写登录态，日常 switch 交给 `mpkeepalive` 每 20h（`_verify_renew_after_login(verify_switch=False)`） (Files: main.py)
+- [2026-10-28 19:53] FIX: 扫码落到同微信下另一个已存在号时不再丢弃——保存到该号自己的行并提示，顺心漫笔/顺心鮟鱇这类默认选中不再白扫；`mp_store.save` 回填 `acct.id`，续期流水归属正确 (Files: main.py, publishers/mp_store.py)
+- [2026-10-28 19:53] FIX: `mplogin` 二维码改带时间戳并自动弹到桌面/置顶浏览器，避免扫到旧图；用 `get_acct_list` 的真实昵称回填空昵称 (Files: main.py, publishers/mp_session.py)
+- [2026-10-28 19:53] CHORE: 顺心漫笔(id=4) 验证通过——测试号已绑（1 公众号 + 2 小程序）、`permit=1`、**写可用**；实测创建【测试勿发】草稿 100000435 成功并已删除，确认写链路正常；昵称回填号1/2/4/6 (Runtime: mp 草稿箱, data/gzhzdfw.db)
+- [2026-10-28 19:53] DOCS: 记录“登录后不自动 switch 以保写会话”的口径与 20h 后由 mpkeepalive switch 的策略 (Files: doc/mp后台接口备忘.md)
+- [2026-10-28 19:53] TEST: 全量 835 passed / 1 skipped
+
 - [2026-10-28 17:22] FEAT: 号续凭证同步模式——`mpimport-haoxu --sync` 只读号续本地库，导入最新 cookie/token/fingerprint 并把账号标成 `renew_owner=haoxu`；`mpkeepalive` 自动跳过这些号（两边同时 switch 会互相作废 session）；默认导入也按号续归属处理，只有 `--renew` 才由本项目接管并提示去号续关掉该号续期；`mpls` 显示"[续期由号续负责]" (Files: publishers/mp_session.py, publishers/mp_store.py, main.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 17:22] DOCS: 写明两种续期归属模式（号续续期+本项目只同步 / 本项目接管）及前提：号必须已经在号续里登录过；当前 5 个号不在号续库，需先登进号续 (Files: doc/mp后台接口备忘.md, README.md)
 - [2026-10-28 17:22] TEST: 新增 renew_owner 持久化测试；全量 835 passed / 1 skipped

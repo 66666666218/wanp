@@ -47,14 +47,16 @@ def save(acct: MPAccount) -> int:
                       (acct.name, acct.nickname, blob, acct.token,
                        acct.note, time.time(), row["id"]))
             c.commit()
-            return int(row["id"])
+            acct.id = int(row["id"])
+            return acct.id
         cur = c.execute("""INSERT INTO mp_accounts
                        (name, bizuin, nickname, cookies_blob, token, note,
                         updated_at, created_at) VALUES (?,?,?,?,?,?,?,?)""",
                     (acct.name, acct.bizuin, acct.nickname, blob, acct.token,
                      acct.note, time.time(), time.time()))
         c.commit()
-        return int(cur.lastrowid)
+        acct.id = int(cur.lastrowid)
+        return acct.id
 
 
 def list_all() -> list[MPAccount]:
