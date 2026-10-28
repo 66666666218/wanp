@@ -256,11 +256,18 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 ### 长效续期的正解：给登录微信补 2 个「小程序测试号」（2026-10-28 实证）
 这条把"只允许扫一次"彻底解开了：
 - 号续（haoxu）的每个号 `get_acct_list` 都是 `1 个公众号 + 2 个小程序测试号`，
-  所以 `permit=1`；从号续库里取**完整 cookie** 导入本项目，实测直接 `permit=1`
-  （保守剩余 1.7 天，且可 switch）。
-- 反例：手工从号续只抄了 9 个字段（漏了 `wxuin`）→ 根目录页拿不到 token，
-  被误判为"cookie 失效"；补上 `wxuin` 后同一份 cookie 立即可用。
-- 所以长效续期不需要"破解扫码"，只需要让**扫码微信可见 ≥2 个账号**：
+  所以 `permit=1`；从号续库里取**当前**完整 cookie + 配套 token/fingerprint 导入，
+  实测 `permit=1`。
+- 号续存的是**最小会话**：9~10 个字段
+  （`bizuin` / `slave_bizuin` / `slave_sid` / `slave_user` / `ua_id` / `uuid` /
+  `xid` / `rand_info` / `mm_lang` / 可选 `wxuin`），token 与 fingerprint 单独存一列。
+- 对照实测（2026-10-28）：
+  - 用户手里的"最开始"9 字段快照 → `200003 invalid session`，是**会话过期**，
+    不是缺 `wxuin`；
+  - 当前有效 cookie **去掉 `wxuin`**、仍带 token/fingerprint → `ret=0 / permit=1`
+    ⇒ **`wxuin` 不是 permit 的条件**，只影响 `mpimport` 在没有 token 时从根页取 token。
+- 结论：cookie 里**没有隐藏的长效字段**；长效来自登录上下文的 `permit=1` +
+  每日 `switchacct`。要复刻：
   1. 用登录公众号的那个微信，扫码申请 **小程序测试号**（免费）：
      https://developers.weixin.qq.com/miniprogram/dev/devtools/sandbox.html
      申请成功会得到 1 个小程序 + 1 个小游戏测试号，自动绑到该微信；

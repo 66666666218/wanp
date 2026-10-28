@@ -1,6 +1,6 @@
 # 变更日志
 
-- [2026-10-28 13:23] FEAT: 找到长效续期的正解——给登录微信免费申请「小程序测试号」（带 1 小程序 + 1 小游戏测试号），使 `get_acct_list` 可见 ≥2 个账号，扫码时勾选「免扫码切换」即可 `permit=1`；实测号续完整 cookie（含 wxuin）导入后 `permit=1`，手工漏掉 wxuin 的同一份 cookie 则拿不到 token。已写入 permit 提示与文档 (Files: publishers/mp_renew.py, publishers/mp_session.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 13:23] FEAT: 找到长效续期的正解——给登录微信免费申请「小程序测试号」（带 1 小程序 + 1 小游戏测试号），使 `get_acct_list` 可见 ≥2 个账号，扫码时勾选「免扫码切换」即可 `permit=1`。实测号续**当前**完整会话 + token/fingerprint 导入后 `permit=1`；用户手里的"最开始"9 字段快照是 `200003` 会话过期，不是缺 `wxuin`；把当前有效 cookie 去掉 `wxuin` 仍 `permit=1`，说明 `wxuin` 只影响无 token 时的根页取 token，不是 permit 条件 (Files: publishers/mp_renew.py, publishers/mp_session.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 13:23] DOCS: 排除两条伪路线——`bypass_wechat_qrcode_scanning` 的 `wap_sid2` 约 1 天过期、非 MP 后台流程；redian 的 wemp 客户端遇 200003 只要求重扫，没有续期实现 (Files: doc/mp后台接口备忘.md)
 - [2026-10-28 13:23] TEST: 全量 833 passed / 1 skipped
 

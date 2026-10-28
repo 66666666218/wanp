@@ -728,16 +728,17 @@ def import_cookie(raw: str, name: str = "", log=print) -> MPAccount:
     s = session_from(acct)
 
     # 先确认登录态真的有效, 再花力气去提 token
-    # ★ 实测 2026-10-28: 手工从号续/浏览器抄 cookie 时最容易漏 `wxuin`;
-    #   同一份号续记录补上 wxuin 后就能拿到 token 并看到 permit=1。
+    # ★ 实测 2026-10-28: 号续存的是最小会话(9~10 字段)+单独的 token/fingerprint。
+    #   原始快照失效是 200003(会话过期), 不是缺 wxuin; 带 token 时去掉 wxuin 仍可用。
+    #   这里只在"没有 wxuin 且调用方也没给 token"时提醒, 避免误导。
     if "wxuin" not in cookies:
-        log("  ! cookie 里没有 wxuin —— 号续/手工导出最容易漏这一项；"
-            "缺了通常拿不到 token，建议重新导出完整 cookie")
+        log("  ! cookie 里没有 wxuin：若没有另行提供 token，根页可能取不到 token；"
+            "号续式最小 cookie 请同时带 token/fingerprint")
     ok, msg = probe(acct)
     if not ok:
         raise MPLoginError("校验cookie", f"cookie 无效: {msg}",
-                           "重新导出完整 cookie，至少包含 bizuin/slave_sid/slave_user/"
-                           "wxuin/ua_id/uuid（号续的 cookie 也要带 wxuin）")
+                           "先确认会话是否已过期(200003)；如未带 token，再检查是否缺 "
+                           "wxuin。号续式最小 cookie 需同时提供 token/fingerprint")
 
     acct.token = extract_token(s)
     acct.bizuin = _find_bizuin(s, cookies, acct.token)
