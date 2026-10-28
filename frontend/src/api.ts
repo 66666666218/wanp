@@ -1,5 +1,6 @@
 import type {
   AccountsResponse,
+  AlertsResponse,
   AuditEntry,
   AuthStatus,
   AuthUser,
@@ -382,6 +383,30 @@ export const api = {
     request<{ ok: boolean; account?: unknown; warning: string }>("/mp/proxies/assign", {
       method: "POST",
       body: JSON.stringify({ account_id, proxy_id }),
+    }),
+
+  // ---------------------------------------------------------------- 告警
+  alerts: (status = "active", level = "", limit = 200) =>
+    request<AlertsResponse>(
+      `/alerts?${q({ status, limit, ...(level ? { level } : {}) })}`,
+    ),
+
+  syncAlerts: () =>
+    request<{ ok: boolean; created: number; updated: number; resolved: number; active: number }>(
+      "/alerts/sync",
+      { method: "POST" },
+    ),
+
+  ackAlert: (id: number) =>
+    request<{ ok: boolean }>(`/alerts/${id}/ack`, { method: "POST" }),
+
+  resolveAlert: (id: number) =>
+    request<{ ok: boolean }>(`/alerts/${id}/resolve`, { method: "POST" }),
+
+  muteAlert: (id: number, hours = 12) =>
+    request<{ ok: boolean }>(`/alerts/${id}/mute`, {
+      method: "POST",
+      body: JSON.stringify({ hours }),
     }),
 
   // ---------------------------------------------------------------- 授权 / 团队 / 备份

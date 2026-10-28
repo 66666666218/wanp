@@ -29,6 +29,7 @@ from config.settings import settings
 from core.log import setup as log_setup
 from server.routers import (
     accounts,
+    alerts,
     backup,
     candidates,
     decisions,
@@ -127,7 +128,7 @@ def create_app() -> FastAPI:
         return await call_next(request)
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
-                tasks, jobs_router, mp, license_router, team, backup):
+                tasks, jobs_router, mp, license_router, team, backup, alerts):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)

@@ -188,3 +188,7 @@ class MpProxyMetaIn(BaseModel):
     expires_on: str | None = Field(None, description="YYYY-MM-DD；空串 = 清空")
     extract_url: str | None = Field(None, description="服务商提取/续期链接；不返回前端")
     note: str | None = None
+
+
+class AlertMuteIn(BaseModel):
+    hours: float = Field(12, ge=0.1, le=720, description="静默小时数")

@@ -11,6 +11,7 @@ const NAV = [
   { to: "/mp/accounts", label: "账号续期", icon: "account", title: "账号与自动续期" },
   { to: "/mp/identity", label: "身份指纹", icon: "identity", title: "每号独立身份" },
   { to: "/mp/proxies", label: "代理池", icon: "proxy", title: "代理池与健康检查" },
+  { to: "/alerts", label: "告警中心", icon: "alert", title: "告警与处理" },
   { to: "/decide", label: "智能决策", icon: "decide", title: "今天该发什么" },
   { to: "/candidates", label: "选稿洗稿", icon: "pick", title: "从 redian 挑选题" },
   { to: "/tasks", label: "成稿管理", icon: "tasks", title: "成稿 / 投草稿箱" },
@@ -63,7 +64,8 @@ export default function Layout({ children }: { children: ReactNode }) {
   const { status, logout } = useAuth();
   const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
   const isMp = loc.pathname.startsWith("/mp") || loc.pathname === "/onboarding";
-  const isSystem = loc.pathname.startsWith("/team") || loc.pathname.startsWith("/backups");
+  const isSystem = loc.pathname.startsWith("/team") || loc.pathname.startsWith("/backups")
+    || loc.pathname.startsWith("/alerts");
 
   return (
     <div className="shell">

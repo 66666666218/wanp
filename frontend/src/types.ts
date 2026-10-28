@@ -665,3 +665,34 @@ export interface MpIsolationResponse {
   weights: Record<string, number>;
   note: string;
 }
+
+export interface AlertItem {
+  id: number;
+  dedupe_key: string;
+  level: "info" | "warn" | "err";
+  kind: string;
+  title: string;
+  detail: string;
+  account_id: number;
+  proxy_id: number;
+  status: "open" | "acked" | "resolved";
+  muted_until: number;
+  acked_by: string;
+  acked_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AlertsResponse {
+  items: AlertItem[];
+  count: number;
+  summary: {
+    err: number;
+    warn: number;
+    info: number;
+    open: number;
+    acked: number;
+    active: number;
+  };
+  sync: { created: number; updated: number; resolved: number; active: number };
+}

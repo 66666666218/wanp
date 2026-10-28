@@ -1,5 +1,8 @@
 # 变更日志
 
+- [2026-10-29 07:42] FEAT(C-2): 告警中心——`alerts` 表与幂等同步（账号缺指纹/无代理、续期 dead/switch_failed/permit=0/即将到期、代理 failed/slow/过期/临期、代理池空、授权失效）；条件消失自动 resolved，已确认不被重开；支持确认/解决/静默；`/api/alerts*` + 前端「告警中心」页；API/README/PRD 同步 (Files: core/alerts.py, core/db.py, server/routers/alerts.py, server/main.py, server/schemas.py, frontend/src/api.ts, frontend/src/types.ts, frontend/src/pages/Alerts.tsx, frontend/src/App.tsx, frontend/src/components/Layout.tsx, frontend/src/components/ui.tsx, web/dist, doc/API.md, README.md, doc/自研公众号软件-完整功能规格-2026-10-28.md)
+- [2026-10-29 07:42] TEST: 告警派生/幂等/确认/解决/静默/API 测试；全量 912 passed / 1 skipped / 20 subtests；浏览器巡检告警页 4 条告警与确认动作，0 失败请求 / 0 控制台错误 (Files: tests/test_alerts.py)
+
 - [2026-10-29 07:35] FEAT(C): 多号隔离与批量运营——账号标签（`tags` 字段、筛选、批量加/去标签、批量启停）；`/api/mp/isolation` 防关联评分（登录指纹/UA/浏览器档案/代理/exit IP/地理两两重合，权重与 ≥60 高风险建议），身份页新增风险列与冲突明细；代理批量导入（文本/CSV/JSON、逐行校验、重复 URL 转更新；`mpproxy import --file`）；代理到期日与提取链接（`expires_on/extract_url`、剩余天数、过期不分配、链接不回显）；移除 `_account_view` 的 `proxy_raw` 明文泄露；API.md/README/PRD 状态同步 (Files: core/db.py, core/mp_isolation.py, core/proxy_pool.py, publishers/mp_session.py, publishers/mp_store.py, server/routers/mp.py, server/schemas.py, main.py, frontend/src/api.ts, frontend/src/types.ts, frontend/src/pages/MpAccounts.tsx, frontend/src/pages/MpIdentity.tsx, frontend/src/pages/MpProxy.tsx, web/dist, doc/API.md, README.md, doc/自研公众号软件-完整功能规格-2026-10-28.md)
 - [2026-10-29 07:35] TEST: 新增隔离评分/代理导入到期/标签批量/接口/CLI 导入测试；全量 905 passed / 1 skipped / 20 subtests；真实浏览器巡检账号标签筛选、防关联页、代理批量导入与到期显示，0 失败请求 / 0 控制台错误 (Files: tests/test_isolation.py, tests/test_proxy_pool.py, tests/test_mp_tags.py, tests/test_mp_admin_api.py)
 

@@ -226,6 +226,26 @@ CREATE TABLE IF NOT EXISTS audit_log (
     created_at  REAL
 );
 CREATE INDEX IF NOT EXISTS ix_audit_time ON audit_log(created_at);
+
+-- 告警中心：从账号/续期/代理/授权状态派生，按 dedupe_key 幂等同步
+CREATE TABLE IF NOT EXISTS alerts (
+    id           INTEGER PRIMARY KEY,
+    dedupe_key   TEXT NOT NULL,
+    level        TEXT DEFAULT 'warn',          -- info / warn / err
+    kind         TEXT DEFAULT '',              -- renewal / proxy / identity / license
+    title        TEXT DEFAULT '',
+    detail       TEXT DEFAULT '',
+    account_id   INTEGER DEFAULT 0,
+    proxy_id     INTEGER DEFAULT 0,
+    status       TEXT DEFAULT 'open',          -- open / acked / resolved
+    muted_until  REAL DEFAULT 0,
+    acked_by     TEXT DEFAULT '',
+    acked_at     REAL DEFAULT 0,
+    created_at   REAL,
+    updated_at   REAL
+);
+CREATE INDEX IF NOT EXISTS ix_alerts_status ON alerts(status, level, updated_at);
+CREATE INDEX IF NOT EXISTS ix_alerts_key ON alerts(dedupe_key, status);
 """
 
 

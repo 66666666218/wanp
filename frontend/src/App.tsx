@@ -5,6 +5,7 @@ import Layout from "./components/Layout";
 import { AccountProvider } from "./hooks/useAccount";
 import { JobProvider } from "./hooks/useJobs";
 import Dashboard from "./pages/Dashboard";
+import Alerts from "./pages/Alerts";
 import Decide from "./pages/Decide";
 import Candidates from "./pages/Candidates";
 import Nurture from "./pages/Nurture";
@@ -31,6 +32,7 @@ export default function App() {
                 <Route path="/mp/accounts" element={<MpAccounts />} />
                 <Route path="/mp/identity" element={<MpIdentity />} />
                 <Route path="/mp/proxies" element={<MpProxy />} />
+                <Route path="/alerts" element={<Alerts />} />
                 <Route path="/onboarding" element={<Onboarding />} />
                 <Route path="/decide" element={<Decide />} />
                 <Route path="/candidates" element={<Candidates />} />
