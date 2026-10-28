@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-10-28 23:00] DOCS: P2 结论——稿件库/批量草稿/统计/UI/云同步在本项目已有等价物（outputs+rewrite_tasks、push-pending、stats/report、React 6 页），不重复造号续同款；1:1 复刻稿件库/标签/云同步属于另一个内容产品，不阻塞续期 (Files: doc/号续机制拆解与自研对比-2026-10-28.md)
+
 - [2026-10-28 22:51] FEAT(P1-4): 代理分组 + 失败自动转移——`mp_proxies.group_name`；`mpproxy add --group`；`pick_proxy(seed, group)` 只在本组选、failed 永不分配、不跨组回退；账号新增 `proxy_group`，`mplogin --group`/`mprefresh-profile --group` 指定；登录/刷新身份时旧代理 failed 或换组自动在本组重选；`mpls`/`mpidentity` 显示组 (Files: core/db.py, publishers/mp_session.py, publishers/mp_store.py, publishers/mp_renew.py, main.py, tests/test_proxies.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md, doc/号续机制拆解与自研对比-2026-10-28.md)
 - [2026-10-28 22:51] TEST: 新增代理分组/失败排除测试；全量 846 passed / 1 skipped
 
