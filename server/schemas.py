@@ -1,0 +1,74 @@
+"""API 请求模型
+
+响应统一用 dict 返回(sqlite 行字段会随迁移变化, 硬套 response_model 容易与
+实际字段脱节导致 500)。请求侧严格校验 —— 那才是真正需要挡住脏输入的地方。
+"""
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class RewriteIn(BaseModel):
+    ids: list[int] = Field(default_factory=list, description="要洗的 article_id, 空则按候选顺序")
+    variants: int = Field(3, ge=1, le=5)
+    style: str = Field("auto", description="auto / practical / hype / deep")
+    theme: str = Field("auto", description="auto / green / blue / warm")
+    instruction: str = ""
+    push: bool = Field(False, description="洗完直接投草稿箱")
+    days: int = Field(7, ge=1, le=90)
+    limit: int = Field(3, ge=1, le=20)
+    mode: str = Field("auto", description="auto / rewrite / expand")
+    account_id: int = Field(0, description="出稿/投放的目标公众号; 0 = .env 默认账号")
+
+
+class DecideApplyIn(BaseModel):
+    days: int = Field(7, ge=1, le=90)
+    push: bool = False
+    force: bool = Field(False, description="忽略每日配额")
+    limit: int = Field(0, ge=0, le=20, description="0 = 不额外限制")
+    variants: int = Field(0, ge=0, le=5, description="0 = 听决策")
+    account_id: int = Field(0, description="出稿/投放的目标公众号; 0 = .env 默认账号")
+
+
+class PickIn(BaseModel):
+    variant: int = Field(..., ge=1)
+
+
+class PushIn(BaseModel):
+    variant: int = Field(..., ge=1)
+    account_id: int | None = Field(None, description="投到哪个号; 空 = 该任务记录的目标号")
+
+
+class PushAllIn(BaseModel):
+    only_safe: bool = True
+    account_id: int | None = Field(None, description="只投这个号; 空 = 全部账号")
+
+
+# ---------------------------------------------------------------- 多账号
+class AccountIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=40)
+    appid: str = ""
+    appsecret: str = ""
+    author: str = ""
+    note: str = ""
+    enabled: bool = True
+
+
+class AccountPatch(BaseModel):
+    """改账号。appsecret 留空 = 不改动(避免编辑时被清空)。"""
+
+    name: str | None = None
+    appid: str | None = None
+    appsecret: str | None = None
+    author: str | None = None
+    note: str | None = None
+    enabled: bool | None = None
+
+
+# ---------------------------------------------------------------- 养号稿
+class NurtureIn(BaseModel):
+    direction: str = Field("", description="自定义立意; 空 = 从方向池里挑")
+    variants: int = Field(1, ge=1, le=3)
+    push: bool = Field(False, description="生成后直接投草稿箱")
+    force: bool = Field(False, description="忽略 3 天间隔, 立即生成")
+    account_id: int = Field(0, description="目标公众号")

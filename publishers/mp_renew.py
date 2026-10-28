@@ -1,0 +1,560 @@
+"""mp 登录态续期 —— switchacct（有权限时）+ 主动扫码（没权限时）。
+
+## 2026-10-27 实盘修正（重要）
+
+旧结论“cookie 滚动续签就能一直在线”**不成立**：
+- 服务端确实会在每次已登录请求时重发 `slave_sid/data_ticket`，并把 **客户端 cookie**
+  的 `Expires` 重签到 now+4d；
+- 但**服务端会话本身**没有跟着延长。实测号 4/5：
+  登录 10-22 22:45 → keepalive 每 4h 成功到 10-26 20:48 →
+  10-27 00:00 起 `ret=200003 invalid session`。失效点正好是**登录后第 4 天**。
+- 所以判断“还能活多久”不能看 `会话剩余 4.0 天`（那是客户端 jar 的 Expires），
+  必须看 `last_login_time`（服务端返回的登录时间）。
+
+## 真正能续期的两条路
+
+1. **switchacct**：登录时手机上勾选「登录后，免扫码切换…」→ `permit=1`
+   → 每天 `switch` 一次，服务端重新签发会话，`last_login_time` 会被刷新。
+   有权限时全自动，无需扫码。
+2. **重新扫码**：`permit=0` 时 WeChat 没有提供任何服务端续期接口，
+   只能重新扫码。本模块的 `qr_renew()` 会：
+   - headless 生成二维码 → 存 `outputs/mprenew_<id>.png`；
+   - 在用户的桌面会话里把图片弹出来（计划任务以交互用户运行）；
+   - 同时给飞书/ServerChan 发一条带本地路径的提醒；
+   - 等待扫码（默认 300 秒），成功后加密落库。
+   这样至少不用手工敲 `mplogin`，也不会等号死了才发现。
+
+## 其他
+
+- `acct_info()` 读账号列表（顺便拿 username / permit / 服务端登录时间）
+- `switch_account()` 真正走 switch 续期（仅在 permit=1 时调用）
+- `renew()` 编排：列表 → 必要时 switch → 首页/编辑器保活 → 汇总结果
+- `qr_renew()` / `needs_qr_renew()` 主动扫码续期（permit=0 的主路径）
+会话落库仍由调用方（main.py / 调度器）决定，保持存储层单一职责。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from core.log import log as _log
+from publishers import mp_session, mp_store
+from publishers.mp_draft import _fingerprint
+from publishers.mp_session import (MP, MPAccount, _cookies_to_dict, _safe_json,
+                                   session_from)
+
+SWITCH_URL = MP + "/cgi-bin/switchacct"
+# 201501 = 未授权使用切换账号能力（permit=0 时服务端固定返回）
+RET_NO_SWITCH_PERMIT = 201501
+
+
+@dataclass
+class AcctInfo:
+    """switchacct?action=get_acct_list 里我们关心的字段。"""
+
+    username: str = ""
+    nickname: str = ""
+    bizuin: str = ""
+    is_admin: bool = False
+    permit: bool = False
+    last_login_ts: float = 0.0
+    #: get_acct_list 里可见的账号数（公众号 + 服务号 + 小程序 + 微信商品）
+    #: ★ 微信侧规则：扫码微信绑定 ≥2 个账号才会出现「免扫码切换」，
+    #:   否则 permit 永远是 0（易微信官方指南、号续实测都一致）。
+    visible_accounts: int = 0
+    visible_wxa: int = 0
+    visible_service: int = 0
+    visible_products: int = 0
+    #: 可见的公众号/小程序名称（只用于诊断展示，不含任何密钥）
+    account_names: list[str] = field(default_factory=list)
+    wxa_names: list[str] = field(default_factory=list)
+    ret: int = 0
+    err_msg: str = ""
+
+    @property
+    def total_bound(self) -> int:
+        return (self.visible_accounts + self.visible_wxa
+                + self.visible_service + self.visible_products)
+
+    @property
+    def last_login_age_h(self) -> float | None:
+        if not self.last_login_ts:
+            return None
+        return max(0.0, (time.time() - self.last_login_ts) / 3600.0)
+
+
+@dataclass
+class RenewResult:
+    """一次续期的结果。字段够 CLI 打印和告警判断用，不做业务决策。"""
+
+    ok: bool = False
+    text: str = ""
+    changed: bool = False          # cookie/token 是否有更新（决定是否落库）
+    write_ok: bool = False         # 能否打开编辑器（写权限）
+    permit: bool = False           # 服务端是否允许 switchacct 续期
+    switched: bool = False         # 本次是否真的做了 switch
+    username: str = ""
+    last_login_age_h: float | None = None
+    #: 客户端 cookie jar 里的 Expires 剩余天数（**不代表服务端会话还能活多久**）
+    days_left: float | None = None
+    #: 按服务端 last_login_time + MP_SESSION_DAYS 算出的真实剩余天数
+    login_days_left: float | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def acct_info(acct: MPAccount, s=None, token: str = "") -> AcctInfo:
+    """读该登录态下的公众号列表 + 切换权限 + 服务端最近登录时间。
+
+    失败（会话失效/网络错误）时返回 `ret != 0` 的 AcctInfo，不抛异常 ——
+    续期是定时任务，单号失败不能中断整批。
+    """
+    s = s or session_from(acct)
+    if not token:
+        token = mp_session.fetch_root_token(s) or acct.token
+    info = AcctInfo()
+    try:
+        r = s.get(SWITCH_URL, params={
+            "action": "get_acct_list",
+            "fingerprint": _fingerprint(acct),
+            "token": token,
+            "lang": "zh_CN",
+            "f": "json",
+            "ajax": "1",
+        }, timeout=25)
+        j = _safe_json(r.text) or {}
+    except Exception as e:  # noqa: BLE001 - 网络错误不抛出
+        info.ret = -1
+        info.err_msg = f"{type(e).__name__}: {e}"
+        return info
+
+    base = j.get("base_resp") or {}
+    info.ret = int(base.get("ret") or 0)
+    info.err_msg = str(base.get("err_msg") or "")
+    ctx = j.get("scan_login_ctx") or {}
+    info.permit = str(ctx.get("account_switch_permit") or "0") == "1"
+    items = ((j.get("biz_list") or {}).get("list") or [])
+    info.visible_accounts = len(items)
+    info.visible_wxa = len(((j.get("wxa_list") or {}).get("list") or []))
+    info.visible_service = len(((j.get("service_biz_list") or {}).get("list") or []))
+    info.visible_products = len(((j.get("wxproduct_list") or {}).get("list") or []))
+    info.account_names = [str(x.get("nickname") or x.get("username") or "")
+                          for x in items if (x.get("nickname") or x.get("username"))]
+    info.wxa_names = [str(x.get("nickname") or x.get("username") or "")
+                      for x in ((j.get("wxa_list") or {}).get("list") or [])
+                      if (x.get("nickname") or x.get("username"))]
+    # 优先挑与本条登录态 bizuin 一致的那个；只有一个时直接用。
+    pick = None
+    for x in items:
+        if str(x.get("bizuin") or "") == str(acct.bizuin or ""):
+            pick = x
+            break
+    if pick is None and len(items) == 1:
+        pick = items[0]
+    if pick:
+        info.username = str(pick.get("username") or "")
+        info.nickname = str(pick.get("nickname") or "")
+        info.bizuin = str(pick.get("bizuin") or "")
+        info.is_admin = bool(pick.get("is_admin"))
+        info.last_login_ts = float(pick.get("last_login_time") or 0)
+    return info
+
+
+def permit_hint(info: AcctInfo) -> str:
+    """解释 permit 为什么是 0，并给出唯一可执行的解法。
+
+    ★ 依据（2026-10-27 核对）：
+      - 号续 10 个在用号全部 permit=1，它的 renew-logs 里 27 次 switch 全部成功；
+      - 它的账号 `wxa_list` 有 2 个小程序；本项目账号 `wxa_list=0`、permit=0；
+      - 易微信官方指南写明：扫码微信必须绑定 ≥2 个公众号/服务号/小程序，
+        微信确认页才会出现「登录后，免扫码切换…」；只绑 1 个则永远没有该选项。
+      ⇒ permit 不是指纹、不是 cookie 格式、也不是代码问题，是**登录微信的绑定数量**。
+    """
+    if info.permit:
+        return "permit=1：可自动 switch 续期"
+    detail = (f"公众号 {info.visible_accounts} / 服务号 {info.visible_service} / "
+              f"小程序 {info.visible_wxa} / 商品 {info.visible_products}")
+    names = []
+    if info.account_names:
+        names.append("公众号: " + "、".join(info.account_names[:3]))
+    if info.wxa_names:
+        names.append("小程序: " + "、".join(info.wxa_names[:3]))
+    if names:
+        detail += f"（{'；'.join(names)}）"
+    if info.total_bound <= 1:
+        return (f"permit=0：该登录微信只可见 {info.total_bound} 个账号（{detail}）。"
+                f"微信要求扫码微信绑定≥2 个账号（公众号/服务号/小程序任意组合）"
+                f"才会出现「免扫码切换」；请换一个绑定≥2 个账号的微信重新扫码并勾选。")
+    return (f"permit=0：该微信可见 {info.total_bound} 个账号（{detail}），"
+            f"但登录时未勾选「免扫码切换」；请重新扫码并勾选。")
+
+
+def switch_account(acct: MPAccount, info: AcctInfo, s=None, token: str = "") -> tuple[bool, str]:
+    """POST switchacct?action=switch，让服务端重新签发 slave_sid/data_ticket。
+
+    成功后 acct.cookies 会被更新（由 requests 的 cookie jar 收下 Set-Cookie），
+    调用方负责 `mp_store.save(acct)` 落库。
+    """
+    if not info.username:
+        return False, "账号列表里没有 username，无法切换续期"
+    s = s or session_from(acct)
+    if not token:
+        token = mp_session.fetch_root_token(s) or acct.token
+    try:
+        r = s.post(SWITCH_URL, params={"action": "switch"}, data={
+            "f": "json",
+            "username": info.username,
+            "fingerprint": _fingerprint(acct),
+            "token": token,
+            "lang": "zh_CN",
+            "ajax": "1",
+        }, timeout=30)
+        j = _safe_json(r.text) or {}
+    except Exception as e:  # noqa: BLE001
+        return False, f"网络错误: {type(e).__name__}: {e}"
+
+    ret = int((j.get("base_resp") or {}).get("ret") or 0)
+    if ret == 0:
+        acct.cookies = _cookies_to_dict(s)
+        acct.updated_at = time.time()
+        return True, "switch 续期成功（服务端已重签 slave 会话）"
+    if ret == RET_NO_SWITCH_PERMIT:
+        return False, "该号没有切换续期权限(201501)，只能到期前重新扫码"
+    return False, f"switch 失败 ret={ret}"
+
+
+def _login_days_left(info: AcctInfo, session_days: float) -> float | None:
+    """按服务端 last_login_time 算真实剩余天数。
+
+    ★ 不要用 cookie jar 的 Expires：服务端每次响应都会把它重签到 now+4d，
+      但服务端会话并没有延长。号 4/5 就是在“会话剩余 4.0 天”的显示下失效的。
+    """
+    age = info.last_login_age_h
+    if age is None:
+        return None
+    return float(session_days) - age / 24.0
+
+
+def renew(acct: MPAccount, *, force_switch: bool = False,
+          check_hours: float | None = None) -> RenewResult:
+    """完整续期流程：列账号 → 必要时 switch → 首页/编辑器保活。
+
+    `check_hours`：服务端最近登录超过多少小时才 switch（默认读配置 20h）。
+    permit=1 时 switch 会刷新 last_login_time，是真正的续期；
+    permit=0 时 keepalive 只是探测，**不会延长服务端会话**，需要调用方再走扫码。
+    """
+    from config.settings import settings
+
+    check_hours = (settings.mp_renew_check_hours
+                   if check_hours is None else float(check_hours))
+    s = session_from(acct)
+    token, _ = mp_session.refresh_token(acct, s)
+    if not token:
+        return RenewResult(ok=False, text="根目录页拿不到 token，登录态可能已失效")
+
+    info = acct_info(acct, s=s, token=token)
+    notes: list[str] = []
+    if info.ret != 0:
+        # ★ 200003/45166/412 是确定的会话失效，不能再被“能读列表”骗过去：
+        #   实测号A/B/C 的 appmsg 列表仍返回 200，但 switchacct 列表已经
+        #   invalid session，编辑器也打不开 —— 此时保活会误报“有效”。
+        dead = (info.ret in (200003, 45166, 412)
+                or "invalid session" in (info.err_msg or "").lower())
+        if dead:
+            return RenewResult(
+                ok=False,
+                text=f"会话已失效(ret={info.ret} {info.err_msg})，需重新扫码/导入",
+                permit=info.permit, username=info.username,
+                last_login_age_h=info.last_login_age_h,
+                login_days_left=_login_days_left(info, settings.mp_session_days),
+                notes=["账号列表返回 invalid session，keepalive 无法恢复"],
+            )
+        # 网络抖动/接口临时异常时才交给保活做最终判定。
+        ok, msg, changed = mp_session.keepalive(acct, s=s, token=token)
+        if not ok:
+            return RenewResult(ok=False, text=f"会话失效({info.err_msg or info.ret}): {msg}")
+        return RenewResult(ok=True, text=msg, changed=changed,
+                           last_login_age_h=info.last_login_age_h,
+                           login_days_left=_login_days_left(info, settings.mp_session_days),
+                           notes=["账号列表读取失败，未做切换续期"])
+
+    age_h = info.last_login_age_h
+    switched = False
+    if info.permit:
+        due = force_switch or age_h is None or age_h >= check_hours
+        if due:
+            ok, msg = switch_account(acct, info, s=s, token=token)
+            switched = ok
+            notes.append(msg)
+            if switched:
+                # switch 成功后服务端会刷新 last_login_time，重新读一次才能算准
+                info2 = acct_info(acct, s=s, token=token)
+                if info2.ret == 0 and info2.last_login_ts:
+                    info = info2
+                    age_h = info.last_login_age_h
+        else:
+            notes.append(f"服务端登录 {age_h:.1f}h，未到续期时间")
+    else:
+        notes.append("无切换权限(permit=0)：keepalive 不会延长服务端会话，"
+                     "真实到期 = 登录时间 + "
+                     f"{settings.mp_session_days:g} 天，需扫码续期")
+
+    ok, msg, changed = mp_session.keepalive(acct, s=s, token=token)
+    if not ok and "网络错误" in msg:
+        # 单次网络抖动不该让整次续期失败；隔 1.5s 重试一次（计划任务 4h 才一跑）。
+        time.sleep(1.5)
+        ok2, msg2, changed2 = mp_session.keepalive(acct, s=s, token=token)
+        if ok2:
+            ok, msg, changed = ok2, msg2, (changed or changed2)
+    if not ok:
+        return RenewResult(ok=False, text=msg, changed=changed, permit=info.permit,
+                           switched=switched, username=info.username,
+                           last_login_age_h=age_h,
+                           login_days_left=_login_days_left(info, settings.mp_session_days),
+                           notes=notes)
+
+    write_ok = "写可用" in msg
+    days_left = None
+    m = re.search(r"会话剩余 ([\d.]+) 天", msg)
+    if m:
+        days_left = float(m.group(1))
+    text = msg
+    if switched and "服务端下发了新 cookie" not in msg:
+        text += "，switch 续期成功"
+    return RenewResult(ok=True, text=text, changed=changed, write_ok=write_ok,
+                       permit=info.permit, switched=switched,
+                       username=info.username, last_login_age_h=age_h,
+                       days_left=days_left,
+                       login_days_left=_login_days_left(info, settings.mp_session_days),
+                       notes=notes)
+
+
+def save_if_changed(acct: MPAccount, res: RenewResult) -> bool:
+    """续期有更新就落库；返回是否真的写了。"""
+    if not res.changed:
+        return False
+    mp_store.save(acct)
+    return True
+
+
+# ---------------------------------------------------------------- 主动扫码续期
+def needs_qr_renew(res: RenewResult) -> bool:
+    """这次结果是否需要走扫码续期。
+
+    - permit=1 且本次 switch 成功 → 不需要；
+    - 会话已失效 → 需要；
+    - permit=0 且按登录时间算的剩余天数低于阈值 → 需要；
+    - 读不到登录时间 → 不猜，交给看门狗告警。
+    """
+    from config.settings import settings
+
+    if not settings.mp_renew_qr_enabled:
+        return False
+    if res.switched:
+        return False
+    if not res.ok:
+        return True
+    if res.permit:
+        # 有 switch 权限但这次没到时间/失败：剩余不足时仍可扫码兜底
+        pass
+    if res.login_days_left is None:
+        return False
+    return res.login_days_left <= float(settings.mp_renew_qr_before_hours) / 24.0
+
+
+def qr_due(acct: MPAccount, state: dict | None = None) -> bool:
+    """距上次弹码是否已过冷却时间（避免每轮都弹窗）。"""
+    from config.settings import settings
+
+    st = state if state is not None else load_state()
+    row = st.get(f"qr_{acct.id}") or {}
+    last = float(row.get("last_try") or 0)
+    cd = float(settings.mp_renew_qr_cooldown_hours) * 3600
+    return (time.time() - last) >= cd
+
+
+def mark_qr_attempt(acct: MPAccount, ok: bool, msg: str = "") -> None:
+    st = load_state()
+    st[f"qr_{acct.id}"] = {
+        "last_try": time.time(), "ok": bool(ok), "label": acct.label,
+        "msg": (msg or "")[:300],
+    }
+    save_state(st)
+
+
+def _qr_path(acct: MPAccount) -> Path:
+    from config.settings import settings
+
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", acct.name or "scan")[:24]
+    return Path(settings.output_dir) / f"mprenew_{acct.id}_{safe}.png"
+
+
+def _qr_notify(acct: MPAccount, qr_path: str, days_left: float | None,
+               popup: bool = True) -> None:
+    """弹窗 + 发提醒。计划任务以交互用户运行，os.startfile 能直接把图弹出来。"""
+    from config.settings import settings
+
+    if days_left is None:
+        left = "登录态已失效或临近失效"
+    elif days_left <= 0:
+        left = "登录态已过期"
+    else:
+        left = f"真实剩余约 {days_left:.1f} 天"
+    if popup and settings.mp_renew_qr_popup and os.name == "nt":
+        try:
+            os.startfile(qr_path)  # type: ignore[attr-defined]
+            _log(f"  · 已弹出二维码: {qr_path}")
+        except Exception as e:  # noqa: BLE001 - 弹窗失败不影响扫码流程
+            _log(f"  ! 打开二维码失败: {e}")
+    try:
+        from pipeline import burst
+
+        burst._post_webhook(
+            f"【公众号登录续期】{acct.label}：{left}。\n"
+            f"请用微信扫描电脑上弹出的二维码（文件：{qr_path}），"
+            f"手机确认页务必勾选「登录后，免扫码切换我的公众号、服务号、小程序」。\n"
+            f"勾上后 permit=1，以后可自动 switch 续期；不勾则每 4 天需要扫一次。")
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 续期提醒发送失败: {e}")
+
+
+def qr_renew(acct: MPAccount, timeout: float | None = None,
+             popup: bool | None = None, note: str = "",
+             headless: bool = True) -> RenewResult:
+    """主动扫码续期：生成二维码 → 弹窗/提醒 → 等待扫码 → 加密落库。
+
+    ★ 这是 permit=0 的号唯一真续期方式。`scan_login_browser` 已经在
+      `mplogin` 里跑了很久，这里只是复用同一条链路，改成 headless + 弹图。
+    ★ headless=False（CLI `--qr-visible`）：弹真实浏览器窗口。扫码微信管理多个
+      公众号时，桌面上会出现账号列表，必须在窗口里点选目标号 —— headless 下点不了，
+      这就是 2026-10-27 实测「扫成了 bizuin=3713663548」的原因。
+    """
+    from config.settings import settings
+
+    timeout = float(settings.mp_renew_qr_timeout if timeout is None else timeout)
+    if popup is None:
+        popup = bool(settings.mp_renew_qr_popup)
+
+    path = _qr_path(acct)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 先算一次真实剩余天数，用于提醒文案（读不到就写“已失效/临近”）
+    try:
+        info0 = acct_info(acct)
+        left0 = _login_days_left(info0, settings.mp_session_days)
+    except Exception:  # noqa: BLE001
+        left0 = None
+    mark_qr_attempt(acct, False, "started")
+
+    def _on_qr(p: str) -> None:
+        _qr_notify(acct, p, left0, popup=popup)
+
+    try:
+        new = mp_session.scan_login_browser(
+            acct.name or "renew", timeout=timeout, qr_png=str(path),
+            headless=headless, log=lambda m: _log(f"  {m}"), on_qr=_on_qr,
+            select_account=acct.nickname or acct.name or "")
+    except Exception as e:  # noqa: BLE001 - 扫码失败返回结果，不抛出
+
+        mark_qr_attempt(acct, False, f"{type(e).__name__}: {e}")
+        hint = getattr(e, "hint", "")
+        return RenewResult(
+            ok=False, text=f"扫码续期失败: {e}" + (f" → {hint}" if hint else ""),
+            notes=["二维码已生成，若已扫码请确认是否在手机上点了确认"])
+
+    if not new.bizuin:
+        mark_qr_attempt(acct, False, "拿不到 bizuin")
+        return RenewResult(
+            ok=False, text="扫码成功但拿不到 bizuin，未保存（微信页面可能改版）",
+            notes=["重试一次；仍失败请用 mplogin 手工登录"])
+
+    if acct.bizuin and new.bizuin and str(acct.bizuin) != str(new.bizuin):
+        mark_qr_attempt(acct, False, f"扫错号: {new.bizuin}")
+        return RenewResult(
+            ok=False,
+            text=(f"扫码登录的是另一个号(bizuin={new.bizuin})，"
+                  f"与目标 {acct.label}(bizuin={acct.bizuin}) 不一致，未保存"),
+            notes=["为避免把两个号的登录态搞混，本次结果已丢弃"])
+
+    new.id = int(acct.id or 0)
+    new.name = acct.name or new.name
+    new.enabled = acct.enabled
+    try:
+        mp_store.save(new)
+    except Exception as e:  # noqa: BLE001
+        mark_qr_attempt(acct, False, f"保存失败: {e}")
+        return RenewResult(ok=False, text=f"扫码成功但保存失败: {e}")
+
+    info = acct_info(new)
+    left = _login_days_left(info, settings.mp_session_days)
+    permit_note = ("已获得切换续期权限(permit=1)，以后可自动 switch"
+                   if info.permit else
+                   "permit=0：下次扫码请勾选「免扫码切换」才能全自动续期")
+    mark_qr_attempt(new, True, "扫码续期成功")
+    mark_renew_ok(new, True, "扫码续期成功")
+    return RenewResult(
+        ok=True, text="扫码续期成功", changed=True, write_ok=True,
+        permit=info.permit, username=info.username,
+        last_login_age_h=info.last_login_age_h, login_days_left=left,
+        notes=([note] if note else []) + [permit_note])
+
+
+def describe_permit(acct: MPAccount) -> str:
+    """给人看的一句话续期能力说明（CLI 登录/探测/导入共用，避免三处各写一遍）。"""
+    from config.settings import settings
+
+    info = acct_info(acct)
+    if info.ret in (200003, 45166, 412) or "invalid session" in (info.err_msg or "").lower():
+        # 只读的 appmsg 列表可能仍返回 200，但会话其实已经死了 —— 这里必须说清楚。
+        return f"会话已失效(ret={info.ret})，需重扫/重导"
+    if info.ret != 0:
+        return f"续期信息读取失败({info.err_msg or info.ret})"
+    left = _login_days_left(info, settings.mp_session_days)
+    tail = f"；真实剩余 {left:.1f} 天" if left is not None else ""
+    if info.permit:
+        return f"可切换续期(permit=1){tail}"
+    hint = permit_hint(info)
+    if settings.mp_renew_qr_enabled:
+        return f"{hint}{tail}；到期前会自动弹二维码续期"
+    return f"{hint}{tail}；需手工 mplogin"
+
+
+# ---------------- 续期看门狗状态 ----------------
+# 每次续期成功写一条时间戳；main.py 用它判断“多久没成功续期了”，
+# 即使计划任务静默失败，也会在 4 天窗口耗尽前通过飞书暴露。
+def state_path() -> Path:
+    from config.settings import settings
+    return Path(settings.db_path).parent / "mp_renew_state.json"
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(state_path().read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 状态文件损坏/首次运行都按空处理
+        return {}
+
+
+def save_state(state: dict) -> None:
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def mark_renew_ok(acct: MPAccount, write_ok: bool, msg: str = "") -> None:
+    st = load_state()
+    st[str(acct.id)] = {"last_ok": time.time(), "write_ok": bool(write_ok),
+                        "label": acct.label, "msg": msg[:200]}
+    save_state(st)
+
+
+def last_ok_age_h(acct: MPAccount, state: dict | None = None) -> float | None:
+    st = state if state is not None else load_state()
+    row = st.get(str(acct.id)) or {}
+    ts = float(row.get("last_ok") or 0)
+    if ts <= 0:
+        return None
+    return max(0.0, (time.time() - ts) / 3600.0)

@@ -1,0 +1,432 @@
+export type Action = "publish" | "hold" | "skip";
+
+export interface Stats {
+  candidates: number;
+  swapped: number;
+  pending: number;
+  total_articles: number;
+  rewritten: number;
+  drafted: number;
+  failed: number;
+  picked: number;
+  tokens: number;
+  cost: string;
+  quota_used: number;
+  quota_cap: number;
+  drafted_today: number;
+}
+
+/** 外部请求与额度 —— 回答"采集会不会吃额度" */
+export interface QuotaItem {
+  key: "fetch" | "image" | "wx_api" | "llm";
+  label: string;
+  note: string;
+  call: number;
+  cache: number;
+  fail: number;
+}
+
+export interface Quota {
+  date: string;
+  items: QuotaItem[];
+  totals: { call: number; cache: number; fail: number };
+  history: { date: string; call: number; cache: number }[];
+  wx: {
+    draft_limit: number;
+    material_limit: number;
+    material_cached: number;
+    token_cached: boolean;
+    configured: boolean;
+    account_id?: number | null;
+    account_name?: string;
+  };
+  facts: string[];
+}
+
+export interface Candidate {
+  article_id: number;
+  title: string;
+  url: string;
+  author: string;
+  score: number;
+  read_num: number;
+  swapped: boolean;
+  content_len: number;
+  repost: number;
+  res_repost: number;
+  res_key: string;
+  publish_at: string;
+  my_links: number;
+  pan_links: number;
+}
+
+export interface Factor {
+  key: string;
+  label: string;
+  score: number;
+  weight: number;
+  contrib: number;
+  note: string;
+}
+
+export interface Evidence {
+  term: string;
+  count: number;
+  weight: number;
+  samples: string[];
+}
+
+export interface DemandInfo {
+  score: number;
+  level: "none" | "weak" | "medium" | "strong";
+  corpus: number;
+  evidences: Evidence[];
+}
+
+export interface DecisionItem {
+  article_id: number;
+  title: string;
+  url: string;
+  author: string;
+  score: number;
+  grade: string;
+  action: Action;
+  action_cn: string;
+  category: string;
+  variants: number;
+  style: string;
+  theme: string;
+  blocks: string[];
+  /** 不否决、但要看一眼的提醒(类目扎堆顺延 / 名额已排满 / 破例放出) */
+  notes: string[];
+  factors: Factor[];
+  pros: string[];
+  cons: string[];
+  brief: string;
+  chain: string;
+  read_num: number;
+  res_repost: number;
+  repost: number;
+  demand: DemandInfo | null;
+}
+
+export interface DemandSource {
+  key: string;
+  label: string;
+  weight: number;
+  rows: number;
+  stale: boolean;
+}
+
+export interface DecisionsResponse {
+  items: DecisionItem[];
+  summary: {
+    total: number;
+    publish: number;
+    hold: number;
+    skip: number;
+    qualified: number;
+    /** 建议发的类目分布, 如「模板素材×2、电子书×1」 */
+    cat_dist: string;
+    /** 带提醒的条数 */
+    noted: number;
+  };
+  quota: { used: number; cap: number; drafted: number; full: boolean };
+  thresholds: {
+    pass: number;
+    hold: number;
+    cooldown_days: number;
+    demand_days: number;
+    /** 同一轮同类别最多几篇, 0 = 不限制 */
+    max_per_cat: number;
+  };
+  sources: DemandSource[];
+  days: number;
+}
+
+export interface TaskVariant {
+  id: number;
+  article_id: number;
+  variant_no: number;
+  account_id: number;
+  kind: string;
+  style: string;
+  theme: string;
+  src_title: string;
+  new_title: string;
+  digest: string;
+  mode: string;
+  swap_count: number;
+  image_count: number;
+  word_count: number;
+  /** 原文基准字数与来源: 选稿时判断"这是拿全文还是拿摘要洗的" */
+  src_chars: number;
+  src_kind: string;
+  /** 事实核对: 成稿有、原文没有的硬事实 / 原文有、成稿没提的硬事实 */
+  facts: string[];
+  facts_missing: string[];
+  orig_score: number;
+  orig_level: string;
+  flavor_score: number;
+  tokens: number;
+  compliance: string;
+  dup: string;
+  status: string;
+  picked: boolean;
+  draft_media_id: string;
+  pushed_accounts: string[];
+  /** 链接归属审计: 正文里必须是我方网盘链接 */
+  link?: { mine: number; foreign: number; ok: boolean; note: string };
+  error: string;
+  updated_at: number;
+  has_html: boolean;
+  has_md: boolean;
+  preview_url: string;
+  html_url: string;
+  md_url: string;
+}
+
+export interface TaskGroup {
+  article_id: number;
+  src_title: string;
+  variants: TaskVariant[];
+  best_variant: number;
+  drafted: boolean;
+  dup?: boolean;
+  count: number;
+  account_id?: number;
+  account_name?: string;
+}
+
+export interface TasksResponse {
+  items: TaskGroup[];
+  total_articles: number;
+  total_versions: number;
+  kind?: string;
+  account_id?: number | null;
+}
+
+/* ---------------------------------------------------------------- 多账号 */
+export interface AccountStats {
+  rewritten: number;
+  drafted: number;
+  nurture: number;
+}
+
+export interface Account {
+  id: number;
+  name: string;
+  appid: string;
+  appid_tail: string;
+  secret_set: boolean;
+  author: string;
+  enabled: boolean;
+  is_default: boolean;
+  note: string;
+  source: "env" | "db";
+  configured: boolean;
+  stats?: AccountStats;
+}
+
+export interface AccountsResponse {
+  items: Account[];
+  default_id: number | null;
+  count: number;
+  env_id: number;
+  env_configured: boolean;
+}
+
+/* ---------------------------------------------------------------- 养号稿 */
+export interface NurtureStatus {
+  enabled: boolean;
+  interval_days: number;
+  last_at: number;
+  last_text: string;
+  due: boolean;
+  next_at: number;
+  next_text: string;
+  days_left: number;
+  count: number;
+  directions: number;
+}
+
+export interface NurtureItem {
+  id: number;
+  article_id: number;
+  title: string;
+  digest: string;
+  direction: string;
+  theme: string;
+  status: string;
+  account_id: number;
+  account_name: string;
+  word_count: number;
+  flavor_score: number;
+  compliance: string;
+  tokens: number;
+  draft_media_id: string;
+  error: string;
+  updated_at: number;
+  preview_url: string;
+}
+
+export interface NurtureResponse {
+  status: NurtureStatus;
+  items: NurtureItem[];
+}
+
+export interface Job {
+  id: string;
+  kind: string;
+  state: "queued" | "running" | "done" | "error";
+  message: string;
+  total: number;
+  done: number;
+  percent: number;
+  error: string;
+  result: Record<string, unknown>;
+  logs: string[];
+  created_at: number;
+  finished_at: number;
+}
+
+export interface JobsResponse {
+  items: Job[];
+  running: Job | null;
+}
+
+export interface ConfigResponse {
+  llm: {
+    provider: string;
+    model: string;
+    api_key_set: boolean;
+    temperature: number;
+    base_url: string;
+  };
+  wx: {
+    appid_set: boolean;
+    appid_tail: string;
+    secret_set: boolean;
+    author: string;
+    freepublish: boolean;
+    material_cache: number;
+    token_cached: boolean;
+    draft_limit: number;
+    account_count?: number;
+    account_id?: number | null;
+    account_name?: string;
+  };
+  multi_account?: {
+    per_account_progress: boolean;
+    cross_account_cooldown: boolean;
+    cross_account_dedup: boolean;
+    default_account_id: number;
+  };
+  nurture?: { enabled: boolean; interval_days: number; words: number };
+  agent: {
+    daily_quota: number;
+    used_today: number;
+    cooldown_days: number;
+    demand_days: number;
+    pass_line: number;
+    hold_line: number;
+    pool: number;
+  };
+  paths: {
+    redian_db: string;
+    redian_db_exists: boolean;
+    outputs: string;
+    db: string;
+  };
+  server: { host: string; port: number; auth_required: boolean };
+  usage: { tokens: number; cost: string };
+}
+
+export interface CheckResult {
+  redian: { ok: boolean; message: string; path: string };
+  llm: { ok: boolean; message: string };
+  wx: { ok: boolean; message: string; draft_used?: number; draft_limit?: number; draft_error?: string };
+  demand: DemandSource[];
+  demand_error?: string;
+}
+
+export interface RewritePayload {
+  ids: number[];
+  variants: number;
+  style: string;
+  theme: string;
+  instruction: string;
+  push: boolean;
+  days: number;
+  limit: number;
+  mode: string;
+  account_id: number;
+}
+
+export interface DecideApplyPayload {
+  days: number;
+  push: boolean;
+  force: boolean;
+  limit: number;
+  variants: number;
+  account_id: number;
+}
+
+export interface NurturePayload {
+  direction: string;
+  variants: number;
+  push: boolean;
+  force: boolean;
+  account_id: number;
+}
+
+export interface OutboundIp {
+  ipv4: string[];
+  ipv6: string[];
+  ips: string[];
+  by_source: Record<string, string>;
+  consistent: boolean;
+  hint: string;
+  multi_account_note: string;
+}
+
+export interface ProbeItem {
+  account_id: number;
+  name: string;
+  source: string;
+  configured: boolean;
+  appid_tail: string;
+  token_ok: boolean;
+  token_error: string;
+  ip_whitelist_ok: boolean;
+  certified: boolean;
+  draft_count: number;
+  draft_limit: number;
+  material_cached: number;
+  verdict: string;
+  next_step: string;
+  notes: string[];
+}
+
+export interface ProbeResponse {
+  items: ProbeItem[];
+  summary: string;
+  labels: Record<string, string>;
+  ok: boolean;
+}
+
+export interface SourceHealth {
+  db: string;
+  exists: boolean;
+  ok: boolean;
+  size_mb: number;
+  file_mtime: string;
+  file_age: string;
+  articles: { total: number; in_window: number; today: number; latest: string; latest_age: string };
+  swapped: { in_window: number; pending: number };
+  benchmarks: number;
+  resources: number;
+  demand: { label: string; rows: number; latest: string; age: string; stale: boolean }[];
+  warnings: string[];
+  days: number;
+}

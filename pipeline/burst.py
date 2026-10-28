@@ -1,0 +1,359 @@
+"""爆款加急 —— 发现高阅读证据后立即出稿并提醒。
+
+## 为什么
+
+网盘资源/入口类内容的窗口很短：一个题材在别的号跑出 1000+ 阅读时，
+等每小时一轮的普通队列排完，热度往往已经过去。这里做一条**加急通道**：
+
+    每 10 分钟只读扫一遍候选 → 发现爆款 → 立即出稿(3 版) → 选定最优版
+    → 写提醒(data/burst_alerts.jsonl) + 可选 webhook
+
+## 铁律
+
+- **只建草稿，绝不群发**。提醒里会明确写"请去后台手动发布"。
+- 加急不突破账号安全：`BURST_DAILY_CAP` 默认 2 篇/天，独立于普通配额；
+  普通配额已满时是否还加急由 `BURST_OVER_QUOTA` 控制。
+- 同一篇一天只提醒一次；已经出过稿的不会再出（`decider.evaluate` 已排除）。
+
+## 判定
+
+`max(本文 read_num, 同题/同资源最高 read_num) >= BURST_READ`（默认 1000）。
+>= 2× 阈值标记为「强爆款」。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import requests
+
+from config.settings import settings
+from core import db
+from core.log import log as _log
+
+_lock = threading.Lock()
+#: 号 → (缓存时间, 是否可写, 原因)。写权限探测要 GET 编辑器页, 5 分钟内复用。
+_WRITE_CACHE: dict[int, tuple[float, bool, str]] = {}
+
+
+def _write_ok(acct_id: int, ttl: int = 300) -> tuple[bool, str]:
+    """这个号现在能不能写草稿。只读号不该先出稿再投放失败。"""
+    from publishers import mp_session, mp_store
+
+    a = mp_store.get(acct_id) or mp_store.default()
+    if not a:
+        return False, "没有 mp 登录态"
+    key = int(getattr(a, "id", 0) or acct_id)
+    hit = _WRITE_CACHE.get(key)
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1], hit[2]
+    can, why = mp_session.can_edit(a)
+    _WRITE_CACHE[key] = (time.time(), can, why)
+    return can, why
+
+
+@dataclass
+class BurstSignal:
+    cd: object
+    level: str          # burst / strong
+    max_read: int
+    own_read: int
+    peer_read: int
+    score: float = 0.0
+    age_days: float | None = None
+    reason: str = ""
+
+    @property
+    def article_id(self) -> int:
+        return int(getattr(self.cd, "article_id", 0) or 0)
+
+    @property
+    def title(self) -> str:
+        return str(getattr(self.cd, "title", "") or "")
+
+
+# ---------------------------------------------------------------- 状态
+def _state_path() -> Path:
+    return Path(settings.db_path).parent / "burst_state.json"
+
+
+def _alerts_path() -> Path:
+    return Path(settings.db_path).parent / "burst_alerts.jsonl"
+
+
+def _today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _load_state() -> dict:
+    p = _state_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        d = {}
+    if d.get("date") != _today():
+        d = {"date": _today(), "generated": {}, "alerted": {}}
+    d.setdefault("generated", {})
+    d.setdefault("alerted", {})
+    return d
+
+
+def _save_state(d: dict) -> None:
+    p = _state_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 爆款状态写入失败: {e}")
+
+
+def clear_state() -> None:
+    for p in (_state_path(), _alerts_path()):
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- 判定
+def detect(cd) -> BurstSignal | None:
+    own = int(getattr(cd, "read_num", 0) or 0)
+    peer = int(getattr(cd, "peer_read", 0) or 0)
+    n = max(own, peer)
+    th = max(1, int(settings.burst_read or 1000))
+    if n < th:
+        return None
+
+    # ★ 时效门槛: 高阅读 + 太老 = 历史数据, 不是当下机会。
+    #   资源第 4 天约走完一半传播, 7 天 60%, 14 天 100%。
+    age = None
+    try:
+        from pipeline.decider import _age_days
+
+        age = _age_days(cd)
+    except Exception:  # noqa: BLE001
+        age = None
+    if age is not None and age > settings.burst_max_age_days:
+        return None
+
+    level = "strong" if n >= th * 2 else "burst"
+    if own >= th:
+        reason = f"本文阅读 {own}"
+    else:
+        reason = f"同题/同资源最高阅读 {peer}"
+    if age is not None:
+        reason += f" · 发布 {age:.1f} 天"
+    else:
+        reason += " · 发布时间未知"
+    return BurstSignal(cd=cd, level=level, max_read=n, own_read=own,
+                       peer_read=peer, age_days=age, reason=reason)
+
+
+def scan(days: int = 7, pool: int = 0, account_id: int = 0,
+         limit: int = 3) -> list[BurstSignal]:
+    """只读扫描当前候选里的爆款。不生成、不写库。"""
+    if not settings.burst_enabled:
+        return []
+    from pipeline import decider
+
+    try:
+        ds = decider.evaluate(days=days, pool=pool or settings.decide_pool,
+                              account_id=account_id)
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 爆款扫描失败: {e}")
+        return []
+    out: list[BurstSignal] = []
+    for d in ds:
+        if d.blocks:
+            continue
+        sig = detect(d.cd)
+        if sig:
+            sig.score = float(d.score or 0)
+            out.append(sig)
+    out.sort(key=lambda s: -s.max_read)
+    return out[:max(1, limit)]
+
+
+# ---------------------------------------------------------------- 提醒
+def _post_webhook(text: str) -> bool:
+    url = (settings.burst_alert_webhook or "").strip()
+    if not url:
+        return False
+    kind = (settings.burst_alert_kind or "generic").strip().lower()
+    if kind == "feishu":
+        payload = {"msg_type": "text", "content": {"text": text}}
+    elif kind in ("serverchan", "server_chan"):
+        payload = {"title": "公众号爆款发现", "desp": text}
+    else:
+        payload = {"text": text}
+    try:
+        r = requests.post(url, json=payload, timeout=8)
+    except Exception as e:  # noqa: BLE001 - 提醒失败不能影响出稿
+        _log(f"  ! 爆款 webhook 发送失败: {e}")
+        return False
+    if not (200 <= r.status_code < 300):
+        _log(f"  ! 爆款 webhook HTTP {r.status_code}: {r.text[:160]}")
+        return False
+    # 飞书/ServerChan 失败时也可能返回 HTTP 200 + 非零 code, 必须看 body。
+    try:
+        js = r.json()
+    except Exception:  # noqa: BLE001
+        js = None
+    if isinstance(js, dict):
+        code = js.get("code", js.get("StatusCode"))
+        if code is not None and int(code) != 0:
+            _log(f"  ! 爆款 webhook 返回错误: code={code} msg={str(js.get('msg'))[:120]}")
+            return False
+    return True
+
+
+def send_test(text: str = "gzhzdfw 爆款提醒测试") -> bool:
+    """发一条测试消息，用来验证飞书/ServerChan webhook 是否配好。"""
+    if not (settings.burst_alert_webhook or "").strip():
+        _log("  ! 未配置 BURST_ALERT_WEBHOOK, 无法发送测试")
+        return False
+    ok = _post_webhook(text)
+    _log(f"  {'✓ 测试提醒已发送' if ok else '✗ 测试提醒发送失败'}")
+    return ok
+
+
+def alert(sig: BurstSignal, kind: str = "found", message: str = "") -> None:
+    """写提醒记录 + 日志 + 可选 webhook。同一篇同一天只提醒一次(found)。"""
+    with _lock:
+        st = _load_state()
+        aid = str(sig.article_id)
+        if kind == "found" and aid in st["alerted"]:
+            return
+        st["alerted"][aid] = time.time()
+        _save_state(st)
+
+    extra = f" · {message}" if message else ""
+    text = (f"【爆款{'强' if sig.level == 'strong' else ''}】#{sig.article_id} "
+            f"「{sig.title[:40]}」\n{sig.reason} · 决策分 {sig.score:.1f}"
+            f"{extra}\n只建草稿，请尽快去公众号后台手动发布。")
+    _log("🔴 " + text.replace("\n", " | "))
+
+    rec = {
+        "ts": time.time(),
+        "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "article_id": sig.article_id,
+        "title": sig.title,
+        "level": sig.level,
+        "max_read": sig.max_read,
+        "own_read": sig.own_read,
+        "peer_read": sig.peer_read,
+        "score": sig.score,
+        "reason": sig.reason,
+        "kind": kind,
+        "message": message,
+    }
+    try:
+        p = _alerts_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 爆款提醒写入失败: {e}")
+    _post_webhook(text)
+
+
+# ---------------------------------------------------------------- 加急出稿
+def _acct(account_id: int) -> int:
+    try:
+        from publishers import dispatch
+        return int(dispatch._target_id(account_id) or account_id or 0)
+    except Exception:  # noqa: BLE001
+        return int(account_id or 0)
+
+
+def _quota_full(account_id: int) -> bool:
+    acct = account_id if settings.per_account_progress else None
+    try:
+        return db.advanced_today(acct) >= settings.daily_quota
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _daily_limit(level: str) -> int:
+    """普通爆款 2 篇/天；强爆款额外 2 篇/天。"""
+    base = max(0, int(settings.burst_daily_cap or 0))
+    extra = max(0, int(getattr(settings, "burst_strong_extra", 0) or 0))
+    return base + (extra if level == "strong" else 0)
+
+
+def generate(sig: BurstSignal, account_id: int = 0) -> str:
+    """给爆款立即出稿(只出稿+选版, 不投递)。返回人话结果。"""
+    if not settings.burst_auto_gen:
+        return "仅提醒(未开启自动出稿)"
+    if settings.burst_daily_cap <= 0:
+        return "仅提醒(加急名额为 0)"
+
+    acct = _acct(account_id)
+    can, why = _write_ok(acct)
+    if not can:
+        return f"该号只读({why}), 跳过加急"
+    with _lock:
+        st = _load_state()
+        if str(sig.article_id) in st["generated"]:
+            return "今天已加急出过稿"
+        limit = _daily_limit(sig.level)
+        if len(st["generated"]) >= limit:
+            return f"今日加急名额已满({limit})"
+        if _quota_full(acct) and not settings.burst_over_quota:
+            return "今日配额已满, 仅提醒(未开超额加急)"
+
+    # 已经出过稿的不要重复出(扫描通常已排除, 这里再兜一次)
+    try:
+        if db.list_tasks(1, article_id=sig.article_id):
+            return "已有成稿记录, 跳过"
+    except Exception:  # noqa: BLE001
+        pass
+
+    from pipeline import runner
+    from pipeline.scheduler import auto_pick_best
+
+    try:
+        tasks = runner.process(sig.cd, variants=settings.default_variants,
+                               account_id=acct, push=False)
+    except Exception as e:  # noqa: BLE001
+        return f"出稿失败: {e}"
+    good = [t for t in tasks if t.status == "rewritten"]
+    if not good:
+        return "出稿无有效版本"
+    try:
+        pick = auto_pick_best(sig.article_id, bool(settings.burst_auto_push),
+                              account_id=acct)
+    except Exception as e:  # noqa: BLE001
+        pick = f"选版/投放失败: {e}"
+    with _lock:
+        st = _load_state()
+        st["generated"][str(sig.article_id)] = time.time()
+        _save_state(st)
+    return f"草稿已出 {len(good)} 版; {pick}"
+
+
+def tick(account_id: int = 0, days: int = 7, limit: int = 3) -> list[str]:
+    """调度器每 N 分钟调用一次: 扫描 → 加急出稿 → 提醒。"""
+    if not settings.burst_enabled:
+        return []
+    out: list[str] = []
+    for sig in scan(days=days, account_id=account_id, limit=limit):
+        st = _load_state()
+        if str(sig.article_id) in st["generated"]:
+            continue
+        if str(sig.article_id) in st["alerted"] and not settings.burst_auto_gen:
+            continue
+        msg = generate(sig, account_id=account_id) if settings.burst_auto_gen else ""
+        kind = ("draft" if (msg.startswith("草稿已出")
+                            and ("已投草稿" in msg or "已有草稿" in msg
+                                 or "已自动选定" in msg))
+                else "found")
+        alert(sig, kind=kind, message=msg)
+        out.append(f"#{sig.article_id} {sig.title[:30]} → {msg or '仅提醒'}")
+    return out

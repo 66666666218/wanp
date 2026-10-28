@@ -1,0 +1,98 @@
+import type { ReactNode } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { Icon } from "./ui";
+import JobDock from "./JobDock";
+import { useJob } from "../hooks/useJobs";
+import { useAccount } from "../hooks/useAccount";
+
+const NAV = [
+  { to: "/", label: "概览", icon: "dashboard", title: "概览" },
+  { to: "/decide", label: "智能决策", icon: "decide", title: "今天该发什么" },
+  { to: "/candidates", label: "选稿洗稿", icon: "pick", title: "从 redian 挑选题" },
+  { to: "/tasks", label: "成稿管理", icon: "tasks", title: "成稿 / 投草稿箱" },
+  { to: "/nurture", label: "养号稿", icon: "nurture", title: "原创养号稿（不带任何链接）" },
+  { to: "/settings", label: "设置自检", icon: "settings", title: "配置与连通性" },
+];
+
+/** 顶栏账号切换器：所有会写数据的操作都跟着它走 */
+function AccountSwitch() {
+  const { items, currentId, current, loading, setCurrentId } = useAccount();
+  const nav = useNavigate();
+
+  if (loading && items.length === 0) return <span className="tag plain">账号加载中…</span>;
+
+  if (items.length === 0) {
+    return (
+      <button className="tag warn" style={{ border: 0, cursor: "pointer" }}
+        onClick={() => nav("/settings")}
+        title="还没有可用的公众号，去设置页添加">
+        未配置公众号 · 去添加
+      </button>
+    );
+  }
+
+  return (
+    <label className="acct-switch" title={current?.configured === false ? "这个号还没配 AppID/AppSecret，投草稿会失败" : "当前投放目标账号"}>
+      <span className="dot" data-ok={current?.configured ? "1" : "0"} />
+      <select
+        value={currentId ?? ""}
+        onChange={(e) => setCurrentId(Number(e.target.value))}
+      >
+        {items.map((a) => (
+          <option key={a.id} value={a.id}>
+            {a.name}
+            {a.is_default ? " · 默认" : ""}
+            {a.configured ? "" : "（未配凭证）"}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+export default function Layout({ children }: { children: ReactNode }) {
+  const loc = useLocation();
+  const { running } = useJob();
+  const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-dot">支</div>
+          <div>
+            <div className="brand-name">二创工作台</div>
+            <div className="brand-sub">gzhzdfw</div>
+          </div>
+        </div>
+
+        {NAV.map((n) => (
+          <NavLink key={n.to} to={n.to} end={n.to === "/"}
+            className={({ isActive }) => `nav-item${isActive ? " on" : ""}`}>
+            <Icon name={n.icon} />
+            {n.label}
+          </NavLink>
+        ))}
+
+        <div className="sidebar-foot">
+          只投草稿 · <b>永不群发</b>
+          <br />
+          群发必须你自己去后台点
+        </div>
+      </aside>
+
+      <div className="main">
+        <header className="topbar">
+          <h1>{current?.title || "工作台"}</h1>
+          <span className="spacer" />
+          <AccountSwitch />
+          {running && <span className="tag info">任务进行中</span>}
+          <span className="tag plain">本地 · 免登录</span>
+        </header>
+        <div className="content">{children}</div>
+      </div>
+
+      <JobDock />
+    </div>
+  );
+}

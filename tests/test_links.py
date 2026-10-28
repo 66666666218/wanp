@@ -1,0 +1,502 @@
+"""网盘链接归属: 任何一条不是我们的链接都不许进稿, 更不许进草稿箱。
+
+这组用例守的是**唯一变现入口**。踩过的真实坑:
+  * find_urls 只认 http(s):// —— 实测 8 种真实写法里 5 种完全看不见
+    ("pan.quark.cn/s/xxx 提取码 1234" 这种最常见), 于是换链换不掉、审计也查不出;
+  * redian 的 my_pan_urls 里有 23 条存的是报错文本 "⚠️源分享已被封(41031),未转存",
+    它 truthy 但不是链接 → 决策层不拦截、换链把它当替换目标 → 稿子写进一段报错;
+  * 审计只扫正文, 不扫标题和摘要。
+"""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import main as cli
+from core.constants import find_pan_urls, is_pan_url, normalize_pan, pan_identity
+from core.db import Task
+from pipeline import link_swap
+from sources.redian_source import _split_links
+
+MINE = "https://pan.quark.cn/s/5433e7a8a3b3"
+OTHER = "https://pan.quark.cn/s/91ccef84d2fa"
+WARN = "⚠️源分享已被封(41031),未转存"
+
+
+class TestLooseRecognition(unittest.TestCase):
+    def test_forms_that_find_urls_cannot_see(self):
+        """这几种写法 find_urls 一条都抓不到, 必须由 find_pan_urls 兜住。"""
+        cases = {
+            "pan.quark.cn/s/abc123 提取码 1234": "pan.quark.cn/s/abc123",
+            "www.pan.baidu.com/s/1AbCd": "www.pan.baidu.com/s/1AbCd",
+            "https：//pan.quark.cn/s/abc": "pan.quark.cn/s/abc",
+            "链接：pan.baidu.com/s/1xyz?pwd=k9m2": "pan.baidu.com/s/1xyz?pwd=k9m2",
+            "ｈｔｔｐｓ://pan.quark.cn/s/abc": "pan.quark.cn/s/abc",
+            "xxx.lanzoux.com/iABC123": "xxx.lanzoux.com/iABC123",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                got = find_pan_urls(text)
+                self.assertIn(want, got, f"漏检: {text} → {got}")
+
+    def test_upstream_domain_fragment_still_matched(self):
+        """蓝奏云的真实域名是 xxx.lanzou*.com —— 不能因为 PAN_HOSTS 里只写了
+        片段 'lanzou' 就整类漏掉(蓝奏云是资源号最常用的盘之一)。"""
+        self.assertTrue(find_pan_urls("lanzou.com/s/abc"))
+        self.assertTrue(find_pan_urls("abc.lanzoui.com/iXYZ"))
+
+    def test_bare_fragment_is_not_a_link(self):
+        """'lanzou' 裸词不能被当成链接, 否则替换会误伤正文。"""
+        self.assertEqual(find_pan_urls("lanzou 这个词不该算链接"), [])
+
+    def test_trailing_punctuation_stripped(self):
+        got = find_pan_urls("https://pan.quark.cn/s/abc。下载后建议")
+        self.assertEqual(got, ["https://pan.quark.cn/s/abc"])
+
+    def test_non_link_error_text_rejected(self):
+        self.assertFalse(is_pan_url(WARN))
+        self.assertTrue(is_pan_url(MINE))
+
+    def test_normalize_tolerates_writing_variants(self):
+        for a, b in [
+            (MINE, "pan.quark.cn/s/5433e7a8a3b3"),
+            (MINE, "https://pan.quark.cn/s/5433e7a8a3b3/"),
+            (MINE, "HTTPS://PAN.QUARK.CN/s/5433e7a8a3b3"),
+            (MINE, "www.pan.quark.cn/s/5433e7a8a3b3"),
+        ]:
+            with self.subTest(a=a, b=b):
+                self.assertEqual(normalize_pan(a), normalize_pan(b))
+
+
+class TestDirtyMyPanUrls(unittest.TestCase):
+    def test_split_links_drops_error_text(self):
+        self.assertEqual(_split_links(WARN), [])
+        self.assertEqual(_split_links(f"{WARN}\n{MINE}"), [MINE])
+
+    def test_swap_does_not_use_error_text_as_target(self):
+        """把报错文本当替换目标 → 别人的链接会变成一段报错字。
+        过滤之后 mapping 为空, 于是走"无我方链接"分支, leftover 保留(宁可拦下)。"""
+        sw = link_swap.swap(f"资源在 {OTHER} 自取", "", [OTHER], [WARN])
+        self.assertEqual(sw.mapping, {})
+        self.assertEqual(sw.replaced, 0)
+        self.assertEqual(sw.leftover, [OTHER])
+
+    def test_mine_links_filters_garbage(self):
+        self.assertEqual(link_swap.mine_links([WARN]), [])
+        self.assertEqual(link_swap.mine_links([WARN, MINE]), [MINE])
+
+
+class TestDecoratedMyPanUrl(unittest.TestCase):
+    """redian 的 my_pan_urls 会带装饰文本: "...(提取码 8888) [百度]"。
+
+    装饰是给人看的(百度盘没提取码等于废链), 所以替换时**保留整串**;
+    但比对身份时必须先抽出真正的 URL, 否则我自己的链接被判成别人的:
+    enforce 换成整串 → 下一轮又抽出裸 URL → 永远残留 → 整篇稿被拒。
+    实测 #2431(81.9 分)三版全废, token 白烧。
+    """
+    DECORATED = "https://pan.baidu.com/s/1d6V2wbaOOV04Kr5lD0lANA (提取码 8888) [百度]"
+    BARE = "https://pan.baidu.com/s/1d6V2wbaOOV04Kr5lD0lANA"
+
+    def test_decorated_mine_is_recognized_as_ours(self):
+        mine = link_swap.mine_links([self.DECORATED])
+        self.assertEqual(mine, [self.DECORATED])
+        self.assertTrue(link_swap.is_ours(self.BARE, mine))
+        # 书写变体同样认得出来
+        self.assertTrue(link_swap.is_ours("pan.baidu.com/s/1d6V2wbaOOV04Kr5lD0lANA", mine))
+
+    def test_enforce_is_noop_when_link_is_ours(self):
+        """认得出是自己的 → 不该再动它(动一次就多一次"残留"死循环)。"""
+        mine = link_swap.mine_links([self.DECORATED])
+        out, n, remain = link_swap.enforce(f"点这里 {self.BARE} 下载", mine)
+        self.assertEqual((n, remain), (0, []))
+        self.assertIn(self.BARE, out)
+
+    def test_enforce_still_replaces_foreign_link(self):
+        """别人的链照样要换掉, 且替换成带提取码的整串(百度盘没码等于废链)。"""
+        mine = link_swap.mine_links([self.DECORATED])
+        out, n, remain = link_swap.enforce("地址 https://pan.quark.cn/s/91ccef84d2fa", mine)
+        self.assertEqual(n, 1)
+        self.assertEqual(remain, [])
+        self.assertIn("8888", out)
+        self.assertNotIn("91ccef84d2fa", out)
+
+    def test_audit_reports_clean(self):
+        mine = link_swap.mine_links([self.DECORATED])
+        self.assertEqual(link_swap.audit(f"地址 {self.BARE}", mine), [])
+
+    def test_plain_links_still_compare_equal(self):
+        self.assertEqual(pan_identity(self.BARE), normalize_pan(self.BARE))
+
+
+class TestSwapCoversSchemeless(unittest.TestCase):
+    def test_schemeless_foreign_link_is_swapped(self):
+        """旧实现: find_urls 看不见无 scheme 写法 → 别人的链原样留在正文里。"""
+        text = f"资源在 pan.quark.cn/s/91ccef84d2fa 提取码 1234 自取"
+        sw = link_swap.swap(text, "", [], [MINE], use_placeholder=True)
+        self.assertIn("[[LINK:0]]", sw.text)
+        self.assertNotIn("91ccef84d2fa", sw.text)
+        self.assertEqual(sw.leftover, [])
+        # 回填后是我方链接
+        final = link_swap.restore_placeholders(sw.text, sw.placeholders)
+        self.assertIn(MINE, final)
+
+    def test_known_original_link_maps_to_mine(self):
+        sw = link_swap.swap(f"原文 {OTHER}", "", [OTHER], [MINE], use_placeholder=True)
+        self.assertEqual(sw.mapping, {OTHER: MINE})
+        self.assertIn("[[LINK:0]]", sw.text)
+
+    def test_no_mine_link_keeps_leftover(self):
+        """我方一条链接都没有 → 不能假装替换过, leftover 必须暴露出来。"""
+        sw = link_swap.swap(f"原文 {OTHER}", "", [OTHER], [], use_placeholder=True)
+        self.assertEqual(sw.leftover, [OTHER])
+
+
+class TestAudit(unittest.TestCase):
+    def test_detects_schemeless_foreign(self):
+        self.assertEqual(link_swap.audit("看 pan.quark.cn/s/91ccef84d2fa", [MINE]),
+                         ["pan.quark.cn/s/91ccef84d2fa"])
+
+    def test_accepts_variants_of_my_link(self):
+        for text in (MINE, "pan.quark.cn/s/5433e7a8a3b3",
+                     "https://pan.quark.cn/s/5433e7a8a3b3/"):
+            with self.subTest(text=text):
+                self.assertEqual(link_swap.audit(text, [MINE]), [])
+
+    def test_fullwidth_colon_foreign(self):
+        self.assertTrue(link_swap.audit("https：//pan.quark.cn/s/deadbeef", [MINE]))
+
+
+class TestEnforce(unittest.TestCase):
+    def test_replaces_all_foreign_and_keeps_mine(self):
+        text = f"A {OTHER} B pan.baidu.com/s/1zzz C {MINE}"
+        out, n, remain = link_swap.enforce(text, [MINE])
+        self.assertEqual(n, 2)
+        self.assertEqual(remain, [])
+        self.assertEqual(out, f"A {MINE} B {MINE} C {MINE}")
+
+    def test_no_mine_means_cannot_enforce(self):
+        out, n, remain = link_swap.enforce(f"A {OTHER}", [])
+        self.assertEqual(n, 0)
+        self.assertEqual(out, f"A {OTHER}")
+        self.assertEqual(remain, [OTHER])
+
+    def test_repeated_foreign_link_replaced_everywhere(self):
+        out, n, remain = link_swap.enforce(f"{OTHER} 和 {OTHER}", [MINE])
+        self.assertEqual(n, 2)
+        self.assertNotIn("91ccef84d2fa", out)
+
+
+class TestPushAuditCoversTitleAndDigest(unittest.TestCase):
+    def _push(self, **kw):
+        from publishers import wechat_draft as wd
+
+        class R:
+            status_code = 200
+
+            def json(self):
+                return {"access_token": "tk", "expires_in": 7200,
+                        "media_id": "m1", "errcode": 0, "errmsg": "ok"}
+
+        def fake_post(url, **k):
+            return R()
+
+        class FakeAcct:
+            id = 1
+            name = "测试号"
+            author = ""
+            configured = True
+
+        with patch.object(wd, "get_token", return_value="tk"), \
+             patch.object(wd, "_acct_required", return_value=FakeAcct()), \
+             patch.object(wd, "draft_box_size", return_value=0), \
+             patch.object(wd, "_replace_images", side_effect=lambda t, h: (h, 0)), \
+             patch.object(wd.requests, "post", fake_post):
+            return wd.push_draft(my_links=[MINE], **kw)
+
+    def test_foreign_link_in_title_is_blocked(self):
+        from publishers.wechat_draft import DraftError
+
+        with self.assertRaises(DraftError) as cm:
+            self._push(title=f"看这个 pan.quark.cn/s/91ccef84d2fa",
+                       html="<p>正文</p>", digest="")
+        self.assertIn("标题", str(cm.exception))
+
+    def test_foreign_link_in_digest_is_blocked(self):
+        from publishers.wechat_draft import DraftError
+
+        with self.assertRaises(DraftError) as cm:
+            self._push(title="正常标题", html="<p>正文</p>",
+                       digest="提取 pan.baidu.com/s/1zzz")
+        self.assertIn("摘要", str(cm.exception))
+
+    def test_clean_draft_passes(self):
+        """我方链接的各种写法都必须放行, 不能把自家稿子误杀。"""
+        res = self._push(title="正常标题", html=f"<p>获取 {MINE}</p>", digest="摘要")
+        self.assertEqual(res.media_id, "m1")
+
+
+class TestRunnerEnforce(unittest.TestCase):
+    def test_enforce_covers_title_digest_and_items(self):
+        from pipeline.runner import _enforce_links
+        from pipeline.rewriter import RewriteOutput, Section
+
+        out = RewriteOutput(
+            title=f"标题里有 {OTHER}",
+            digest=f"摘要 {OTHER}",
+            sections=[
+                Section(type="paragraph", text=f"正文 {OTHER}"),
+                Section(type="list", items=[f"要点 {OTHER}", "要点2"]),
+            ],
+        )
+        n, remain = _enforce_links(out, [MINE])
+        self.assertEqual(remain, [])
+        self.assertEqual(n, 4)
+        self.assertIn(MINE, out.title)
+        self.assertIn(MINE, out.digest)
+        self.assertIn(MINE, out.sections[0].text)
+        self.assertIn(MINE, out.sections[1].items[0])
+        # 全文再无他人链接
+        joined = " ".join([out.title, out.digest, out.sections[0].text] + out.sections[1].items)
+        self.assertEqual(link_swap.audit(joined, [MINE]), [])
+
+    def test_enforce_without_mine_reports_remain(self):
+        from pipeline.runner import _enforce_links
+        from pipeline.rewriter import RewriteOutput, Section
+
+        out = RewriteOutput(title="t", digest="d",
+                            sections=[Section(type="paragraph", text=f"正文 {OTHER}")])
+        n, remain = _enforce_links(out, [])
+        self.assertEqual(n, 0)
+        self.assertEqual(remain, [OTHER])
+
+
+class TestTaskMyLinksFallback(unittest.TestCase):
+    def test_old_row_falls_back_to_redian(self):
+        """旧任务行没记 my_links → 回 redian 取, 而不是跳过审计。"""
+        import core.db as db
+
+        t = Task(article_id=2148, variant_no=1)
+        row = {"my_links": "", "article_id": 2148}
+        with patch("sources.redian_source.my_pan_links", return_value=[MINE]):
+            got = db.my_links_of(row)
+        self.assertEqual(got, [MINE])
+        self.assertEqual(t.article_id, 2148)
+
+    def test_nurture_row_has_no_links(self):
+        import core.db as db
+
+        row = {"my_links": "", "article_id": -3}
+        self.assertIsNone(db.my_links_of(row))
+
+
+class TestPlaceholderLeftover(unittest.TestCase):
+    def test_unknown_index_falls_back_to_our_link(self):
+        """模型编出 [[LINK:5]] 时旧实现会把它**原样留在正文里发出去**:
+        读者看到一串方括号, 而这条稿的变现入口也没了。"""
+        got = link_swap.restore_placeholders(
+            "看这里 [[LINK:0]] 和 [[LINK:5]]", {"[[LINK:0]]": MINE})
+        self.assertNotIn("LINK", got)
+        self.assertEqual(got.count(MINE), 2)
+
+    def test_no_links_means_token_removed(self):
+        got = link_swap.restore_placeholders("只有 [[LINK:9]]", {})
+        self.assertEqual(got, "只有 ")
+
+
+class TestEnforceAccumulatesRemain(unittest.TestCase):
+    def test_earlier_section_remain_not_lost(self):
+        """旧实现每段都覆盖 remain, 第一段有漏网、最后一段干净时会被掩盖。"""
+        from pipeline.runner import _enforce_links
+        from pipeline.rewriter import RewriteOutput, Section
+
+        out = RewriteOutput(
+            title="t", digest="d",
+            sections=[
+                Section(type="paragraph", text=f"前 {OTHER}"),
+                Section(type="paragraph", text="后面没有链接"),
+            ],
+        )
+        n, remain = _enforce_links(out, [])      # 没有我方链接 → 换不掉
+        self.assertEqual(n, 0)
+        self.assertIn(OTHER, remain)
+
+
+class TestSchedulerLock(unittest.TestCase):
+    """锁测试必须用临时目录。
+
+    ★ 这里踩过真坑: 原先直接读写 `data/scheduler.lock`, 跑一次测试就把
+      **正在运行的调度进程**的锁删掉, 下一轮就可能启动第二个实例。
+      测试进程和线上进程共享同一个文件系统, 所以必须隔离。
+    """
+
+    def test_second_instance_is_rejected(self):
+        from pipeline import scheduler as s
+
+        with tempfile.TemporaryDirectory() as d:
+            with patch.object(s.settings, "db_path", str(Path(d) / "t.db")):
+                try:
+                    self.assertTrue(s.acquire_lock())
+                    self.assertFalse(s.acquire_lock())
+                finally:
+                    s.release_lock()
+
+    def test_stale_lock_is_reclaimed(self):
+        from pipeline import scheduler as s
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "scheduler.lock"
+            p.write_text("999999", encoding="utf-8")     # 不存在的 pid
+            with patch.object(s.settings, "db_path", str(Path(d) / "t.db")):
+                try:
+                    self.assertTrue(s.acquire_lock())
+                finally:
+                    s.release_lock()
+
+
+# ---------------- 手工投单篇(mpdraft)也必须过同一道闸 ----------------
+def _mp_acct(aid: int = 1):
+    from publishers.mp_session import MPAccount
+
+    return MPAccount(id=aid, name=f"号{aid}", token="tk", bizuin=f"b{aid}",
+                     cookies={"slave_sid": "s"})
+
+
+def _prepare(tmp_path, monkeypatch, body: str, my_links: str):
+    """造一个 HTML + 一条带 my_links 的任务行, 返回 (路径, mpdraft 参数)。"""
+    from config.settings import settings
+    from core import db as _db
+    from publishers import mp_store
+    from types import SimpleNamespace
+
+    html_path = tmp_path / "v1_1_1.html"
+    html_path.write_text(f"<html><body>{body}</body></html>", encoding="utf-8")
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(mp_store, "default", lambda: _mp_acct(1))
+    monkeypatch.setattr(mp_store, "get",
+                        lambda aid: _mp_acct(aid) if aid == 1 else None)
+    monkeypatch.setattr("core.accounts.list_accounts", lambda: [])
+    with _db.session() as c:
+        c.execute("INSERT INTO rewrite_tasks (id, article_id, variant_no,"
+                  " new_title, html_path, my_links) VALUES (1, 1, 1, '成稿', ?, ?)",
+                  (str(html_path), my_links))
+    return html_path, SimpleNamespace(html=str(html_path), title="", digest="",
+                                      author="", account=0, force=False)
+
+
+def test_mpdraft_goes_through_dispatch(tmp_path, monkeypatch):
+    """`mpdraft` 必须走 dispatch 统一入口, 不能直连 mp_draft.create_draft。
+
+    ★ 直连 = 绕过链接审计 + 账号归一 + 防重复投。手工投单篇是最容易漏闸的场景
+      (自动路径有 runner/scheduler 层层把关, 但手工命令谁都能敲)。
+    """
+    from publishers import dispatch, mp_draft
+    from publishers.wechat_draft import DraftResult
+
+    _p, args = _prepare(tmp_path, monkeypatch, "<p>正常正文</p>", MINE)
+    seen: dict = {}
+    monkeypatch.setattr(mp_draft, "create_draft",
+                        lambda *a, **kw: seen.setdefault("create", 1))
+    monkeypatch.setattr(dispatch, "push_draft",
+                        lambda **kw: seen.update(dispatch=kw) or DraftResult(
+                            media_id="m1", account_id=1, account_name="号A",
+                            verified=True, message="ok"))
+    assert cli.cmd_mpdraft(args) == 0
+    assert "dispatch" in seen, "mpdraft 必须经 dispatch 投放"
+    assert "create" not in seen, "直连 create_draft 就是绕过闸门"
+    assert seen["dispatch"]["my_links"] == [MINE], "审计白名单要跟着稿件走"
+
+
+def test_mpdraft_rejects_foreign_link(tmp_path, monkeypatch, capsys):
+    """手工稿里混进别人的网盘链 ⇒ 拒绝投放, 且不许真的建了草稿。"""
+    from publishers import mp_draft
+
+    _p, args = _prepare(tmp_path, monkeypatch,
+                        f"<p>正文里有个链接 {OTHER}</p>", MINE)
+    seen: dict = {}
+    monkeypatch.setattr(mp_draft, "create_draft",
+                        lambda *a, **kw: seen.setdefault("create", 1))
+    rc = cli.cmd_mpdraft(args)
+    out = capsys.readouterr().out
+    assert rc == 1, f"有别人的链接必须拒绝投放, 实际 rc={rc}\n{out}"
+    assert "create" not in seen, "被拦下时不许真去建草稿"
+    assert "网盘链接" in out, f"报错要说清是链接问题: {out}"
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ---------------- 盘名标签校正 / 重复链接去重 ----------------
+class TestNormalizeLabels:
+    def test_wrong_brand_is_rewritten_to_real_host(self):
+        """原文写「迅雷网盘」但链接是夸克 → 必须改成「夸克网盘」。"""
+        out, n = link_swap.normalize_labels("迅雷网盘：https://pan.quark.cn/s/abc")
+        assert out == "夸克网盘：https://pan.quark.cn/s/abc"
+        assert n == 1
+
+    def test_baidu_label_on_quark_link_is_fixed(self):
+        out, _ = link_swap.normalize_labels("百度网盘：pan.quark.cn/s/abc123")
+        assert out.startswith("夸克网盘：")
+
+    def test_correct_label_is_left_alone(self):
+        text = "夸克网盘：https://pan.quark.cn/s/abc"
+        out, n = link_swap.normalize_labels(text)
+        assert out == text and n == 0
+
+    def test_duplicate_link_across_paragraphs_is_dropped(self):
+        """同一篇里同一条链接贴两遍（获取方式 + 文末）只留第一处。"""
+        seen: set[str] = set()
+        first, n1 = link_swap.normalize_labels(
+            "夸克网盘：https://pan.quark.cn/s/abc", seen)
+        second, n2 = link_swap.normalize_labels(
+            "迅雷网盘：https://pan.quark.cn/s/abc", seen)
+        assert "pan.quark.cn/s/abc" in first and n1 == 0
+        assert second == "" and n2 == 1
+
+    def test_two_different_links_are_both_kept(self):
+        seen: set[str] = set()
+        a, _ = link_swap.normalize_labels("夸克网盘：https://pan.quark.cn/s/abc", seen)
+        b, _ = link_swap.normalize_labels("百度网盘：https://pan.baidu.com/s/xyz", seen)
+        assert "pan.quark.cn" in a and "pan.baidu.com" in b
+
+    def test_punctuation_only_remnant_becomes_empty(self):
+        seen = {link_swap.normalize_pan("https://pan.quark.cn/s/abc")}
+        out, n = link_swap.normalize_labels("夸克网盘：https://pan.quark.cn/s/abc。", seen)
+        assert out == "" and n == 1
+
+
+def test_runner_normalize_links_works_across_sections():
+    """一条链接分在两段（获取方式 + 文末）时，要跨段去重。"""
+    from pipeline import runner
+    from pipeline.rewriter import RewriteOutput, Section
+
+    out = RewriteOutput(title="t", digest="", sections=[
+        Section(type="paragraph", text="夸克网盘：https://pan.quark.cn/s/abc"),
+        Section(type="paragraph", text="迅雷网盘：https://pan.quark.cn/s/abc"),
+    ])
+    n = runner._normalize_links(out)
+    assert n == 1
+    assert "pan.quark.cn" in out.sections[0].text
+    assert out.sections[1].text == ""
+
+
+def test_clean_dangling_link_intro():
+    """模型写「另一个备用入口是。」却没给第二个链接 —— 不能留着断头句。"""
+    text = "下载走夸克网盘，链接在这里：https://pan.quark.cn/s/x。另一个备用入口是。"
+    out, n = link_swap.clean_dangling_links(text)
+    assert n == 1
+    assert "备用入口" not in out
+    assert "pan.quark.cn/s/x" in out
+
+
+def test_clean_dangling_keeps_real_headings():
+    """「获取方式：」可能是正常小标题，后面下一段才是链接，不能删。"""
+    for text in ("获取方式：", "入口在这。", "备用链接：https://pan.quark.cn/s/x"):
+        out, n = link_swap.clean_dangling_links(text)
+        assert n == 0 and out == text
+
+
+def test_wrong_brand_keeps_pan_kind_when_rewriting():
+    """「阿里云盘：」不能只把品牌词换掉（会变成「夸克：」，丢了“网盘”）。"""
+    out, _ = link_swap.normalize_labels("阿里云盘：https://pan.quark.cn/s/abc")
+    assert out == "夸克网盘：https://pan.quark.cn/s/abc"

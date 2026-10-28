@@ -1,0 +1,17 @@
+data/
+outputs/
+.env
+__pycache__/
+*.pyc
+.workbuddy/
+
+# 前端
+frontend/node_modules/
+# 构建产物由后端托管, 随时可重建; 想随仓库一起分发就注释掉这行
+web/dist/
+logs/_*.log
+# 运行日志里可能出现 token/cookie 片段, 一律不进仓库
+logs/*.log
+# 投放层抓包/截图: 里面带 token 和登录态片段, 一律不进仓库
+logs/mp_*
+logs/mp/**

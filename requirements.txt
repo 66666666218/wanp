@@ -1,0 +1,11 @@
+requests>=2.31.0
+beautifulsoup4>=4.12.0
+lxml>=5.1.0
+jinja2>=3.1.4
+python-dotenv>=1.0.0
+
+# 网站后端(server/)。flask 只给已废弃的 web/app.py 做回退, 不再新增功能
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2.6
+flask>=3.0.0

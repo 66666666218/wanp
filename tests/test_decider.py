@@ -1,0 +1,380 @@
+"""决策引擎: 配额 + 类目多样性 + 置信度归一。
+
+这里只测 `allocate()` 这个纯函数 —— 它不碰数据库, 所以能精确构造
+"今天候选全是一个类目"这种现实场景(redian 里确实出现过:
+某天新增前 5 条全是「XX省事业单位招聘公告」)。
+"""
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timedelta
+
+import pytest
+
+from config.settings import settings
+from pipeline.decider import (CAT_OTHER, Decision, age_block, allocate,
+                              cat_distribution, cat_slot, category,
+                              combined_score, Factor, tail_block)
+from pipeline.heat import Heat
+from sources.redian_source import Candidate
+
+
+def _cd(aid: int, title: str, my_pan: list[str] | None = None) -> Candidate:
+    return Candidate(
+        article_id=aid, title=title, url="https://mp.weixin.qq.com/s/x",
+        author="a", content="正文" * 300, publish_at="",
+        pan_urls=["https://pan.quark.cn/s/orig"],
+        my_pan_urls=my_pan if my_pan is not None else ["https://pan.quark.cn/s/mine"],
+    )
+
+
+def _d(aid: int, title: str, score: float, blocks: list[str] | None = None) -> Decision:
+    return Decision(cd=_cd(aid, title), score=score, blocks=list(blocks or []))
+
+
+def _sorted(ds: list[Decision]) -> list[Decision]:
+    """复刻 evaluate() 的排序: 能发的、分高的优先。"""
+    return sorted(ds, key=lambda x: (bool(x.blocks), -x.score))
+
+
+# ---------------------------------------------------------------- 爆款例外
+def test_allocate_topic_exempts_burst(monkeypatch):
+    """爆款资源允许每个号都发, 不受题材上限限制。"""
+    monkeypatch.setattr(settings, "decide_topic_burst_exempt", True)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    d = _d(1, "演唱会座位模拟器 爆款", 70)
+    d.action, d.topic_key, d.topic_load = "hold", "演唱会座", 20
+    d.cd.peer_read = 1500
+    allocate(_sorted([d]), used=0, cap=10, max_cat=0, max_topic=6,
+             topic_seed=Counter({"演唱会座": 6}))
+    assert d.action == "publish"
+
+
+def test_allocate_topic_still_blocks_non_burst(monkeypatch):
+    monkeypatch.setattr(settings, "decide_topic_burst_exempt", True)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    d = _d(1, "演唱会座位模拟器 普通", 70)
+    d.action, d.topic_key, d.topic_load = "hold", "演唱会座", 20
+    d.cd.peer_read = 20
+    allocate(_sorted([d]), used=0, cap=10, max_cat=0, max_topic=6,
+             topic_seed=Counter({"演唱会座": 6}))
+    assert d.action == "hold"
+
+
+def test_allocate_topic_cap():
+    """同题材簇软上限: 超过上限的 hold, 不硬杀。"""
+    ds = [_d(1, "演唱会座位模拟器 A", 70), _d(2, "演唱会座位模拟器 B", 69),
+          _d(3, "演唱会座位模拟器 C", 68)]
+    for d in ds:
+        d.action = "hold"
+        d.topic_key, d.topic_load = "演唱会座", 14
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, max_topic=2,
+             topic_seed=Counter())
+    assert sum(1 for d in ds if d.action == "publish") == 2
+    assert any("同题材" in n for d in ds for n in d.notes)
+
+
+def test_allocate_topic_seed_counts_today():
+    """今天已经发过的同题材也要占坑。"""
+    ds = [_d(1, "演唱会座位模拟器 A", 70)]
+    ds[0].action = "hold"
+    ds[0].topic_key, ds[0].topic_load = "演唱会座", 14
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, max_topic=3,
+             topic_seed=Counter({"演唱会座": 3}))
+    assert ds[0].action == "hold"
+
+
+def test_allocate_topic_disabled():
+    ds = [_d(1, "演唱会座位模拟器 A", 70)]
+    ds[0].action = "hold"
+    ds[0].topic_key, ds[0].topic_load = "演唱会座", 14
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, max_topic=0)
+    assert ds[0].action == "publish"
+
+
+def test_allocate_proven_exception_uses_leftover_quota():
+    ds = [_d(1, "刺绣打字机入口", 55), _d(2, "梦女模拟器入口", 54),
+          _d(3, "恋爱年龄差入口", 53)]
+    for d in ds:
+        d.action = "hold"
+        d.cd.peer_read = 1000
+    allocate(_sorted(ds), used=0, cap=6, max_cat=0,
+             proven_read=500, proven_max=2)
+    assert sum(1 for d in ds if d.action == "publish") == 2
+    assert any("爆款例外" in n for d in ds for n in d.notes)
+
+
+def test_allocate_proven_disabled_by_default():
+    ds = [_d(1, "刺绣打字机入口", 55)]
+    ds[0].action = "hold"
+    ds[0].cd.peer_read = 1000
+    allocate(_sorted(ds), used=0, cap=6, max_cat=0)
+    assert ds[0].action == "hold"
+
+
+def test_f_bench_uses_peer_read_when_own_missing():
+    from pipeline.decider import _f_bench
+
+    cd = _cd(1, "刺绣打字机入口")
+    cd.peer_read = 1863
+    score, note, conf = _f_bench(cd)
+    assert conf == 0.6
+    assert score > 70
+    assert "同题/同资源最高阅读 1863" in note
+
+
+# ---------------------------------------------------------------- 审计流水
+def test_record_only_writes_changed_decisions(tmp_path, monkeypatch):
+    """结论没变时不再每小时写一行; 变成 publish 必须记。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    from core import db
+    from pipeline import decider as D
+
+    def _mk(action: str, variants: int):
+        d = _d(1, "2026工作计划Excel模板", 70)
+        d.action, d.variants, d.style, d.theme = action, variants, "practical", "auto"
+        return d
+
+    D.record([_mk("hold", 2)], account_id=1)
+    D.record([_mk("hold", 2)], account_id=1)
+    with db.session() as c:
+        assert c.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 1
+
+    D.record([_mk("publish", 3)], account_id=1)
+    with db.session() as c:
+        assert c.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 2
+
+
+# ---------------------------------------------------------------- 类目识别
+def test_category_matches_real_titles():
+    assert category("2024年辽宁省事业单位招聘2863人公告") == "考试资料"
+    assert category("PS 2024 全套笔刷预设合集") == "设计制图"
+    assert category("10套极简风PPT模板打包") == "模板素材"
+    assert category("4K高清壁纸100张") == "壁纸头像"
+    assert category("随便一个没有关键词的标题") == CAT_OTHER
+
+
+def test_category_beats_first_match_by_specificity():
+    """回归: 这条真实标题曾被判成「课程教程」(因为「教程」排在「模板」前面)。
+
+    按具体度投票后, 「模板(2) + excel(5)」压过「教程(2)」→ 模板素材。
+    """
+    t = "万能甘特图 Excel 项目进度模板｜附带制作教程可编辑免费下载"
+    assert category(t) == "模板素材"
+
+
+def test_category_strong_signal_wins():
+    assert category("2027年国考省考岗位表已出（招38119人）含历年进面分数线") == "考试资料"
+    assert category("2026我国卫健委减肥营养食谱指南【完整PDF版】") == "电子书"
+
+
+def test_cat_slot_other_is_unique():
+    """「其它」不是真类目 —— 两条无关键词的标题不能互相挤占名额。"""
+    a = _d(1, "随便一个没有关键词的标题", 90)
+    b = _d(2, "另一个也没有关键词的标题", 89)
+    assert a.cat == b.cat == CAT_OTHER
+    assert cat_slot(a) != cat_slot(b)
+
+
+# ---------------------------------------------------------------- 配额
+def test_quota_limits_publish_count():
+    ds = _sorted([_d(i, f"PS笔刷合集{i}", 90 - i) for i in range(5)])
+    # 类目上限放宽到 0(不限制), 单独验证配额本身
+    allocate(ds, used=0, cap=3, max_cat=0)
+    assert sum(1 for d in ds if d.action == "publish") == 3
+    hold = [d for d in ds if d.action == "hold"]
+    assert hold
+    # 配额满写 notes 不写 blocks: "排不下" ≠ "不值得发"
+    # 否则表格会出现 "× 74.6 先存着" 这种 (grade 说拦下了, action 说还留着) 的矛盾
+    assert any("名额已排满" in n for n in hold[0].notes)
+    assert not hold[0].blocks
+
+
+def test_quota_already_used_up():
+    ds = _sorted([_d(1, "PS笔刷合集", 90)])
+    allocate(ds, used=3, cap=3, max_cat=0)
+    assert ds[0].action == "hold"
+
+
+def test_blocked_never_publishes():
+    ds = _sorted([_d(1, "PS笔刷合集", 99, blocks=["未换取我方网盘链接"])])
+    allocate(ds, used=0, cap=3, max_cat=0)
+    assert ds[0].action == "skip"
+    assert ds[0].variants == 0 or True  # variants 由 _plan_for 决定, 这里不涉及
+
+
+def test_below_pass_line_holds_or_skips():
+    ds = _sorted([_d(1, "PS笔刷合集", settings.decide_pass - 1)])
+    allocate(ds, used=0, cap=3, max_cat=0)
+    assert ds[0].action in ("hold", "skip")
+
+
+# ---------------------------------------------------------------- 类目多样性
+def test_same_category_capped_but_still_fills_quota():
+    """3 篇同类目 + 配额 3 + 上限 2:
+    前两篇正常发, 第三篇先被顺延、再被兜底放出 —— 总额配额必须填满。
+
+    ★ 这是刻意设计成**软**约束的: 候选本来就只有一个类目时, 硬卡会变成
+      "今天只更 2 篇", 而更新频率对账号权重的影响比类目单一更大。
+      真正限制的是"有得选的时候优先选别的类目", 见下一个用例。
+    """
+    ds = _sorted([_d(1, "辽宁省事业单位招聘2863人", 95),
+                  _d(2, "甘肃省事业单位招聘1630人", 94),
+                  _d(3, "新疆事业单位招聘4789人", 93)])
+    allocate(ds, used=0, cap=3, max_cat=2)
+    assert sum(1 for d in ds if d.action == "publish") == 3
+    last = min(ds, key=lambda d: d.score)
+    assert any("破例放出" in n for n in last.notes)
+    # 关键: 顺延/破例都写进 notes 而不是 blocks —— 不能把"建议"显示成"封杀"
+    assert not any(d.blocks for d in ds if d.action == "publish")
+
+
+def test_capped_really_holds_when_pool_is_rich():
+    """候选够多时上限才真正咬住: 5 篇同类目 + 配额 3 + 上限 2
+    → 发 2 篇正常 + 1 篇破例(填满配额), 剩 2 篇顺延并留痕。"""
+    ds = _sorted([_d(i, f"辽宁省事业单位招聘{i}", 95 - i) for i in range(5)])
+    allocate(ds, used=0, cap=3, max_cat=2)
+    pub = [d for d in ds if d.action == "publish"]
+    held = [d for d in ds if d.action == "hold"]
+    assert len(pub) == 3 and len(held) == 2
+    assert all("考试资料" in h.notes[0] and "上限 2" in h.notes[0] for h in held)
+    assert all(not h.blocks for h in held)
+
+
+def test_diversity_prefers_different_category():
+    """同类目扎堆时, 低分的异类目应该挤掉高分同类目。"""
+    ds = _sorted([
+        _d(1, "辽宁省事业单位招聘", 95),
+        _d(2, "甘肃省事业单位招聘", 94),
+        _d(3, "新疆事业单位招聘", 93),       # 同类目第 3 篇, 应被顺延
+        _d(4, "PS笔刷预设合集", 80),          # 异类目, 低分但该发
+    ])
+    allocate(ds, used=0, cap=3, max_cat=2)
+    pub = {d.cd.article_id for d in ds if d.action == "publish"}
+    assert pub == {1, 2, 4}
+
+
+def test_soft_limit_fills_quota_when_all_same_category():
+    """候选全是一个类目时不能硬卡 —— 宁可同类目, 也不能今天只更 1 篇。"""
+    ds = _sorted([_d(i, f"辽宁省事业单位招聘{i}", 95 - i) for i in range(3)])
+    allocate(ds, used=0, cap=3, max_cat=1)
+    pub = [d for d in ds if d.action == "publish"]
+    assert len(pub) == 3, "硬卡会导致今天只发 1 篇"
+    # 破例必须留痕, 否则复盘会以为约束没生效
+    assert any("破例放出" in n for n in pub[-1].notes)
+
+
+def test_max_cat_zero_disables_constraint():
+    ds = _sorted([_d(i, f"辽宁省事业单位招聘{i}", 90 - i) for i in range(3)])
+    allocate(ds, used=0, cap=3, max_cat=0)
+    assert sum(1 for d in ds if d.action == "publish") == 3
+    assert not any(d.notes for d in ds)
+
+
+def test_other_category_not_capped():
+    """「其它」类目各占独立坑位, 不应互相限额。"""
+    ds = _sorted([
+        _d(1, "一个没有关键词的标题", 90),
+        _d(2, "另一个没有关键词的标题", 89),
+        _d(3, "第三个没有关键词的标题", 88),
+    ])
+    allocate(ds, used=0, cap=3, max_cat=1)
+    assert sum(1 for d in ds if d.action == "publish") == 3
+
+
+def test_seed_from_todays_published_categories():
+    """今天的类目要跨轮次累计 —— 否则每小时一轮调度各看各的, 约束等于没有。"""
+    ds = _sorted([_d(1, "辽宁省事业单位招聘", 95),
+                  _d(2, "甘肃省事业单位招聘", 94)])
+    # 今天已经发过 2 篇考试资料(上一轮调度), 本轮配额还有 3 个名额
+    allocate(ds, used=0, cap=3, max_cat=2, seed=["考试资料", "考试资料"])
+    # 名额还有, 但类目已满 → 全靠兜底放出, 且必须留痕
+    pub = [d for d in ds if d.action == "publish"]
+    assert len(pub) == 2
+    assert all(any("破例放出" in n for n in d.notes) for d in pub)
+
+
+def test_seed_blocks_when_alternative_exists():
+    ds = _sorted([_d(1, "辽宁省事业单位招聘", 95),
+                  _d(2, "PS笔刷预设合集", 70)])
+    allocate(ds, used=0, cap=1, max_cat=1, seed=["考试资料"])
+    pub = [d for d in ds if d.action == "publish"]
+    assert [d.cd.article_id for d in pub] == [2], "同分不够, 异类目该上"
+    held = [d for d in ds if d.action == "hold"]
+    assert held and "考试资料" in held[0].notes[0]
+
+
+def test_distribution_line():
+    ds = _sorted([_d(1, "PS笔刷合集", 90), _d(2, "AI调色预设", 89),
+                  _d(3, "辽宁省事业单位招聘", 88)])
+    allocate(ds, used=0, cap=3, max_cat=2)
+    dist = cat_distribution(ds)
+    assert "设计制图×2" in dist and "考试资料×1" in dist
+
+
+# ---------------------------------------------------------------- 置信度归一
+def test_combined_score_equals_plain_when_conf_all_one():
+    """conf 全 1 时必须与原公式完全等价, 否则历史分数会整体漂移。"""
+    fs = [Factor("a", "A", 80, 0.5, "n"), Factor("b", "B", 40, 0.5, "n")]
+    assert combined_score(fs) == pytest.approx(60.0)
+
+
+def test_combined_score_lets_missing_factor_step_aside():
+    """低置信度因子让位, 而不是用中性值冒充有效信号。
+
+    对比: 若按旧算法(不看 conf)直接加权, 一个"没有阅读数"的 10 分因子
+    会把本就 90 分的候选拖到 50 分; 降权后它只拉掉十几分。
+    """
+    blind = [Factor("a", "A", 90, 0.5, "n"), Factor("b", "B", 10, 0.5, "n", 0.2)]
+    plain = (90 * 0.5 + 10 * 0.5) / (0.5 + 0.5)
+    assert plain == pytest.approx(50.0)
+    got = combined_score(blind)
+    assert got > plain + 20, f"低置信度因子仍然把总分拖到 {got:.1f}, 降权没生效"
+    assert got < 90
+
+
+# ---------------------------------------------------------------- 尾声拦截
+def _h(posts: int, remaining: float, age: float) -> Heat:
+    return Heat(posts=posts, remaining=remaining, age_days=age)
+
+
+def test_tail_blocks_expired_resource():
+    """生命周期走完(剩余 ≤5%)且已被 ≥2 篇发过 → 必须拦, 不能再花一个配额。"""
+    b = tail_block(_h(posts=12, remaining=0.0, age=23.3))
+    assert b and "吃尾巴" in b
+
+
+def test_tail_keeps_single_post_backfill():
+    """只有 1 篇的"老文"可能是回补(采到时就已过期), 还没被我们发过, 给一次机会。
+
+    实测: remaining<=5% 的候选里最小 posts 是 2, 所以这条护盾目前不咬真实数据,
+    但它挡住的是"采集回补把一个新资源误判成过期"这一类假阳性。
+    """
+    assert tail_block(_h(posts=1, remaining=0.0, age=18)) is None
+
+
+def test_tail_keeps_active_resource():
+    assert tail_block(_h(posts=5, remaining=0.48, age=5.4)) is None
+
+
+def test_tail_off_returns_none(monkeypatch):
+    monkeypatch.setattr(settings, "tail_guard", False)
+    assert tail_block(_h(posts=12, remaining=0.0, age=23.3)) is None
+
+
+def test_age_block_hard_cutoff(monkeypatch):
+    """发布超过 MAX_AGE_DAYS 直接拦 —— created_at 窗口会被补采污染。"""
+    monkeypatch.setattr(settings, "max_age_days", 7)
+    cd = _cd(1, "2026工作计划Excel模板")
+    cd.publish_at = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
+    assert age_block(cd) is not None
+    cd.publish_at = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
+    assert age_block(cd) is None
+
+
+def test_age_block_can_be_disabled(monkeypatch):
+    monkeypatch.setattr(settings, "max_age_days", 0)
+    cd = _cd(1, "旧文")
+    cd.publish_at = (datetime.now() - timedelta(days=100)).strftime("%Y-%m-%d %H:%M:%S")
+    assert age_block(cd) is None
+

@@ -1,0 +1,800 @@
+"""本项目自有 DB(与 redian 库物理隔离, 只写自己的表)
+
+rewrite_tasks: 每篇选题的每个版本一条记录(article_id + variant_no 唯一),
+防止重复洗稿/重复投草稿, 并支持"同一篇出多版供挑选"。
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from config.settings import settings
+
+SCHEMA = """
+-- 多账号: 一行一个公众号。
+-- ★ id=0 是虚拟账号, 代表 .env 里的 WX_APPID/WX_APPSECRET(不落库),
+--   这样老配置零迁移照旧能用, 新账号再加行。
+CREATE TABLE IF NOT EXISTS accounts (
+    id              INTEGER PRIMARY KEY,
+    name            TEXT NOT NULL DEFAULT '',
+    appid           TEXT DEFAULT '',
+    appsecret       TEXT DEFAULT '',
+    author          TEXT DEFAULT '',
+    enabled         INTEGER DEFAULT 1,
+    is_default      INTEGER DEFAULT 0,
+    note            TEXT DEFAULT '',
+    created_at      REAL
+);
+
+CREATE TABLE IF NOT EXISTS rewrite_tasks (
+    id              INTEGER PRIMARY KEY,
+    article_id      INTEGER NOT NULL,
+    variant_no      INTEGER NOT NULL DEFAULT 1,
+    account_id      INTEGER DEFAULT 0,          -- 目标公众号(0 = .env 默认账号)
+    kind            TEXT DEFAULT 'resource',    -- resource(资源稿) / nurture(养号原创稿)
+    style           TEXT DEFAULT '',            -- 风格: practical/hype/deep/auto
+    theme           TEXT DEFAULT '',            -- 排版主题: green/blue/warm
+    src_title       TEXT DEFAULT '',
+    src_url         TEXT DEFAULT '',
+    src_author      TEXT DEFAULT '',
+    src_chars       INTEGER DEFAULT 0,          -- 原文基准字数(0 = 无原文/不可比)
+    src_kind        TEXT DEFAULT '',            -- mp/redian/douyin/redian缓存
+    mode            TEXT DEFAULT '',            -- rewrite(改写) / expand(扩写) / original(原创)
+    new_title       TEXT DEFAULT '',
+    digest          TEXT DEFAULT '',
+    swap_count      INTEGER DEFAULT 0,
+    image_count     INTEGER DEFAULT 0,          -- 成稿中实际插入的配图数
+    word_count      INTEGER DEFAULT 0,
+    orig_score      INTEGER DEFAULT 0,          -- 原创度 0-100
+    orig_level      TEXT DEFAULT '',            -- safe / review / risk
+    flavor_score    INTEGER DEFAULT 0,          -- 文风分 100=自然(AI味检测)
+    tokens          INTEGER DEFAULT 0,          -- 本次洗稿消耗 tokens
+    compliance      TEXT DEFAULT '',            -- clean/warn/block(广告法/诱导)
+    dup             TEXT DEFAULT '',            -- 与历史成稿撞车: 'article_id:重合度'
+    my_links        TEXT DEFAULT '',            -- 我方网盘链接(换行分隔), 投草稿前审计用
+    res_key         TEXT DEFAULT '',            -- 资源身份(盘链 share id), 用于同资源冷却
+    cover_url       TEXT DEFAULT '',            -- 出稿时定下的封面(mp CDN/本地路径), 投放直接复用
+    facts           TEXT DEFAULT '',            -- 事实核对: 成稿有、原文没有的硬事实(逗号分隔)
+    facts_missing   TEXT DEFAULT '',            -- 事实核对: 原文有、成稿没提的硬事实
+    status          TEXT DEFAULT 'pending',     -- pending/rewritten/drafted/failed/dup
+    picked          INTEGER DEFAULT 0,          -- 1 = 用户选定这一版
+    md_path         TEXT DEFAULT '',
+    html_path       TEXT DEFAULT '',
+    draft_media_id  TEXT DEFAULT '',
+    error           TEXT DEFAULT '',
+    created_at      REAL,
+    updated_at      REAL,
+    UNIQUE(article_id, variant_no)
+);
+
+-- 自研 mp 后台投放层: 一个公众号的登录态(加密 cookie)。
+-- ★ 与 accounts 表的分工: accounts 存的是**官方 API** 凭证(AppID/AppSecret, 需管理员启用);
+--   本表存的是 **mp 后台登录态**(扫码即可, 运营者身份也够用)。
+--   cookie 等同账号控制权, 必须加密落盘(见 publishers/mp_session.py)。
+CREATE TABLE IF NOT EXISTS mp_accounts (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    bizuin       TEXT DEFAULT '',
+    nickname     TEXT DEFAULT '',
+    cookies_blob TEXT DEFAULT '',          -- Fernet 加密的 cookie json
+    token        TEXT DEFAULT '',
+    note         TEXT DEFAULT '',
+    enabled      INTEGER DEFAULT 1,
+    is_default   INTEGER DEFAULT 0,
+    updated_at   REAL,
+    created_at   REAL
+);
+
+-- 决策审计: 每次"该不该发"的判断都留痕, 便于事后复盘"当时为什么发/没发"
+-- 与 rewrite_tasks 分开: 判断可能做很多次(信号会变), 出稿只做一次
+CREATE TABLE IF NOT EXISTS decisions (
+    id              INTEGER PRIMARY KEY,
+    article_id      INTEGER NOT NULL,
+    account_id      INTEGER DEFAULT 0,          -- 这个判断是给哪个号做的
+    title           TEXT DEFAULT '',
+    res_key         TEXT DEFAULT '',            -- 资源身份, 用于同资源冷却
+    score           REAL DEFAULT 0,
+    action          TEXT DEFAULT '',            -- publish / hold / skip
+    factors         TEXT DEFAULT '',            -- json: [{key,label,score,weight,note}]
+    reasons         TEXT DEFAULT '',            -- 理由链(换行分隔)
+    blocks          TEXT DEFAULT '',            -- 硬性拦截原因(换行分隔)
+    variants        INTEGER DEFAULT 0,
+    style           TEXT DEFAULT '',
+    theme           TEXT DEFAULT '',
+    acted           INTEGER DEFAULT 0,          -- 1 = 该判断已被执行(真去洗稿了)
+    created_at      REAL
+);
+
+-- 趋势观测: 登记"我们预测这条路会热"的对象, 之后隔一段时间回来看它扩散得怎么样。
+-- ★ 观测的是**别人号的扩散速度**, 不是阅读数 —— 阅读数拿不到(见 pipeline/trend.py 顶部)。
+CREATE TABLE IF NOT EXISTS trend_watch (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    article_id      INTEGER NOT NULL,
+    res_key         TEXT DEFAULT '',            -- 资源身份(盘链 share id)
+    title           TEXT DEFAULT '',
+    author          TEXT DEFAULT '',
+    score           REAL DEFAULT 0,             -- 登记时的决策分
+    band            TEXT DEFAULT '',            -- 预测档 A/B/C(由分数切)
+    base_posts      INTEGER DEFAULT 0,          -- 基线: 引用该资源的文章数
+    base_authors    INTEGER DEFAULT 0,          -- 基线: 发过该资源的号数
+    base_xianyu     INTEGER DEFAULT 0,          -- 基线: 闲鱼在卖条数
+    base_read       INTEGER DEFAULT 0,          -- 基线: 该资源下最高的阅读数(redian 采到的)
+    ours_read       INTEGER DEFAULT 0,          -- 我们自己的稿子发出去后的阅读数(手工/后台回填)
+    samples         INTEGER DEFAULT 0,
+    registered_at   REAL,
+    last_sampled_at REAL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_tw_article ON trend_watch(article_id);
+
+-- 每次采样一行 —— 时间序列在这里, 不在 trend_watch 里(那只是最新状态)。
+CREATE TABLE IF NOT EXISTS trend_samples (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    watch_id        INTEGER NOT NULL,
+    posts           INTEGER DEFAULT 0,          -- 累计引用文章数
+    authors         INTEGER DEFAULT 0,          -- 累计发过的号数
+    xianyu          INTEGER DEFAULT 0,
+    read_med        INTEGER DEFAULT 0,
+    new_posts       INTEGER DEFAULT 0,          -- 相对上一采样的增量
+    new_authors     INTEGER DEFAULT 0,
+    d_xianyu        INTEGER DEFAULT 0,
+    hours           REAL DEFAULT 0,             -- 距上一次采样的小时数(第一次=距登记)
+    rate            REAL DEFAULT 0,             -- 新增文章 / 天
+    sampled_at      REAL
+);
+CREATE INDEX IF NOT EXISTS ix_ts_watch ON trend_samples(watch_id, sampled_at);
+"""
+
+
+def connect() -> sqlite3.Connection:
+    p = Path(settings.db_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(p), timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    c.executescript(SCHEMA)
+    _migrate(c)
+    c.execute("CREATE INDEX IF NOT EXISTS ix_rt_status ON rewrite_tasks(status)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_rt_article ON rewrite_tasks(article_id)")
+    c.execute("CREATE INDEX IF NOT EXISTS ix_dc_article ON decisions(article_id)")
+    c.commit()
+    return c
+
+
+def _migrate(c: sqlite3.Connection) -> None:
+    """旧库(v1, 无 variant_no / 单列唯一)平滑升级。"""
+    cols = {r[1] for r in c.execute("PRAGMA table_info(rewrite_tasks)")}
+    if "variant_no" not in cols:
+        # v1 → v2: 重建表并迁移(唯一约束 sqlite 无法 ALTER, 只能重建)
+        c.execute("ALTER TABLE rewrite_tasks RENAME TO rewrite_tasks_v1")
+        c.executescript(SCHEMA)
+        try:
+            c.execute("""
+                INSERT INTO rewrite_tasks
+                  (id, article_id, variant_no, src_title, src_url, src_author, mode,
+                   new_title, digest, swap_count, status, md_path, html_path,
+                   draft_media_id, error, created_at, updated_at)
+                SELECT id, article_id, 1, src_title, src_url, src_author, mode,
+                       new_title, digest, swap_count, status, md_path, html_path,
+                       draft_media_id, error, created_at, updated_at
+                FROM rewrite_tasks_v1
+            """)
+        except Exception:  # noqa: BLE001
+            pass
+        c.execute("DROP TABLE IF EXISTS rewrite_tasks_v1")
+
+    # 后加的列(老库补齐): 与 SCHEMA 保持同步
+    cols = {r[1] for r in c.execute("PRAGMA table_info(rewrite_tasks)")}
+    for col, ddl in (("orig_score", "INTEGER DEFAULT 0"), ("orig_level", "TEXT DEFAULT ''"),
+                     ("flavor_score", "INTEGER DEFAULT 0"), ("tokens", "INTEGER DEFAULT 0"),
+                     ("compliance", "TEXT DEFAULT ''"), ("theme", "TEXT DEFAULT ''"),
+                     ("dup", "TEXT DEFAULT ''"), ("my_links", "TEXT DEFAULT ''"),
+                     ("res_key", "TEXT DEFAULT ''"),
+                     # ★ 封面必须在出稿时定下来并落库。以前投放时用
+                     #   resolve_cover(html) 反解"正文首图"当封面, 首图是广告横幅/
+                     #   二维码/从别处借来的配图时, 封面和文章就对不上。
+                     ("cover_url", "TEXT DEFAULT ''"),
+                     # 原文基准与事实核对结果: 选稿时能一眼看出"这篇是不是拿摘要洗的"
+                     ("src_chars", "INTEGER DEFAULT 0"),
+                     ("src_kind", "TEXT DEFAULT ''"),
+                     ("facts", "TEXT DEFAULT ''"),
+                     ("facts_missing", "TEXT DEFAULT ''"),
+                     # 多账号 / 双内容形态: 老库补齐后按 0 + resource 解释, 行为不变
+                     ("account_id", "INTEGER DEFAULT 0"),
+                     ("kind", "TEXT DEFAULT 'resource'"),
+                     # 这一版成稿投过哪些号(逗号分隔)。★ 只记 account_id 会被覆盖:
+                     # 同一篇投 A 号再投 B 号, account_id 变成 B, A 号的投放事实就丢了。
+                     ("pushed_accounts", "TEXT DEFAULT ''")):
+        if col not in cols:
+            c.execute(f"ALTER TABLE rewrite_tasks ADD COLUMN {col} {ddl}")
+
+    # decisions 也要能按号复盘(老库补列, 历史行按 0 解释)
+    dcols = {r[1] for r in c.execute("PRAGMA table_info(decisions)")}
+    if "account_id" not in dcols:
+        c.execute("ALTER TABLE decisions ADD COLUMN account_id INTEGER DEFAULT 0")
+
+
+@contextmanager
+def session():
+    """事务会话: 退出时自动提交并**关闭连接**(sqlite 的 with 只管事务, 不关连接)。"""
+    c = connect()
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
+@dataclass
+class Task:
+    article_id: int
+    variant_no: int = 1
+    account_id: int = 0
+    kind: str = "resource"
+    style: str = "auto"
+    theme: str = ""
+    src_title: str = ""
+    src_url: str = ""
+    src_author: str = ""
+    src_chars: int = 0
+    src_kind: str = ""
+    mode: str = ""
+    new_title: str = ""
+    digest: str = ""
+    swap_count: int = 0
+    image_count: int = 0
+    word_count: int = 0
+    orig_score: int = 0
+    orig_level: str = ""
+    flavor_score: int = 0
+    tokens: int = 0
+    compliance: str = ""
+    dup: str = ""
+    my_links: str = ""
+    res_key: str = ""
+    cover_url: str = ""
+    facts: str = ""
+    facts_missing: str = ""
+    status: str = "pending"
+    picked: bool = False
+    md_path: str = ""
+    html_path: str = ""
+    draft_media_id: str = ""
+    error: str = ""
+    id: int | None = None
+
+
+_COLS = ("variant_no", "account_id", "kind", "style", "theme", "src_title", "src_url", "src_author",
+         "src_chars", "src_kind",
+         "mode", "new_title",
+         "digest", "swap_count", "image_count", "word_count", "orig_score", "orig_level", "flavor_score", "tokens", "compliance", "dup",
+         "my_links", "res_key", "cover_url", "facts", "facts_missing", "status", "picked",
+         "md_path", "html_path", "draft_media_id", "error")
+
+
+def upsert_task(t: Task) -> int:
+    now = time.time()
+    with closing(connect()) as c:
+        row = c.execute(
+            "SELECT id FROM rewrite_tasks WHERE article_id=? AND variant_no=?",
+            (t.article_id, t.variant_no),
+        ).fetchone()
+        vals = [getattr(t, k) for k in _COLS]
+        vals[_COLS.index("picked")] = 1 if t.picked else 0
+        if row:
+            sets = ", ".join(f"{k}=?" for k in _COLS)
+            c.execute(f"UPDATE rewrite_tasks SET {sets}, updated_at=? WHERE id=?",
+                      (*vals, now, row["id"]))
+            c.commit()
+            t.id = int(row["id"])
+            return t.id
+        cur = c.execute(
+            f"INSERT INTO rewrite_tasks (article_id, {', '.join(_COLS)}, created_at, updated_at) "
+            f"VALUES (?, {', '.join('?' * len(_COLS))}, ?, ?)",
+            (t.article_id, *vals, now, now),
+        )
+        c.commit()
+        t.id = int(cur.lastrowid)
+        return t.id
+
+
+def _acct_clause(account_id: int | None, col: str = "account_id") -> tuple[str, list]:
+    """拼"按账号过滤"的 SQL 片段。None = 不限账号(全局视角)。
+
+    旧记录 account_id 可能是 NULL(迁移前写入的)，统一按 0 解释 —— 与
+    `.env` 默认账号的 id 一致，不会把老数据漏掉。
+    """
+    if account_id is None:
+        return "", []
+    return f" AND COALESCE({col},0)=?", [int(account_id)]
+
+
+def processed_ids(account_id: int | None = None) -> set[int]:
+    """已出过稿的 article_id(任一版本成功即算处理过)。
+
+    account_id: None = 全局(任何号出过稿都算)；给值 = 只看这个号。
+    ★ 多账号下必须按号算：否则 A 号发过的资源，B 号永远轮不到 ——
+      两个号就变成了"一个号 + 一个摆设"。
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return {int(r[0]) for r in c.execute(
+            "SELECT DISTINCT article_id FROM rewrite_tasks WHERE status IN ('rewritten','drafted')"
+            + cond, args)}
+
+
+def attempted_ids(account_id: int | None = None) -> set[int]:
+    """"已经花过钱试过"的 article_id —— 比 processed_ids 多算上 `dup`。
+
+    为什么要单独一个: 撞车作废的稿子**已经消耗过一轮 LLM**。如果自动流程还把它当
+    没处理过, cron 每小时可能把同一篇反复洗、反复撞车, 一路烧 token 而不产出。
+    (人工在候选页勾选仍然能重跑 —— 那条路径不查这个集合。)
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return {int(r[0]) for r in c.execute(
+            "SELECT DISTINCT article_id FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted','dup')" + cond, args)}
+
+
+def same_resource_history(res_key: str = "", title: str = "",
+                          exclude_account: int | None = None,
+                          limit: int = 5) -> list[sqlite3.Row]:
+    """同一资源/标题在**其它号**的历史成稿。
+
+    ★ 用途: 同一资源允许多号发时，给写稿模型一段"别人已经用过的标题"，
+      要求换标题/换开头/换结构。只取标题/摘要/风格，不给正文，避免诱发照抄。
+    """
+    conds, args = [], []
+    if res_key:
+        conds.append("res_key=?")
+        args.append(str(res_key))
+    if title:
+        conds.append("src_title=?")
+        args.append(str(title))
+    if not conds:
+        return []
+    sql = ("SELECT new_title, digest, style, account_id, src_title FROM rewrite_tasks "
+           "WHERE status IN ('rewritten','drafted') AND (" + " OR ".join(conds) + ")")
+    if exclude_account is not None:
+        sql += " AND COALESCE(account_id,0)<>?"
+        args.append(int(exclude_account))
+    sql += " AND TRIM(COALESCE(new_title,''))<>'' ORDER BY updated_at DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    with closing(connect()) as c:
+        return list(c.execute(sql, args))
+
+
+def content_blocked_ids(days: int = 30) -> set[int]:
+    """因为**内容红线**失败的 article_id —— 全局排除, 不按号算。
+
+    ★ 实测: 一个文档搬运类资源(#3935《高性价比人生指南》388页)在每个号上
+      都会重洗 3 版 × 2 次, 最后全部因"成稿标题命中内容红线"失败。
+      failed 不进 attempted_ids(那是给网络抖动留的重试机会), 于是 5 个号
+      会轮流烧同一篇的 token。这里单独把"红线失败"拎出来全局排除。
+    """
+    cut = time.time() - max(1, int(days)) * 86400
+    with closing(connect()) as c:
+        return {int(r[0]) for r in c.execute(
+            "SELECT DISTINCT article_id FROM rewrite_tasks "
+            "WHERE status='failed' AND error LIKE '%内容红线%' "
+            "AND COALESCE(updated_at,0) >= ?", (cut,))}
+
+
+def list_tasks(limit: int = 100, article_id: int | None = None,
+               kind: str | None = None, account_id: int | None = None,
+               status: str | None = None) -> list[sqlite3.Row]:
+    """查成稿记录。
+
+    kind: resource / nurture / None(全部)。★ 资源稿页面必须传 'resource'，
+          否则养号稿(负数 article_id)会混进选题列表最前面。
+    account_id: None = 不限账号(全部账号的稿子都能看到)。
+    """
+    sql = "SELECT * FROM rewrite_tasks"
+    where, args = [], []
+    if article_id:
+        where.append("article_id=?")
+        args.append(article_id)
+    if kind:
+        where.append("COALESCE(kind,'resource')=?")
+        args.append(kind)
+    if account_id is not None:
+        where.append("COALESCE(account_id,0)=?")
+        args.append(int(account_id))
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    if article_id:
+        sql += " ORDER BY variant_no"
+    else:
+        sql += " ORDER BY article_id DESC, variant_no ASC LIMIT ?"
+        args.append(limit)
+    with closing(connect()) as c:
+        return list(c.execute(sql, args))
+
+
+def get_task(article_id: int, variant_no: int) -> sqlite3.Row | None:
+    with closing(connect()) as c:
+        return c.execute(
+            "SELECT * FROM rewrite_tasks WHERE article_id=? AND variant_no=?",
+            (article_id, variant_no)).fetchone()
+
+
+def task_by_html_path(html_path) -> sqlite3.Row | None:
+    """按 HTML 路径取完整任务行(带 my_links / article_id, 投放前审计要用)。
+
+    ★ 路径存的是绝对路径, 但调用方可能给相对路径或不同盘符/分隔符,
+      所以再按文件名兜底匹配。入参既可能是 Path 也可能是 str。
+    ★ 为什么需要完整行: `my_links_of()` 要读 my_links 列才能审链接;
+      只有 (id, draft_media_id) 的话, 它拿不到白名单, 审计会被整个跳过。
+    """
+    name = str(html_path).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    with closing(connect()) as c:
+        row = c.execute("SELECT * FROM rewrite_tasks WHERE html_path=? "
+                        "ORDER BY id DESC LIMIT 1", (str(html_path),)).fetchone()
+        if row is None:
+            row = c.execute("SELECT * FROM rewrite_tasks WHERE html_path LIKE ? "
+                            "ORDER BY id DESC LIMIT 1", (f"%{name}",)).fetchone()
+    return row
+
+
+def pick(article_id: int, variant_no: int, account_id: int | None = None) -> None:
+    """选定某一版(同一**账号**下同篇其他版本自动取消选定)。
+
+    ★ 同资源多号分发时, `picked` 必须按号隔离: 号A 选 v1、号B 选 v4，
+      如果全局取消, 后选的会把先选的清掉, 下次不带 --variant 投递就换了版本。
+      account_id=None 保留老的全局语义(人工 CLI 指定版本时用)。
+    """
+    with closing(connect()) as c:
+        if account_id is None:
+            c.execute("UPDATE rewrite_tasks SET picked=0 WHERE article_id=?", (article_id,))
+            c.execute("UPDATE rewrite_tasks SET picked=1 WHERE article_id=? AND variant_no=?",
+                      (article_id, variant_no))
+        else:
+            acct = int(account_id)
+            c.execute("UPDATE rewrite_tasks SET picked=0 WHERE article_id=? "
+                      "AND COALESCE(account_id,0)=?", (article_id, acct))
+            c.execute("UPDATE rewrite_tasks SET picked=1 WHERE article_id=? "
+                      "AND variant_no=? AND COALESCE(account_id,0)=?",
+                      (article_id, variant_no, acct))
+        c.commit()
+
+
+def parse_pushed(raw: str) -> dict[int, str]:
+    """把 `pushed_accounts` 解析成 {号id: 草稿id}。
+
+    *** 这里历史上出现过两种写法, 库里现在两种都还有 ***
+        裸 id:      "1" / "1,2"
+        带草稿 id:  "1:100000051,2:100000847"
+    带草稿 id 是更早的写法(多号矩阵下每号各有一个草稿 id), 后来的 CLI / Web
+    只写了裸 id。**两种都必须认** —— 只认裸 id 的读取器会把 "1:100000051"
+    整条丢掉, 那两条历史记录的"已投过"事实就等于不存在, 防重复直接失效。
+    (实测: `SELECT DISTINCT pushed_accounts` 六个非空值里就有两条是带冒号的。)
+
+    冒号右边拿不到时记空串, 不要编一个 id 出来。
+    """
+    out: dict[int, str] = {}
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, m = part.partition(":")
+        try:
+            out[int(a)] = m.strip()
+        except ValueError:
+            continue
+    return out
+
+
+def pushed_ids(raw: str) -> set[int]:
+    """只要"投过哪些号", 不要草稿 id。"""
+    return set(parse_pushed(raw))
+
+
+def format_pushed(d: dict[int, str]) -> str:
+    """把 {号id: 草稿id} 写回存储格式。统一口径, 别让调用点各拼各的。"""
+    return ",".join(f"{k}:{v}" if v else str(k) for k, v in sorted(d.items()))
+
+
+def mark_pushed(task_id: int, account_id: int, media_id: str,
+                html_path: str = "") -> str:
+    """登记"这一版已经投到某个号", 返回写进去的 pushed_accounts 原文。
+
+    ★ 为什么必须收敛成一个函数: 这个字段原先有 **三处**各自拼字符串
+      (`main.cmd_push`、`server/routers/tasks._push_one`、`mpscan`), 结果库里
+      同时躺着 `"1"`(裸 id) 和 `"1:100000051"`(带草稿 id) 两种写法,
+      而读取端只认其中一种 ⇒ 另一类记录对防重复完全隐形。
+      拼接逻辑只留一份, 这类不一致就不可能再出现。
+
+    幂等: 同一个号重复登记只更新草稿 id, 不会写两遍。
+    """
+    with session() as c:
+        row = c.execute("SELECT pushed_accounts FROM rewrite_tasks WHERE id=?",
+                        (int(task_id),)).fetchone()
+        got = parse_pushed(row[0] if row else "")
+        got[int(account_id)] = (media_id or "").strip()
+        raw = format_pushed(got)
+        c.execute(
+            "UPDATE rewrite_tasks SET pushed_accounts=?, "
+            "draft_media_id=COALESCE(NULLIF(?,''), draft_media_id), "
+            "status='drafted', error='', account_id=? WHERE id=?",
+            (raw, (media_id or "").strip(), int(account_id), int(task_id)))
+        c.commit()
+    return raw
+
+
+def my_links_of(row) -> list[str] | None:
+    """从任务行取我方网盘链接白名单(投放前审计用)。
+
+    三级兜底, 因为"白名单为空"和"不知道白名单"是两件事:
+      1. 行里记了 my_links        → 用它(新数据都有);
+      2. 没记但能拿到 article_id  → 回 redian 按文章取 my_pan_urls;
+         ★ 旧实现到这里直接返回 None, 调用方于是**跳过整个审计**——
+           等于历史稿的链接归属完全没人管。补上回源查询, 旧数据也能审。
+      3. 都拿不到                 → None(调用方跳过, 而不是把空列表当"一个都没有"
+         去误杀所有投放)。
+    """
+    try:
+        raw = row["my_links"] if "my_links" in row.keys() else ""
+    except Exception:  # noqa: BLE001
+        raw = ""
+    vals = [x.strip() for x in (raw or "").split("\n") if x.strip()]
+    if vals:
+        return vals
+    try:
+        aid = int(row["article_id"])
+    except Exception:  # noqa: BLE001
+        return None
+    if aid <= 0:                       # 养号稿(article_id 为负)本来就没有链接
+        return None
+    try:
+        from sources.redian_source import my_pan_links
+
+        got = my_pan_links(aid)
+    except Exception:  # noqa: BLE001
+        return None
+    return got or None
+
+
+def next_variant_no(article_id: int) -> int:
+    with closing(connect()) as c:
+        r = c.execute("SELECT MAX(variant_no) FROM rewrite_tasks WHERE article_id=?",
+                      (article_id,)).fetchone()
+    return int(r[0] or 0) + 1
+
+
+def stats() -> dict:
+    with closing(connect()) as c:
+        rows = list(c.execute(
+            "SELECT status, picked, COALESCE(tokens,0), COALESCE(kind,'resource') FROM rewrite_tasks"))
+    return {
+        "tokens": sum(r[2] for r in rows),
+        "total": len(rows),
+        "rewritten": sum(1 for r in rows if r[0] == "rewritten"),
+        "drafted": sum(1 for r in rows if r[0] == "drafted"),
+        "failed": sum(1 for r in rows if r[0] == "failed"),
+        "picked": sum(1 for r in rows if r[1]),
+        # 养号稿单独计数: 它不占资源稿配额, 混在一起看会误判"今天发了多少资源"
+        "nurture": sum(1 for r in rows if r[3] == "nurture"),
+        "nurture_drafted": sum(1 for r in rows if r[3] == "nurture" and r[0] == "drafted"),
+    }
+
+
+# ---------------------------------------------------------------- 养号稿
+def last_nurture_at(account_id: int | None = None) -> float:
+    """最近一次养号稿出稿时间(0 = 从没出过)。
+
+    ★ 必须按号查：两个号的养号节奏是各自独立的。A 号昨天出了，B 号今天该出；
+      如果共用一条"上次时间"，B 号就要白等 3 天。
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        r = c.execute(
+            "SELECT MAX(COALESCE(updated_at, created_at, 0)) FROM rewrite_tasks "
+            "WHERE kind='nurture' AND status IN ('rewritten','drafted')" + cond, args).fetchone()
+    return float(r[0] or 0) if r else 0.0
+
+
+def next_nurture_id() -> int:
+    """养号稿没有 redian article_id, 用**负数**当主键。
+
+    负数不会和 redian 的正数 id 撞, UNIQUE(article_id, variant_no) 照旧生效,
+    UI 上一眼就能看出是养号稿(-1 就是第 1 篇)。
+    """
+    with closing(connect()) as c:
+        r = c.execute("SELECT MIN(article_id) FROM rewrite_tasks WHERE kind='nurture'").fetchone()
+    m = r[0] if r else None
+    return -1 if m is None else min(-1, int(m) - 1)
+
+
+def nurture_tasks(limit: int = 30, account_id: int | None = None) -> list[sqlite3.Row]:
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return list(c.execute(
+            "SELECT * FROM rewrite_tasks WHERE kind='nurture'" + cond +
+            " ORDER BY article_id DESC, variant_no ASC LIMIT ?", (*args, limit)))
+
+
+def set_task_account(task_id: int, account_id: int) -> None:
+    with closing(connect()) as c:
+        c.execute("UPDATE rewrite_tasks SET account_id=?, updated_at=? WHERE id=?",
+                  (int(account_id), time.time(), int(task_id)))
+        c.commit()
+
+
+def account_stats(account_id: int) -> dict:
+    """单个账号的产出概览(账号切换时顶栏显示)。"""
+    with closing(connect()) as c:
+        rows = list(c.execute(
+            "SELECT status, COALESCE(kind,'resource') FROM rewrite_tasks WHERE account_id=?",
+            (int(account_id),)))
+    return {
+        "rewritten": sum(1 for r in rows if r[0] == "rewritten"),
+        "drafted": sum(1 for r in rows if r[0] == "drafted"),
+        "nurture": sum(1 for r in rows if r[1] == "nurture"),
+    }
+
+
+# ---------------------------------------------------------------- 决策审计
+def today_start() -> float:
+    """今天 0 点的时间戳(本地时区)。
+
+    ★ 不能用 time.time() - 86400 之类近似 —— 配额是"每天几篇",
+      24 小时滚动窗口会在临界点多放一批出去。
+    """
+    now = time.localtime()
+    return time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def drafted_today(account_id: int | None = None) -> int:
+    """今天已经投进草稿箱的篇数(按 article_id 去重)。仅用于展示。"""
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        r = c.execute(
+            "SELECT COUNT(DISTINCT article_id) FROM rewrite_tasks "
+            "WHERE status='drafted' AND COALESCE(updated_at,0) >= ?" + cond,
+            (today_start(), *args)).fetchone()
+    return int(r[0] or 0)
+
+
+def advanced_today(account_id: int | None = None) -> int:
+    """今天已推进的篇数(**洗稿出稿或投草稿都算**) —— 这才是每日配额的消耗量。
+
+    ★ 配额如果只统计 status='drafted', 在"不自动投草稿"的默认模式下永远不消耗,
+      调度每小时一轮就会每轮再产 3 篇, 一天下来几十篇, 配额形同虚设。
+
+    account_id: None = 全局累计; 给值 = 这个号今天推进了几篇。
+                多账号下配额本来就该**每个号各自算**(3 篇/天/号)，
+                一个号被配额卡住不该连累另一个号。
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        r = c.execute(
+            "SELECT COUNT(DISTINCT article_id) FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted') AND COALESCE(updated_at,0) >= ?" + cond,
+            (today_start(), *args)).fetchone()
+    return int(r[0] or 0)
+
+
+def today_titles(account_id: int | None = None) -> list[str]:
+    """今天已推进(出稿/投草稿)的源标题 —— 供类目多样性约束"记住今天发过什么"。
+
+    ★ 为什么需要它: 类目多样性如果只看**本批候选**, 那约束就是个摆设 ——
+      调度每小时跑一轮, 每轮各自看到"本批没有重复类目", 一天下来照样全是招聘公告。
+      必须把今天已经发出去的类目也占上坑位。
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return [r[0] for r in c.execute(
+            "SELECT DISTINCT src_title FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted') AND COALESCE(updated_at,0) >= ?"
+            " AND TRIM(COALESCE(src_title,''))<>''" + cond,
+            (today_start(), *args)) if r[0]]
+
+
+def own_titles(limit: int = 300, account_id: int | None = None) -> list[str]:
+    """已出过稿的源标题(用于"账号匹配"因子 —— 判断类目垂直度)。"""
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return [r[0] for r in c.execute(
+            "SELECT DISTINCT src_title FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted') AND TRIM(COALESCE(src_title,''))<>''"
+            + cond + " ORDER BY id DESC LIMIT ?", (*args, limit)) if r[0]]
+
+
+def history_articles(days: int, account_id: int | None = None) -> list[tuple[int, str, float]]:
+    """冷却期内出过稿的 (article_id, src_title, updated_at) —— 供同资源冷却判断。"""
+    cut = time.time() - days * 86400
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        return [(int(r[0]), r[1] or "", float(r[2] or 0)) for r in c.execute(
+            "SELECT article_id, src_title, updated_at FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted') AND COALESCE(updated_at,0) >= ?"
+            + cond, (cut, *args))]
+
+
+def save_decision(d: dict) -> int:
+    with closing(connect()) as c:
+        cur = c.execute(
+            "INSERT INTO decisions (article_id, account_id, title, res_key, score, action, factors,"
+            " reasons, blocks, variants, style, theme, acted, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (d.get("article_id", 0), int(d.get("account_id", 0) or 0), d.get("title", ""),
+             d.get("res_key", ""),
+             float(d.get("score", 0)), d.get("action", ""), d.get("factors", ""),
+             d.get("reasons", ""), d.get("blocks", ""), int(d.get("variants", 0)),
+             d.get("style", ""), d.get("theme", ""), 1 if d.get("acted") else 0, time.time()))
+        c.commit()
+        return int(cur.lastrowid)
+
+
+def mark_decision(decision_id: int, acted: bool = True) -> None:
+    with closing(connect()) as c:
+        c.execute("UPDATE decisions SET acted=? WHERE id=?", (1 if acted else 0, decision_id))
+        c.commit()
+
+
+def recent_decisions(limit: int = 100, since_hours: int = 0,
+                     account_id: int | None = None) -> list[sqlite3.Row]:
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        if since_hours:
+            cut = time.time() - since_hours * 3600
+            return list(c.execute(
+                "SELECT * FROM decisions WHERE created_at >= ?" + cond +
+                " ORDER BY id DESC LIMIT ?", (cut, *args, limit)))
+        return list(c.execute("SELECT * FROM decisions WHERE 1=1" + cond +
+                              " ORDER BY id DESC LIMIT ?", (*args, limit)))
+
+
+def latest_decision_map(account_id: int | None = None,
+                        limit: int = 5000) -> dict[int, sqlite3.Row]:
+    """每个 article_id 的**最新一条**决策，供 record() 判断"这轮结论变没变"。
+
+    ★ 为什么要它: evaluate 每小时给整池(约 260 条)各写一行, 一天 6 千行、
+      30 天约 200MB。绝大多数候选的结论(hold/skip)一天都不变, 重复写没有信息量。
+      只记"变了的"和 publish, 审计能力不降, 体量降一个数量级。
+    limit: 最多回看多少行。超出时个别文章会被当成"没有历史"再记一次, 不影响正确性。
+    """
+    cond, args = _acct_clause(account_id)
+    with closing(connect()) as c:
+        rows = c.execute(
+            "SELECT * FROM decisions WHERE 1=1" + cond + " ORDER BY id DESC LIMIT ?",
+            (*args, int(limit)))
+        out: dict[int, sqlite3.Row] = {}
+        for r in rows:
+            out.setdefault(int(r["article_id"]), r)
+        return out
+
+
+def decision_summary(since_hours: int = 24, account_id: int | None = None) -> dict:
+    rows = recent_decisions(limit=2000, since_hours=since_hours, account_id=account_id)
+    out = {"total": len(rows), "publish": 0, "hold": 0, "skip": 0, "acted": 0}
+    for r in rows:
+        a = r["action"] or ""
+        if a in out:
+            out[a] += 1
+        out["acted"] += 1 if r["acted"] else 0
+    return out
+
+
+def prune_decisions(days: int = 30) -> int:
+    """清掉过老的决策流水。
+
+    每轮 evaluate 会给整池(60 条)各写一行, 小时级 cron 一天就是上千行;
+    不设保留期, 这张只写不读的审计表会无限膨胀。
+    """
+    cut = time.time() - days * 86400
+    with closing(connect()) as c:
+        n = int(c.execute("DELETE FROM decisions WHERE created_at < ?", (cut,)).rowcount)
+        # ★ closing() 只负责关连接, **不会提交事务** —— 不显式 commit, DELETE 会被
+        #   静默回滚(实测 rowcount 报 118, 表里一行没少)。
+        c.commit()
+        return n

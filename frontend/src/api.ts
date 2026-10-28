@@ -1,0 +1,214 @@
+import type {
+  AccountsResponse,
+  Candidate,
+  CheckResult,
+  ConfigResponse,
+  DecideApplyPayload,
+  DecisionsResponse,
+  Job,
+  JobsResponse,
+  NurturePayload,
+  NurtureResponse,
+  OutboundIp,
+  ProbeResponse,
+  Quota,
+  SourceHealth,
+  RewritePayload,
+  Stats,
+  TasksResponse,
+} from "./types";
+
+const TOKEN_KEY = "gzh_api_token";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+export function setToken(t: string): void {
+  if (t) localStorage.setItem(TOKEN_KEY, t);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  let res: Response;
+  try {
+    res = await fetch(`/api${path}`, { ...init, headers: { ...headers, ...(init?.headers || {}) } });
+  } catch {
+    throw new ApiError(0, "连不上后端服务：请确认 python -m server.main 还在跑");
+  }
+
+  if (!res.ok) {
+    let detail = `请求失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail ?? data);
+    } catch {
+      /* 非 JSON 响应, 保留默认文案 */
+    }
+    if (res.status === 401) detail = "未授权：请在「设置」页填写 API_TOKEN";
+    throw new ApiError(res.status, detail);
+  }
+  return (await res.json()) as T;
+}
+
+const q = (o: Record<string, string | number | boolean>) =>
+  new URLSearchParams(
+    Object.entries(o).map(([k, v]) => [k, String(v)]),
+  ).toString();
+
+export const api = {
+  health: () => request<{ ok: boolean; version: string; frontend_built: boolean; auth_required: boolean }>("/health"),
+  stats: (accountId?: number | null) =>
+    request<Stats>(
+      `/stats${accountId !== undefined && accountId !== null ? `?${q({ account_id: accountId })}` : ""}`,
+    ),
+  config: (accountId?: number | null) =>
+    request<ConfigResponse>(
+      `/config${accountId !== undefined && accountId !== null ? `?${q({ account_id: accountId })}` : ""}`,
+    ),
+  quota: (accountId?: number | null) =>
+    request<Quota>(
+      `/quota${accountId !== undefined && accountId !== null ? `?${q({ account_id: accountId })}` : ""}`,
+    ),
+  check: () => request<CheckResult>("/check", { method: "POST" }),
+  outboundIp: () => request<OutboundIp>("/wx/outbound-ip"),
+  probeAccounts: (deep = true) => request<ProbeResponse>(`/accounts/probe?deep=${deep ? 1 : 0}`),
+  sourceHealth: (days = 7) => request<SourceHealth>(`/source/health?days=${days}`),
+
+  candidates: (p: { days: number; keyword?: string; only_swapped?: boolean; limit?: number }) =>
+    request<{ items: Candidate[]; total: number; excluded: number }>(`/candidates?${q({
+      days: p.days,
+      keyword: p.keyword || "",
+      only_swapped: p.only_swapped ?? true,
+      limit: p.limit ?? 40,
+    })}`),
+
+  rewrite: (body: RewritePayload) =>
+    request<{ job_id: string; state: string }>("/rewrite", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  decisions: (days: number, pool = 0, accountId?: number | null) =>
+    request<DecisionsResponse>(
+      `/decisions?${q({
+        days,
+        pool,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      })}`,
+    ),
+
+  decideApply: (body: DecideApplyPayload) =>
+    request<{ job_id: string; state: string }>("/decisions/apply", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  decisionsHistory: (hours = 24, limit = 40) =>
+    request<{ items: unknown[]; summary: Record<string, number> }>(
+      `/decisions/history?${q({ hours, limit })}`,
+    ),
+
+  tasks: (limit = 300, kind = "resource", accountId?: number | null) =>
+    request<TasksResponse>(
+      `/tasks?${q({
+        limit,
+        kind,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      })}`,
+    ),
+
+  pick: (aid: number, variant: number) =>
+    request<{ ok: boolean }>(`/tasks/${aid}/pick`, {
+      method: "POST",
+      body: JSON.stringify({ variant }),
+    }),
+
+  push: (aid: number, variant: number, accountId?: number | null) =>
+    request<{
+      ok: boolean;
+      media_id: string;
+      verified: boolean;
+      message: string;
+      account_id: number;
+      account_name: string;
+    }>(`/tasks/${aid}/push`, {
+      method: "POST",
+      body: JSON.stringify({
+        variant,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      }),
+    }),
+
+  pushAll: (onlySafe = true, accountId?: number | null) =>
+    request<{ job_id: string; total: number }>("/tasks/push-all", {
+      method: "POST",
+      body: JSON.stringify({
+        only_safe: onlySafe,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      }),
+    }),
+
+  remove: (aid: number) => request<{ ok: boolean; deleted: number }>(`/tasks/${aid}`, { method: "DELETE" }),
+
+  rescan: (limit = 300) => request<Record<string, number>>(`/tasks/rescan?${q({ limit })}`, { method: "POST" }),
+
+  /* ------------------------------------------------------------ 多账号 */
+  accounts: () => request<AccountsResponse>("/accounts"),
+
+  addAccount: (body: {
+    name: string;
+    appid: string;
+    appsecret: string;
+    author: string;
+    note: string;
+    enabled: boolean;
+  }) => request<{ ok: boolean; id: number }>("/accounts", { method: "POST", body: JSON.stringify(body) }),
+
+  updateAccount: (
+    aid: number,
+    body: Partial<{
+      name: string;
+      appid: string;
+      appsecret: string;
+      author: string;
+      note: string;
+      enabled: boolean;
+    }>,
+  ) => request<{ ok: boolean }>(`/accounts/${aid}`, { method: "POST", body: JSON.stringify(body) }),
+
+  deleteAccount: (aid: number) => request<{ ok: boolean }>(`/accounts/${aid}`, { method: "DELETE" }),
+
+  setDefaultAccount: (aid: number) =>
+    request<{ ok: boolean; default_id: number }>(`/accounts/${aid}/default`, { method: "POST" }),
+
+  /* ------------------------------------------------------------ 养号稿 */
+  nurture: (limit = 12, accountId?: number | null) =>
+    request<NurtureResponse>(
+      `/nurture?${q({
+        limit,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      })}`,
+    ),
+
+  nurtureCreate: (body: NurturePayload) =>
+    request<{ job_id: string; total: number }>("/nurture", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  jobs: (limit = 10) => request<JobsResponse>(`/jobs?${q({ limit })}`),
+  job: (id: string) => request<Job>(`/jobs/${id}?log_tail=120`),
+};

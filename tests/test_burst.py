@@ -1,0 +1,132 @@
+"""爆款加急: 判定阈值、提醒去重、tick 流程。"""
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config.settings import settings  # noqa: E402
+from pipeline import burst  # noqa: E402
+from sources.redian_source import Candidate  # noqa: E402
+
+
+def _cd(read: int = 0, peer: int = 0, age_days: float | None = None) -> Candidate:
+    pub = ""
+    if age_days is not None:
+        pub = (datetime.now() - timedelta(days=age_days)).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return Candidate(article_id=42, title="刺绣打字机入口", url="", author="",
+                     content="", publish_at=pub, pan_urls=[], my_pan_urls=[],
+                     read_num=read, peer_read=peer)
+
+
+def test_detect_thresholds(monkeypatch):
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    assert burst.detect(_cd(read=500)) is None
+    assert burst.detect(_cd(read=1000)).level == "burst"
+    assert burst.detect(_cd(peer=2500)).level == "strong"
+
+
+def test_detect_rejects_old_high_read(monkeypatch):
+    """高阅读但发布太久 = 历史数据, 不算当下爆款。"""
+    monkeypatch.setattr(settings, "burst_max_age_days", 3)
+    assert burst.detect(_cd(read=2000, age_days=5)) is None
+
+
+def test_detect_accepts_recent_high_read(monkeypatch):
+    monkeypatch.setattr(settings, "burst_max_age_days", 3)
+    sig = burst.detect(_cd(read=2000, age_days=1))
+    assert sig is not None
+    assert sig.age_days is not None
+    assert "发布" in sig.reason
+
+
+def test_daily_limit_strong_extra(monkeypatch):
+    monkeypatch.setattr(settings, "burst_daily_cap", 2)
+    monkeypatch.setattr(settings, "burst_strong_extra", 2)
+    assert burst._daily_limit("burst") == 2
+    assert burst._daily_limit("strong") == 4
+
+
+class _Resp:
+    def __init__(self, js):
+        self.status_code = 200
+        self._js = js
+        self.text = ""
+
+    def json(self):
+        return self._js
+
+
+def test_post_webhook_checks_feishu_code(monkeypatch):
+    """飞书失败时也返回 HTTP 200, 必须看 body.code。"""
+    monkeypatch.setattr(settings, "burst_alert_webhook", "http://example.invalid/hook")
+    monkeypatch.setattr(settings, "burst_alert_kind", "feishu")
+    monkeypatch.setattr(burst.requests, "post",
+                        lambda *a, **k: _Resp({"code": 19024, "msg": "bad"}))
+    assert burst._post_webhook("爆款") is False
+    monkeypatch.setattr(burst.requests, "post",
+                        lambda *a, **k: _Resp({"code": 0, "msg": "success"}))
+    assert burst._post_webhook("爆款") is True
+
+
+def test_generate_skips_read_only_account(monkeypatch):
+    """只读号不要先生成再投放失败。"""
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 2)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (False, "只能读后台"))
+    sig = burst.detect(_cd(read=1500))
+    msg = burst.generate(sig, account_id=1)
+    assert "只读" in msg
+
+
+def test_send_test_without_webhook(monkeypatch):
+    monkeypatch.setattr(settings, "burst_alert_webhook", "")
+    assert burst.send_test() is False
+
+
+def test_alert_writes_jsonl_and_dedups(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_alert_webhook", "")
+    burst.clear_state()
+    sig = burst.detect(_cd(read=1200))
+    assert sig is not None
+    burst.alert(sig, kind="found", message="草稿已出 3 版")
+    burst.alert(sig, kind="found", message="重复")
+    p = tmp_path / "burst_alerts.jsonl"
+    lines = [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert len(lines) == 1
+    assert lines[0]["article_id"] == 42
+    assert "刺绣打字机" in lines[0]["title"]
+
+
+def test_tick_alert_only_when_auto_gen_off(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", False)
+    monkeypatch.setattr(settings, "burst_enabled", True)
+    burst.clear_state()
+    sig = burst.detect(_cd(read=1500))
+    seen: list[tuple] = []
+    monkeypatch.setattr(burst, "scan", lambda **k: [sig])
+    monkeypatch.setattr(burst, "generate", lambda *a, **k: "不应调用")
+    monkeypatch.setattr(burst, "alert", lambda s, kind="found", message="": seen.append((s.article_id, kind)))
+    out = burst.tick(account_id=1)
+    assert seen == [(42, "found")]
+    assert out and "仅提醒" in out[0]
+
+
+def test_tick_generates_and_alerts(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_enabled", True)
+    burst.clear_state()
+    sig = burst.detect(_cd(read=1500))
+    seen: list[tuple] = []
+    monkeypatch.setattr(burst, "scan", lambda **k: [sig])
+    monkeypatch.setattr(burst, "generate", lambda *a, **k: "草稿已出 3 版; 已自动选定 v1")
+    monkeypatch.setattr(burst, "alert", lambda s, kind="found", message="": seen.append((kind, message)))
+    out = burst.tick(account_id=1)
+    assert seen and seen[0][0] == "draft"
+    assert "草稿已出" in out[0]

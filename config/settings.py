@@ -1,0 +1,401 @@
+"""全局配置
+
+优先级: 环境变量 > .env > 代码默认值。
+红点(redian)项目的 .env 会被自动探测, 用于复用其 DEEPSEEK_API_KEY / 网盘凭证。
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv(path: Path) -> dict[str, str]:
+    """极简 .env 解析(不依赖第三方解析器的转义差异)。"""
+    data: dict[str, str] = {}
+    if not path.exists():
+        return data
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        data[k.strip()] = v.strip().strip('"').strip("'")
+    return data
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# redian 项目(数据源, 只读)
+REDIAN_ROOT = Path(os.getenv("REDIAN_ROOT", r"D:\code\redian"))
+REDIAN_DB = Path(os.getenv("REDIAN_DB", str(REDIAN_ROOT / "data" / "platform.db")))
+
+_local_env = _load_dotenv(ROOT / ".env")
+_redian_env = _load_dotenv(REDIAN_ROOT / ".env")
+
+
+def _get(key: str, default: str = "") -> str:
+    """环境变量 > 本项目 .env > redian .env > 默认值"""
+    return os.getenv(key) or _local_env.get(key) or _redian_env.get(key) or default
+
+
+@dataclass
+class Settings:
+    # ---- 数据源 ----
+    redian_db: str = field(default_factory=lambda: str(REDIAN_DB))
+    redian_user_id: int = field(default_factory=lambda: int(_get("REDIAN_USER_ID", "1")))
+
+    # ---- LLM(洗稿) ----
+    llm_provider: str = field(default_factory=lambda: _get("LLM_PROVIDER", "deepseek"))
+    llm_api_key: str = field(default_factory=lambda: _get("DEEPSEEK_API_KEY", ""))
+    llm_base_url: str = field(default_factory=lambda: _get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"))
+    llm_model: str = field(default_factory=lambda: _get("DEEPSEEK_MODEL", "deepseek-chat"))
+    llm_temperature: float = field(default_factory=lambda: float(_get("LLM_TEMPERATURE", "0.8")))
+    llm_timeout: int = field(default_factory=lambda: int(_get("LLM_TIMEOUT", "180")))
+
+    # ---- 抓取 ----
+    fetch_timeout: int = field(default_factory=lambda: int(_get("FETCH_TIMEOUT", "20")))
+    fetch_proxy: str = field(default_factory=lambda: _get("FETCH_PROXY", ""))
+    # 注: 早期规划过"微信读书兜底抓全文", 也留过一个 WEREAD_ENABLED 开关,
+    #     但**从未实现** —— 项目里没有任何一处调用微信读书接口。
+    #     为了避免 .env 里写着 WEREAD_ENABLED=1 让人误以为在消耗读书额度, 该开关已删除。
+    #     当前真实降级路径: 直连失败 → 用 redian 已存的摘要(见 mp_fetcher / runner)。
+
+    # ---- 网盘换链 ----
+    # 已转存链接来源: redian 的 wechat_articles.my_pan_urls
+    # 若为空且开启自动转存, 则调用对应网盘 provider 转存
+    auto_transfer: bool = field(default_factory=lambda: _get("AUTO_TRANSFER", "0") == "1")
+    quark_cookie: str = field(default_factory=lambda: _get("QUARK_COOKIE", ""))
+    baidu_cookie: str = field(default_factory=lambda: _get("BAIDU_COOKIE", ""))
+    xunlei_cookie: str = field(default_factory=lambda: _get("XUNLEI_COOKIE", ""))
+
+    # ---- 公众号草稿箱(只投草稿, 绝不群发) ----
+    wx_appid: str = field(default_factory=lambda: _get("WX_APPID", ""))
+    wx_appsecret: str = field(default_factory=lambda: _get("WX_APPSECRET", ""))
+    wx_author: str = field(default_factory=lambda: _get("WX_AUTHOR", ""))
+    # 安全阀: 只有显式置 1 才允许调用 freepublish, 默认永远为 0
+    wx_allow_freepublish: bool = field(default_factory=lambda: _get("WX_ALLOW_FREEPUBLISH", "0") == "1")
+    wx_source_url: str = field(default_factory=lambda: _get("WX_SOURCE_URL", ""))
+    # 微信 API 的出口方式 —— 用来根治家宽动态 IP 导致的 40164。
+    # ★ 首选 WX_PROXY(正向代理): HTTPS 走 CONNECT 隧道, 中转机只看到你连了
+    #   api.weixin.qq.com, **看不到 AppSecret / access_token 明文**。
+    #   形如 socks5://user:pass@1.2.3.4:1080 或 http://1.2.3.4:8080。留空=本机直连。
+    wx_proxy: str = field(default_factory=lambda: _get("WX_PROXY", ""))
+    # 仅在确实要"反代"时才改这里(如 https://wx-proxy.yourdomain.com)。
+    # ⚠️ 反代会解密再转发, 中转机能看到全部请求内容 —— 只有你自己完全掌控
+    #    那台机器时才用, 第三方中转一律不要填。
+    wx_api_base: str = field(
+        default_factory=lambda: _get("WX_API_BASE", "https://api.weixin.qq.com"))
+    # 自研 mp 后台投放层: 加密登录态用的密钥(首次自动生成并追加到 .env, 勿提交 git)
+    mp_enc_key: str = field(default_factory=lambda: _get("MP_ENC_KEY", ""))
+    # mp 会话续期(见 publishers/mp_renew.py)。
+    # ★ 2026-10-27 实盘修正：访问后台只会把**客户端 cookie 的 Expires** 续到
+    #   now+4d，服务端会话并不会因此延长（号 4/5 在第 4 天仍失效）。
+    #   真正能续期的只有两条路：
+    #     ① switchacct（要求登录时勾选“免扫码切换”，permit=1）；
+    #     ② 重新扫码（permit=0 时的唯一办法，主流程会自动弹二维码）。
+    # 下面两项只影响 switch 节奏与提示：
+    #   - check_hours: 有 switch 权限(permit=1)时，距上次登录多久才 switch 一次
+    #   - warn_hours:  CLI 里“已较久未重登”的提示阈值（只提示，不告警）
+    mp_renew_check_hours: float = field(
+        default_factory=lambda: float(_get("MP_RENEW_CHECK_HOURS", "20")))
+    mp_renew_warn_hours: float = field(
+        default_factory=lambda: float(_get("MP_RENEW_WARN_HOURS", "72")))
+    # 看门狗: 距上次“续期成功”超过这个小时数就飞书告警（4h 一跑，30h = 连续漏 7 次）。
+    # 这是“保证自动续期”的兜底 —— 即使某次计划任务静默失败，也会在 4 天窗口耗尽前暴露。
+    mp_renew_stale_hours: float = field(
+        default_factory=lambda: float(_get("MP_RENEW_STALE_HOURS", "30")))
+    # ---- 真实会话寿命 / 主动扫码续期（2026-10-27 实盘修正）----
+    # ★ 实测：号 4/5 在 `last_login_time + 4 天` 失效，期间 keepalive 每 4h 都成功；
+    #   服务端 Set-Cookie 的 Expires 虽然被重签到 now+4d，但**服务端会话并没有
+    #   跟着延长**。所以不能只看“Expires/上次续期成功”，要按登录时间算真实到期。
+    mp_session_days: float = field(
+        default_factory=lambda: float(_get("MP_SESSION_DAYS", "4")))
+    # permit=0 的号没有任何服务端续期接口，只能重新扫码。剩余这么多小时就主动弹码。
+    mp_renew_qr_before_hours: float = field(
+        default_factory=lambda: float(_get("MP_RENEW_QR_BEFORE_HOURS", "24")))
+    # 两次弹码提醒的冷却：每个号 4h 一轮检查，不设冷却会每轮都弹。
+    mp_renew_qr_cooldown_hours: float = field(
+        default_factory=lambda: float(_get("MP_RENEW_QR_COOLDOWN_HOURS", "6")))
+    # 弹码后等待扫码的秒数（计划任务执行上限 20 分钟，留足余量）。
+    mp_renew_qr_timeout: int = field(
+        default_factory=lambda: int(_get("MP_RENEW_QR_TIMEOUT", "180")))
+    # 每轮最多弹几个码：多个号同时到期时逐个弹，太多会超过计划任务 20 分钟上限，
+    # 也会让用户不知道该扫哪张。超出的号下一轮（4h 后）继续。
+    mp_renew_qr_max_per_run: int = field(
+        default_factory=lambda: max(1, int(_get("MP_RENEW_QR_MAX_PER_RUN", "2"))))
+    mp_renew_qr_enabled: bool = field(
+        default_factory=lambda: _get("MP_RENEW_QR_ENABLED", "1") == "1")
+    # 计划任务跑在用户的桌面会话里，直接把二维码图片弹出来最省事。
+    mp_renew_qr_popup: bool = field(
+        default_factory=lambda: _get("MP_RENEW_QR_POPUP", "1") == "1")
+    # 已发表文章阅读数据：cron 每天从 mp 内容分析导入一次，喂给记忆系统。
+    mp_stats_import: bool = field(
+        default_factory=lambda: _get("MP_STATS_IMPORT", "1") == "1")
+    mp_stats_days: int = field(
+        default_factory=lambda: int(_get("MP_STATS_DAYS", "30")))
+
+    # ---- 洗稿 ----
+    # 成稿最少配图数(公众号图文没图体验极差; 原文无图时按实际可用数走)
+    min_images: int = field(default_factory=lambda: int(_get("MIN_IMAGES", "2")))
+    # 同一篇默认出几版供挑选
+    default_variants: int = field(default_factory=lambda: int(_get("DEFAULT_VARIANTS", "3")))
+    # 多版出稿的并发数(1 = 串行, 老行为)。洗稿耗时主要在等 LLM, 3 版并发
+    # 能把单篇 wall clock 从 ~3T 压到 ~T; 模型限流时会由 call_llm 自动退避重试。
+    variant_concurrency: int = field(
+        default_factory=lambda: max(1, min(5, int(_get("VARIANT_CONCURRENCY", "3")))))
+    # 抓取降级后正文少于这个字数 → 视为"没有原文"(提示词禁止编造具体细节)。
+    # ★ 实测坑: mp 抓取失败会降级到 redian 摘要, 摘要也可能为空; 此时仍然走
+    #   expand 提示词, 模型只凭标题就能编出画面/参数/剧情。必须有一个入口下限。
+    min_source_chars: int = field(
+        default_factory=lambda: int(_get("MIN_SOURCE_CHARS", "80")))
+    # 原创度基准(原文)少于这个字数 → 不足以判 safe, 出稿时降级为 review。
+    # ★ 基准是 redian 摘要(常见 100-300 字)时, 12-gram 照搬率天然偏低,
+    #   判 safe 只是"比得少", 不是"抄得少"。自动投放必须卡这一道。
+    orig_basis_min_chars: int = field(
+        default_factory=lambda: int(_get("ORIG_BASIS_MIN_CHARS", "600")))
+
+    # ---- 借封面（cookie 路线传不了本地图，只能借现成的微信 CDN 封面） ----
+    # 顺序: 原文封面 → 正文首图/同资源 → 同类高阅读文章封面 → 本地生成(仅官方 API)
+    cover_borrow: bool = field(
+        default_factory=lambda: _get("COVER_BORROW", "1") == "1")
+    cover_borrow_days: int = field(
+        default_factory=lambda: int(_get("COVER_BORROW_DAYS", "60")))
+    cover_borrow_limit: int = field(
+        default_factory=lambda: int(_get("COVER_BORROW_LIMIT", "4")))
+    # 正文配图：原文 0 图时，从同资源/同类高阅读文章借图（下载→去水印裁边→上传 CDN）。
+    # 关掉就退回"只生成本地速览卡"。
+    body_image_borrow: bool = field(
+        default_factory=lambda: _get("BODY_IMAGE_BORROW", "1") == "1")
+    body_image_borrow_limit: int = field(
+        default_factory=lambda: max(0, int(_get("BODY_IMAGE_BORROW_LIMIT", "2"))))
+    cover_borrow_min_read: int = field(
+        default_factory=lambda: int(_get("COVER_BORROW_MIN_READ", "100")))
+    # 同类/同资源都借不到时，是否退到"同**类目**高阅读文章"的封面。
+    # ★★ 默认关闭：这是**跨题材**借用，实测会把「考研大纲」配上「大学教材里
+    #    性骚扰案例」的截图，和文章完全对不上。需要时再显式打开，并人工复核。
+    cover_borrow_category: bool = field(
+        default_factory=lambda: _get("COVER_BORROW_CATEGORY", "0") == "1")
+    cover_borrow_category_days: int = field(
+        default_factory=lambda: int(_get("COVER_BORROW_CATEGORY_DAYS", "90")))
+
+    # ---- 定时调度 ----
+    auto_interval_min: int = field(default_factory=lambda: int(_get("AUTO_INTERVAL_MIN", "60")))
+    auto_limit: int = field(default_factory=lambda: int(_get("AUTO_LIMIT", "3")))
+    auto_variants: int = field(default_factory=lambda: int(_get("AUTO_VARIANTS", "3")))
+    # 安全阀: 自动投放默认关。设为 1 才会自动投草稿, 且只投原创度 safe 的版本
+    auto_push: bool = field(default_factory=lambda: _get("AUTO_PUSH", "0") == "1")
+    # 自动投放时是否也允许 **review** 版本进草稿箱。
+    # ★ 仍然只建草稿、不群发; review 只是"原创度基准不足/需人工确认",
+    #   不是"不能建草稿"。默认 0 = 只投 safe; 设 1 后 review 也会建草稿,
+    #   提醒/日志里会标注 review, 发布前仍需人工确认。
+    auto_push_review: bool = field(
+        default_factory=lambda: _get("AUTO_PUSH_REVIEW", "0") == "1")
+
+    # ---- 智能决策(agent) ----
+    # 每天最多自动推进几篇(防刷屏)
+    daily_quota: int = field(default_factory=lambda: int(_get("DAILY_QUOTA", "3")))
+    # 推荐池大小: 每次评估多少个候选
+    decide_pool: int = field(default_factory=lambda: int(_get("DECIDE_POOL", "60")))
+    # 同一资源(标题归一后)多少天内不再重复发
+    cooldown_days: int = field(default_factory=lambda: int(_get("COOLDOWN_DAYS", "14")))
+    # 需求信号回看窗口(天)
+    demand_days: int = field(default_factory=lambda: int(_get("DEMAND_DAYS", "14")))
+    # 时效硬上限: 原文发布超过 N 天直接拦截, 不参与发布。
+    # ★ 为什么需要: cron 的 days 窗口按 created_at(入库时间)过滤, 补采会把
+    #   半年前的旧文刷进"近 2 天"; fresh 因子只降分, 高分旧文仍可能过线。
+    #   实测 2026-10-25 #2854 发布 6.2 天仍被生成。
+    # ★ 默认 5 天: 生命周期第 4-5 天约走完 50%, 再往后就是吃尾巴;
+    #   实测 7 天窗口里 5 天上限会拦 39 条 4-6 天旧文, 仍留 125 条干净候选。
+    #   0 = 关闭硬上限。
+    max_age_days: int = field(
+        default_factory=lambda: int(_get("MAX_AGE_DAYS", "5")))
+    # 是否使用闲鱼在售数据作为需求信号。
+    # ★ 本项目产出的是**公众号草稿**, 闲鱼"有人在卖/标价多少"属于变现侧信号。
+    #   设 0 后需求分只用迅雷群 + B站网盘榜; 变现因子里的"闲鱼有人付费"加分
+    #   也会自然消失(没有价格证据)。默认 1 = 保持老行为。
+    demand_xianyu: bool = field(
+        default_factory=lambda: _get("DEMAND_XIANYU", "1").strip().lower()
+        not in ("0", "false", "no", "off"))
+
+    # ---- 跨平台同行参考（抖音/B站/微博/小红书） ----
+    # 只进洗稿 prompt 和标题撞车检查，不直接当可发候选（它们大多没有我方盘链）。
+    # 数据来源与新鲜度见 sources/reference.py 顶部；小红书走
+    # config/reference_sources.py 外部只读源。
+    reference_enabled: bool = field(
+        default_factory=lambda: _get("REFERENCE_ENABLED", "1") == "1")
+    reference_days: int = field(
+        default_factory=lambda: int(_get("REFERENCE_DAYS", "14")))
+    reference_limit: int = field(
+        default_factory=lambda: int(_get("REFERENCE_LIMIT", "12")))
+    reference_platforms: str = field(
+        default_factory=lambda: _get("REFERENCE_PLATFORMS",
+                                     "douyin,bilibili,weibo,xiaohongshu"))
+    # 活跃源没数据时，最多回看多少天的旧数据（会明确标注"数据较旧"）
+    reference_stale_days: int = field(
+        default_factory=lambda: int(_get("REFERENCE_STALE_DAYS", "60")))
+    # 决策阈值: 总分 >= 该值才自动推进, 低于 hold_line 直接丢弃
+    decide_pass: float = field(default_factory=lambda: float(_get("DECIDE_PASS", "62")))
+    decide_hold: float = field(default_factory=lambda: float(_get("DECIDE_HOLD", "45")))
+    # 爆款例外: 候选自己没阅读数, 但同标题/同资源最高阅读 >= 该值 → 允许在
+    # **配额还有剩余**时最多放 proven_max 条, 不降低全局阈值。
+    # 实测「刺绣打字机 1863 / 梦女模拟器 1197 / 恋爱年龄差 956」都被 62 分挡住。
+    decide_proven_read: int = field(
+        default_factory=lambda: int(_get("DECIDE_PROVEN_READ", "500")))
+    decide_proven_max: int = field(
+        default_factory=lambda: int(_get("DECIDE_PROVEN_MAX", "2")))
+
+    # ---- 爆款加急（发现 → 立即出稿 → 提醒；仍然只建草稿） ----
+    # 判定: 本文阅读或同题/同资源最高阅读 >= BURST_READ。
+    # 频率: 调度器在每小时轮询之间，每 BURST_CHECK_MIN 分钟做一次只读扫描。
+    burst_enabled: bool = field(
+        default_factory=lambda: _get("BURST_ENABLED", "1") == "1")
+    burst_read: int = field(
+        default_factory=lambda: int(_get("BURST_READ", "1000")))
+    # 爆款只看"发布多久内"的资源。网盘资源第 4 天已完成约 50% 传播，
+    # 7 天后 60%、14 天 100% —— 太老的"高阅读"是历史数据，不是当下机会。
+    burst_max_age_days: int = field(
+        default_factory=lambda: max(1, int(_get("BURST_MAX_AGE_DAYS", "3"))))
+    burst_check_min: int = field(
+        default_factory=lambda: max(1, int(_get("BURST_CHECK_MIN", "10"))))
+    # 每天最多加急出稿几篇；不占用正常配额，属于"抓流量"的额外名额。
+    # 想严格控制账号节奏就设 0（只提醒不出稿）。
+    burst_daily_cap: int = field(
+        default_factory=lambda: max(0, int(_get("BURST_DAILY_CAP", "2"))))
+    # 强爆款（≥2× BURST_READ）在普通爆款名额之外额外允许几篇/天。
+    # 实测 2026-10-24 两条 2427 阅读的强爆款被 cap=2 挡掉。
+    burst_strong_extra: int = field(
+        default_factory=lambda: max(0, int(_get("BURST_STRONG_EXTRA", "2"))))
+    # 正常配额已满时，是否仍允许爆款加急（默认允许，上限仍是 BURST_DAILY_CAP）
+    burst_over_quota: bool = field(
+        default_factory=lambda: _get("BURST_OVER_QUOTA", "1") == "1")
+    # 发现后是否立即出稿（False = 只提醒，等人工触发）
+    burst_auto_gen: bool = field(
+        default_factory=lambda: _get("BURST_AUTO_GEN", "1") == "1")
+    # 加急出稿后是否直接投草稿箱（只建草稿，不群发）。
+    # ★ 以前 generate 用 push=False, 爆款稿只留在本地, 提醒说"草稿已出"但后台没有。
+    burst_auto_push: bool = field(
+        default_factory=lambda: _get("BURST_AUTO_PUSH", "1") == "1")
+    # 提醒渠道: 空 = 只写 data/burst_alerts.jsonl + 日志；填 URL 则同时 POST
+    burst_alert_webhook: str = field(
+        default_factory=lambda: _get("BURST_ALERT_WEBHOOK", ""))
+    burst_alert_kind: str = field(
+        default_factory=lambda: _get("BURST_ALERT_KIND", "generic"))
+    # 同一轮出稿里同一类目最多几篇。
+    # ★ 踩到的现实: 某天新增候选前 5 条全是「XX省事业单位招聘公告」,
+    #   一天 3 篇全发这类, 账号画像会立刻变成"招聘公告搬运号"。
+    #   设为 1 = 严格不重复; 设为 0 = 不限制(退回旧行为)。
+    decide_max_per_cat: int = field(
+        default_factory=lambda: int(_get("DECIDE_MAX_PER_CAT", "2")))
+    # 同一 4-gram 题材簇每天最多几篇（跨号软上限）。0 = 关闭。
+    # ★ 实测 2026-10-25 一天 14/19 篇都是「演唱会座位模拟器」，类目都归到"其它"，
+    #   类目多样性抓不到这种"同一题材换皮"。
+    decide_max_per_topic: int = field(
+        default_factory=lambda: int(_get("DECIDE_MAX_PER_TOPIC", "6")))
+    # 爆款资源是否豁免题材上限。1(默认)=爆款资源允许每个号都发;
+    # 普通同题材换皮仍受 DECIDE_MAX_PER_TOPIC 限制。
+    decide_topic_burst_exempt: bool = field(
+        default_factory=lambda: _get("DECIDE_TOPIC_BURST_EXEMPT", "1") == "1")
+
+    # ---- 尾声拦截(别吃尾巴) ----
+    # 剩余窗口 = 1 - 生命周期累计比例(见 pipeline/heat.py), ≤5% 就是彻底走完了。
+    # ★ 实测(2026-10-21, 60 条候选): 17 条剩余 ≤5%, 首发 12.8~38.5 天前、已发 2~15 篇,
+    #   它们占了总分前八里的五个位子 —— 系统当时正在**优先吃尾巴**。
+    #   砍掉后还剩 43 条, 配额 6 篇/天完全够, 所以这是纯收益。
+    # ★ 关掉它(=0)会退回"只按分数排"的旧行为, 想复现老结果时用。
+    tail_guard: bool = field(
+        default_factory=lambda: _get("TAIL_GUARD", "1").strip().lower()
+        not in ("0", "false", "no", "off"))
+    tail_remaining: float = field(
+        default_factory=lambda: float(_get("TAIL_REMAINING", "0.05")))
+
+    # ---- 成稿长度目标(扩写模式) ----
+    # 网盘资源号原文普遍只有 100-500 字, 走 expand 创作。
+    # 原先提示词写死"300-600 字", 实测 40 篇成稿真实正文中位仅 **768 字**
+    # (库里的 word_count 是 Markdown 源码长度, 虚高近 2 倍, 别拿它判断长短)。
+    # 这个长度做资源帖偏薄: 完读率和广告曝光都吃亏。
+    # 调到 900-1200 后正文约 1100 字上下。
+    # ★ 别贪长: 实测同一篇扩到 1374 字时原创度从 97 掉到 89(最长连续 34 字, 超 30 就降级),
+    #   因为原文只有一两百字, 写越长越容易沿用它的句子。嫌薄就往上加, 但要看原创度。
+    expand_min_chars: int = field(
+        default_factory=lambda: int(_get("EXPAND_MIN_CHARS", "900")))
+    expand_max_chars: int = field(
+        default_factory=lambda: int(_get("EXPAND_MAX_CHARS", "1200")))
+
+    # ---- 事实骨架法(降照搬) ----
+    # 根因: 原文全文在 prompt 里, 原文越长模型越贴着原句写。
+    # 实测 #2577(原文 644 字) 三版原创度 87/85/83、最长连续 60 字;
+    #      #2534(原文 213 字) 三版全 99。⇒ 对"够长"的原文先抽骨架(数字/日期/文件名/
+    # 提取码) + LLM 压要点, 再把【骨架+要点】给写稿模型, 原句根本不进 prompt。
+    # 设 0 关闭, 退回"原文全文"老路。
+    skeleton_enabled: bool = field(
+        default_factory=lambda: _get("SKELETON_ENABLED", "1") == "1")
+    # 原文达到多少字才启用。太短(百来字)本来就不会照搬, 多一次压缩纯浪费。
+    skeleton_min_chars: int = field(
+        default_factory=lambda: int(_get("SKELETON_MIN_CHARS", "400")))
+
+    # ---- 直接复用 redian 已采集的正文(省掉一次 mp 抓取) ----
+    # 默认关闭: redian 的 content 是摘要 —— 实测 2472 篇里 66% 不足 200 字,
+    # 拿它洗稿信息量不够。但如果你只是想省抓取、或者 mp 抓取被风控, 可以打开:
+    # content 长度达到阈值就直接用, 不再访问 mp.weixin.qq.com。
+    reuse_redian_content: bool = field(
+        default_factory=lambda: _get("REUSE_REDIAN_CONTENT", "0") == "1")
+    reuse_min_chars: int = field(
+        default_factory=lambda: int(_get("REUSE_MIN_CHARS", "600")))
+
+    # ---- 养号稿(纯原创正能量, 不带任何网盘链接) ----
+    # 作用: 一个号只发资源帖, 平台侧画像就是纯营销号。养号稿补"正常创作者"的内容底色。
+    nurture_enabled: bool = field(default_factory=lambda: _get("NURTURE_ENABLED", "1") == "1")
+    nurture_interval_days: int = field(
+        default_factory=lambda: int(_get("NURTURE_INTERVAL_DAYS", "3")))
+    nurture_words: int = field(default_factory=lambda: int(_get("NURTURE_WORDS", "1100")))
+    # 同一养号立意跨账号冷却天数。实测 2026-10-24 号2~号6 五篇养号稿
+    # 全用同一个方向（"把一件很小的事坚持做下去"），标题都是擦灶台/擦桌子。
+    nurture_cross_cooldown_days: int = field(
+        default_factory=lambda: max(0, int(_get("NURTURE_CROSS_COOLDOWN_DAYS", "7"))))
+
+    # ---- 多账号 ----
+    # 默认目标账号 id (0 = 上面的 .env 账号; 1 起是网站/CLI 添加的账号)
+    default_account_id: int = field(default_factory=lambda: int(_get("DEFAULT_ACCOUNT_ID", "0")))
+    # 进度与配额按账号各算:
+    #   1(默认) = 每个号独立 —— A 号发过的资源 B 号还能发, 每日配额也各自 3 篇
+    #   0       = 全局唯一进度 —— 适合"一篇只发一次、多号只是分流出口"的用法
+    per_account_progress: bool = field(
+        default_factory=lambda: _get("PER_ACCOUNT_PROGRESS", "1") == "1")
+    # 同资源冷却是否跨账号: 1(默认)=同一个网盘资源 14 天内只发一次(换号发也是自己抢自己流量)
+    cross_account_cooldown: bool = field(
+        default_factory=lambda: _get("CROSS_ACCOUNT_COOLDOWN", "1") == "1")
+    # 出稿去重是否跨账号: 1(默认)=自己抄自己也算撞车, 哪怕发在不同号
+    cross_account_dedup: bool = field(
+        default_factory=lambda: _get("CROSS_ACCOUNT_DEDUP", "1") == "1")
+
+    # ---- 输出 ----
+    output_dir: str = field(default_factory=lambda: str(ROOT / "outputs"))
+    db_path: str = field(default_factory=lambda: _get("GZH_DB", str(ROOT / "data" / "gzhzdfw.db")))
+
+    # ---- 内容红线(影视/短剧/文档搬运一律不发, 见 pipeline/filters.py) ----
+    block_content: bool = field(
+        default_factory=lambda: _get("BLOCK_CONTENT", "1") == "1")
+    #: 额外要拦的词, 逗号分隔(子串匹配)。改这个不用动代码。
+    block_extra: str = field(default_factory=lambda: _get("BLOCK_EXTRA", ""))
+    #: 额外放行的词, 优先级最高(命中即放)。词表误伤时用这个救单条。
+    block_allow: str = field(default_factory=lambda: _get("BLOCK_ALLOW", ""))
+
+    # ---- Web 服务 ----
+    api_host: str = field(default_factory=lambda: _get("API_HOST", "127.0.0.1"))
+    api_port: int = field(default_factory=lambda: int(_get("API_PORT", "8787")))
+    # 上线开关: 为空 = 本机免登录; 设了值则所有 /api 请求都要带
+    # `Authorization: Bearer <token>`。本机自用留空即可, 部署到公网**必须**设置。
+    api_token: str = field(default_factory=lambda: _get("API_TOKEN", ""))
+    # 允许跨域的来源(逗号分隔)。只在用 Vite dev server 热更新时需要, 生产同源可为空。
+    cors_origins: str = field(default_factory=lambda: _get(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"))
+
+
+settings = Settings()
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 MicroMessenger/7.0.20.1781(0x6700143B) NetType/WIFI "
+    "MiniProgramEnv/Windows WindowsWechat"
+)

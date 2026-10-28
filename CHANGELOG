@@ -1,0 +1,233 @@
+# 变更日志
+
+- [2026-10-28 12:46] FIX: 封面配错根因修复——封面在**出稿时落库 `cover_url`**，CLI/网页/调度/批量投统一复用，不再从成品 HTML 反解首图；移除三种乱配来源：正文首图（关注横幅/二维码）、跨类目借封面（`COVER_BORROW_CATEGORY` 默认 0）、同号草稿箱任意封面（改为按标题生成）。`dispatch._cover_url` 改用可用的 `uploadimg2cdn`（旧 `uploadimg2img` 已 404，导致本地封面全部传不上去才去借错图） (Files: core/db.py, pipeline/runner.py, pipeline/cover_pick.py, pipeline/image_pick.py, pipeline/scheduler.py, pipeline/nurture.py, publishers/dispatch.py, publishers/mp_draft.py, main.py, web/app.py, server/routers/tasks.py, config/settings.py, .env.example, README.md, doc/决策索引-完整版.md, tests/test_dispatch.py, tests/test_cover_pick.py)
+- [2026-10-28 12:46] FIX: 修复号 1（只想安稳睡个觉）5 篇配错封面的草稿并复查生效：100000206 Win11（原为「因设计·而美丽」关注横幅）、100000188 24小时动态壁纸（同横幅）、100000195 高性价比人生指南（原为夸克二维码截图）、100000192 27考研大纲（原为武大教材截图；该篇成稿标题本身已跑偏，建议人工复核）、100000063 手机灰度模式（原为汽水音乐封面） (Runtime: mp 草稿箱)
+- [2026-10-28 12:46] CHORE: 排查确认号 4/5/6（顺心漫笔/顺心鮟鱇/有梦的男孩）写会话已失效（ret=200003），草稿箱列表也读不到；待重新扫码后按同一口径核查并修复其历史封面
+- [2026-10-28 12:46] TEST: 全量 823 passed / 1 skipped
+
+- [2026-10-28 09:08] CHORE: 暂停 permit=0 自动弹码——`.env` 设 `MP_RENEW_QR_ENABLED=0`，计划任务只检测不弹窗；等 5 个号换成 permit=1 cookie 后再改回 1。`.env.example` 同步更正续期说明与新配置项 (Files: .env, .env.example)
+- [2026-10-28 09:08] FEAT: 新增 `mpexport`——导出 mp 登录态（cookie/token/fingerprint）到本地 JSON，支持号续式双向迁移/备份；默认写 outputs/，并明确提示文件等同账号控制权 (Files: main.py, tests/test_cli.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 09:08] DOCS: 明确“复刻号续”的边界——登录/导入/账号管理/switch 自动续期/草稿创建已自研完成；permit=1 cookie 属于数据来源，不是代码能生成的；代理池/群发未做（群发按项目安全阀永远不自动做） (Files: README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 09:08] TEST: 全量 820 passed / 1 skipped
+
+- [2026-10-28 09:03] FEAT: `mpimport --batch <json>` 批量导入多个号——支持数组或 `{名字: cookie}`；`--dry-run` 会真实探测 cookie 并打印 permit/绑定数量（不写库），`--renew` 导入后立即 `switchacct` 验证。用于把 5 个号换成 permit=1 cookie 后一次性接管自动续期 (Files: main.py, doc/mp后台接口备忘.md, README.md)
+- [2026-10-28 09:03] FIX: 实测确认号续没有微信登录，它存的也是 cookie；把号续一个 cookie 单独拿出来 `get_acct_list` 仍返回 `permit=1 + wxa_list=2`，说明 **permit 由 cookie 自带**。因此现有 5 个号要“号续式自动续”，唯一条件是换成 permit=1 的 cookie，permit=0 无法用代码升级 (Files: doc/mp后台接口备忘.md, README.md)
+- [2026-10-28 09:03] CHORE: 号续 9 个在用号按用户要求**不导入**，继续留在号续里用；`mpimport-haoxu --add-all` 仅保留能力，未执行写库
+- [2026-10-28 09:03] TEST: 全量 819 passed / 1 skipped
+
+- [2026-10-27 21:51] FEAT: 新增 `mpimport-haoxu`——只读号续本地库 `%APPDATA%/haoxu/haoxu.db`，按 bizuin/昵称匹配并导入 permit=1 的 cookie/token/fingerprint；`--list/--dry-run/--renew` 可在导入后立即验证 switch 续期。号续 renew-logs 实测 27 次续期全部 `account_switch_permit=1`，其账号均为 1 公众号 + 2 小程序 (Files: publishers/haoxu.py, publishers/mp_store.py, publishers/mp_session.py, publishers/mp_draft.py, main.py, tests/test_haoxu.py, tests/test_mp_draft.py)
+- [2026-10-27 21:51] FIX: permit=0 的根因定位并写入诊断——扫码微信只绑定 1 个账号时，微信确认页不会出现「免扫码切换」，permit 永远为 0；换 10 种 fingerprint 重放 `get_acct_list` 仍为 0，排除指纹/cookie 格式问题。`mpls --probe` 现在会显示可见账号数（公众号/服务号/小程序/商品）并给出可执行解法 (Files: publishers/mp_renew.py, main.py, doc/mp后台接口备忘.md, README.md)
+- [2026-10-27 21:51] CHORE: 实测账号 6 在约 54h 后也进入 ret=200003，说明会话寿命并非严格 4 天；主动扫码/switch 判定按“读到 last_login_time 就用它，读不到就按失效处理”，不依赖固定天数
+- [2026-10-27 21:51] TEST: 新增 4 条号续导入/指纹优先测试 + 命令行登记；全量 818 passed / 1 skipped
+
+- [2026-10-27 20:32] FIX: 更正续期结论——keepalive **不会延长服务端会话**（只重签客户端 cookie 的 Expires）。实测号 4/5 在 `last_login_time + 4 天` 失效，期间每 4h keepalive 全部成功；改为按服务端登录时间算真实剩余天数，keepalive 通但会话将死不再算“续期成功” (Files: publishers/mp_renew.py, publishers/mp_session.py, main.py, config/settings.py, tests/test_mp_renew.py)
+- [2026-10-27 20:32] FEAT: 实现 **permit=0 主动扫码续期**——`mpkeepalive` 在剩余 ≤24h 时 headless 生成二维码 → 弹出桌面 → 飞书/ServerChan 提醒 → 等待扫码(默认180s) → 校验 bizuin → 加密落库；每轮最多 2 个号；新增 `--qr/--no-qr/--qr-timeout/--no-popup` (Files: publishers/mp_renew.py, publishers/mp_session.py, main.py, config/settings.py)
+- [2026-10-27 20:32] FEAT: permit=1 全自动续期路径确认——扫码时勾选「免扫码切换」后每 20h `switchacct` 刷新 `last_login_time`；登录/导入后立即提示 permit 与真实剩余天数，permit=0 时明确提示“每 4 天需扫一次” (Files: main.py, publishers/mp_renew.py, publishers/mp_session.py)
+- [2026-10-27 20:32] DOCS: 重写 `doc/mp后台接口备忘.md` 续期章节与 README 会话时效说明，删掉“cookie 滚动续签可长期免扫码”的错误结论 (Files: doc/mp后台接口备忘.md, doc/投放层接号决策与三条路线.md, README.md)
+- [2026-10-27 20:32] TEST: 新增 6 条续期判定/扫码落库测试；全量 813 passed / 1 skipped
+
+- [2026-10-27 20:12] FEAT: 新增标题工艺 `pipeline/titlecraft.py`——从本号 `read_snapshots` 学标题规律（n<5 不生效），prompt 强制「资源名+动作词+15-30 字」，出稿后做确定性修补；对标/跨平台撞车先剔除资源名再比，避免系统逼模型丢掉最有搜索价值的词。实测最近 300 条成稿含资源名仅 32%、含动作词仅 16% (Files: pipeline/titlecraft.py, pipeline/runner.py, pipeline/benchmark.py, pipeline/reference.py, prompts/rewrite.py, tests/test_titlecraft.py, tests/test_benchmark.py, tests/test_reference.py)
+- [2026-10-27 20:12] FIX: 修复「建稿成功但封面为空」的根因——HTTP 失败退到浏览器时，`create_draft_browser` 不认 `cover_url`，实测草稿 100000163/100000147 因此丢封面；现在两条路线成功后都复查 `cdn_235_1_url`，为空自动回写，再为空才借同号封面 (Files: publishers/mp_draft.py, tests/test_mp_draft.py, doc/mp后台接口备忘.md)
+- [2026-10-27 20:12] FIX: 盘名与链接不一致——换链后按真实域名重写「夸克/百度/迅雷」等标签，同一条链接全篇只留一处（实测出现「迅雷网盘：pan.quark.cn/...」「百度网盘：pan.quark.cn/...」） (Files: pipeline/link_swap.py, pipeline/runner.py, tests/test_links.py)
+- [2026-10-27 20:12] FIX: 本地封面改用**资源名**做主标题 + 英文按单词换行，避免把 `WinDynamicDesktop` / `Tiny11 Builder` 拦腰截断 (Files: core/cover.py, pipeline/runner.py, tests/test_cards.py)
+- [2026-10-27 20:12] FEAT: 新增高阅读复盘工具与报告——渠道结构 89.6% 来自公众号主页；高阅读 Top15 有 14 篇带动作词、0 篇是纯评测式标题；分账号规律（号 6 带【】标签中位 366 vs 13） (Files: tools/analyze_performance.py, doc/高阅读分析-2026-10-27.md, doc/策略-2026-10-26.md, README.md)
+- [2026-10-27 20:12] CHORE: 已修复号A 两篇无封面草稿（100000163/100000147），改用标题生成的 2.35:1 品牌封面；真实验证建稿+封面链路（临时草稿 100000183 回读有封面后已删除）；实跑 #5006/#4936 验证标题校准（生成 `演唱会座位模拟器…附链接【自取】`、`高性价比人生指南PDF…附链接【自取】`，未投草稿）；`mpprobe` 显示顺心漫笔(id=4)/顺心鮟鱇(id=5) 写会话已失效（ret=200003），需扫码重登 (Runtime: mp 草稿箱)
+- [2026-10-27 20:12] TEST: 全量 807 passed / 1 skipped（新增 36 条标题/链接/封面/撞车测试）
+
+- [2026-10-26 21:36] FEAT: 阅读数据每日快照 `read_snapshots` + `stats --trend`（今天累计 - 上次累计 = 每日新增；累计增长最快文章）；`stats --import` 也会标记当天已导入，避免 cron 重复拉接口 (Files: publishers/mp_stats.py, pipeline/memory.py, main.py, tests/test_mp_stats.py)
+- [2026-10-26 21:36] CHORE: 今日快照已落库（5 个号 243 篇）；明天起 `stats --trend` 可看到真实每日新增
+- [2026-10-26 21:36] TEST: 全量 771 passed / 1 skipped
+
+- [2026-10-26 21:02] FEAT: 打通 mp 后台已发表阅读数据 `get_article_list`（秒级、按天对齐），按渠道聚合；新增 `main.py stats`（渠道/账号/类目分析 + `--import` 写入记忆），cron 每天自动导入一次 (`MP_STATS_IMPORT=1`) (Files: publishers/mp_stats.py, main.py, config/settings.py, .env.example, tests/test_mp_stats.py)
+- [2026-10-26 21:02] FEAT: 记忆系统 v1.1——新增 `topic`（资源名）、`res_key`（同一网盘资源）、`acct_*`（账号×题材）特征；决策按**当前账号**优先使用该号历史；小样本按置信度衰减 (Files: pipeline/memory.py, pipeline/decider.py, README.md, doc/记忆系统.md)
+- [2026-10-26 21:02] DOCS: 基于 5 个号真实阅读数据产出 `doc/策略-2026-10-26.md`：订阅消息占比<0.3%，主页/推荐/搜一搜为主；给出账号分工、标题公式、发布节奏 (Files: doc/策略-2026-10-26.md)
+- [2026-10-26 21:02] CHORE: 已导入 251 条本号阅读数据（匹配本项目草稿 9 / 历史文章 242），生成 95 条 own_ 特征；实测 F 游戏题材、A 软件工具/推荐、E 刺绣日更、B 热点测试、D 日更系列为各自强项
+- [2026-10-26 21:02] TEST: 新增 3 条统计/题材测试；全量 771 passed / 1 skipped
+
+- [2026-10-26 20:20] CHORE: 修复计划任务有效期——`gzhzdfw-sampling` 的 2 天采样窗口已在 13:03 结束（NextRunTime 为空），重新设为每小时、有效期 3650 天（下次 21:00）；`gzhzdfw-burst` 从 30 天延长到 3650 天。keepalive 保持每 4h + WakeToRun (Runtime: Windows Task Scheduler)
+- [2026-10-26 20:20] CHORE: 复核 5 个在用号读写均可用；今日每号 3 篇草稿（共 15 篇）已全部有封面/正文图，等待人工发布以产生阅读数据 (Runtime: mp 后台)
+
+- [2026-10-26 20:05] FEAT: 数据记忆系统 v1（`pipeline/memory.py`）——从最近 180 天高阅读资源稿学习类目/资源类型/标题句式，log1p 抗离群、n<5 不生效、带置信度；决策新增第 9 因子「数据记忆」权重 0.08（从 fit/risk 各让 0.04，九项和仍为 1）；洗稿 prompt 注入同类高阅读标题示例；`cron` 每 20h 自动重建；新增 `memory` CLI（摘要/重建/解释/导入本号阅读 CSV），本号数据以 `own_` 特征 0.6/0.4 混合 (Files: pipeline/memory.py, pipeline/decider.py, pipeline/runner.py, main.py, README.md, doc/记忆系统.md, tests/test_memory.py, tests/test_core.py, tests/test_server.py)
+- [2026-10-26 20:05] CHORE: 首次重建：2068 篇样本 / 30 条特征；高阅读模式（软件 62、视频 63、壁纸 53、模板 44）；`memory --explain 4461` 可逐维解释 (Runtime: data/memory.db)
+- [2026-10-26 20:05] TEST: 新增 6 条记忆测试；全量 767 passed / 1 skipped
+
+- [2026-10-26 19:39] FIX: 自动投放增加两道硬闸——`auto_push_review=1` 也只放行 safe/review，**risk（连续照搬）永远不自动投**；`warn`（极限词）也不自动投，留人工改词。此前 `pool=nodup` 会把 risk 一起投出去 (Files: pipeline/scheduler.py, tests/test_push_guard.py)
+- [2026-10-26 19:39] CHORE: 封禁号 C 名下 16 条未投任务标记 failed，避免继续进入选版/报告；今日复盘见 `doc/决策复盘-2026-10-26.md`（0% safe 是短源 110–411 字 <600 基准导致；高分稿被 hold 的主因是每号 3/3 配额已满） (Files: doc/决策复盘-2026-10-26.md)
+- [2026-10-26 19:39] TEST: 新增 2 条 risk/warn 投放闸门测试；全量 760 passed / 1 skipped
+
+- [2026-10-26 18:40] FEAT: 新增 `image-fix` 命令——扫草稿箱，正文无图的补 1 张（同资源/同类借图去水印 → 上传 CDN；借不到用本地速览卡），保留原标题/摘要/封面；带 `--limit/--sleep` 防风控。实测 5 个号共补 10 篇，其余草稿本来就有图 (Files: main.py, pipeline/image_pick.py, README.md, tests/test_cli.py)
+- [2026-10-26 18:40] TEST: 全量 758 passed / 1 skipped
+
+- [2026-10-26 18:14] FEAT: 打通 `uploadimg2cdn`——cookie 路线终于能上传本地图（multipart `upfile`，返回微信 CDN URL），并实测可作为正文图与 `cdn_url0` 封面；新增 `mp_draft.upload_cdn_image` (Files: publishers/mp_draft.py, doc/mp后台接口备忘.md)
+- [2026-10-26 18:14] FEAT: 正文配图链路 `pipeline/image_pick.py`——原文 0 图时从同资源/同类高阅读借 1~2 张，过滤二维码、裁掉底部/边缘水印后上传 CDN；借不到则生成本地速览卡并上传。封面增加 2.35:1 裁切上传与本地生成上传兜底 (Files: pipeline/image_pick.py, pipeline/runner.py, core/cover.py, config/settings.py, .env.example, README.md)
+- [2026-10-26 18:14] CHORE: 实测借图/裁封面/建草稿全链路：借到 2 张正文图、2.35:1 封面、草稿回读图与封面均正常（测试草稿已删）
+- [2026-10-26 18:14] TEST: 新增 7 条图片处理/上传测试；全量 757 passed / 1 skipped
+
+- [2026-10-26 15:20] FEAT: 新增同行排版分析工具 `tools/analyze_layout.py` 与报告 `doc/同行排版分析.md`：15 篇带网盘链接的高阅读资源稿实测——中位 251 字 / 3 图 / 0 个 H2 / 段长 21 字，封面 15/15；本项目 916 字 / 0 图 / 4 个 H2 / 段长 69 字；发布高峰 6–8 点与 10 点前后 (Files: tools/analyze_layout.py, doc/同行排版分析.md, README.md)
+- [2026-10-26 15:20] FEAT: 投放增加封面最终兜底——`dispatch._via_cookie` 在原文/同资源/同类都取不到封面时，借同号草稿箱已有封面（`mp_draft.pick_account_cover` 轮换），保证从此不再产生无封面草稿 (Files: publishers/dispatch.py, publishers/mp_draft.py, tests/test_dispatch.py)
+- [2026-10-26 15:20] FEAT: 洗稿提示词段落目标改为 40-90 字/段、最多 3 句（对齐同行移动端排版，长段强制拆开） (Files: prompts/rewrite.py)
+- [2026-10-26 15:20] TEST: 新增 2 条封面兜底测试；全量 750 passed / 1 skipped
+
+- [2026-10-26 15:00] FEAT: 新增 `cover-fix` 命令与草稿封面回填链路——列表接口翻页查 `img_url`、`sub=edit` 取历史草稿原文、`sub=update` 带封面上传；兜底顺序 成品首图 → 同资源/同类借用 → 同号草稿封面。实测 5 个号 495 篇草稿**全部有封面** (Files: main.py, publishers/mp_draft.py, pipeline/cover_pick.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-26 15:00] FIX: `push-pending` 改用 `cover_for_task`（之前 0 图稿直接无封面）；HTML 首图的 `&amp;` 先反转义；正文图被微信拒（420001）时自动改借封面 (Files: main.py, pipeline/cover_pick.py)
+- [2026-10-26 15:00] CHORE: 重建两篇被微信判定异常的草稿（#4290→100000123、#4273→100000923）；删除 2026-05 创建的空草稿 100000046；删除重建过程中多出来的重复草稿 100000120。最终 5 个号 494 篇草稿全部有封面 (Runtime: mp 草稿箱)
+- [2026-10-26 15:00] TEST: 新增 5 条封面/更新测试；全量 748 passed / 1 skipped
+
+- [2026-10-26 13:38] FEAT: 续期看门狗 —— 每次成功续期写 `data/mp_renew_state.json`，距上次成功超过 `MP_RENEW_STALE_HOURS`(30h) 飞书告警；CLI 显示"上次续期成功 N 小时前"；网络错误自动重试一次；任务退出码改为"非全失败即成功"，避免个别号失效把整轮标记失败 (Files: publishers/mp_renew.py, main.py, config/settings.py, .env.example, doc/mp后台接口备忘.md, tests/test_mp_renew.py)
+- [2026-10-26 13:38] CHORE: 手动触发计划任务 `gzhzdfw-mpkeepalive` 验证：LastTaskResult=0，5 个在用号全部续期成功并写入看门狗状态；计划为每 4h + WakeToRun + StartWhenAvailable (Runtime: Windows Task Scheduler)
+- [2026-10-26 13:38] TEST: 全量 742 passed / 1 skipped
+
+- [2026-10-26 13:30] FIX: 续期口径改为 **cookie 滚动续签**：实测每次已登录请求服务端都重发 `slave_sid/data_ticket`（值不变）并把 Expires 续到此刻+4 天，间隔 <4 天即持续有效；号A/B 掉线是保活未上线导致 4 天零请求。移除"登录满 4 天必须重扫"的 72h 飞书告警（只保留 CLI 提示），不再建议注册小程序；switchacct 降为 permit=1 时的可选增强 (Files: main.py, publishers/mp_renew.py, publishers/mp_session.py, config/settings.py, .env.example, README.md, doc/mp后台接口备忘.md, .workbuddy/memory/MEMORY.md, tests/test_mp_renew.py)
+- [2026-10-26 13:30] CHORE: 顺序重扫 只想安稳睡个觉(id=1) / 天一项目拆解(id=2)，读写可用；补投两号名下各 3 篇待投稿，共 6 篇成功 (Runtime: data/gzhzdfw.db)
+- [2026-10-26 13:30] TEST: 全量 739 passed / 1 skipped
+
+- [2026-10-26 13:24] CHORE: 重扫入网 只想安稳睡个觉(原号A,id=1) 与 天一项目拆解(原号B,id=2)，读写均可用；两者 `permit=0`，服务端返回 `biz_list=1 / wxa_list=0`（扫码微信只绑 1 个公众号），需按小程序测试号方案提升权限 (Runtime: data/gzhzdfw.db)
+- [2026-10-26 13:18] FEAT: mp 账号支持停用（`mp_accounts.enabled`）——封号/停用的号不参与续期、调度、爆款选号和投放路由；新增 `mp_store.list_enabled/set_enabled`；`mpls` 显示"已停用"并跳过探测 (Files: publishers/mp_session.py, publishers/mp_store.py, publishers/dispatch.py, pipeline/scheduler.py, main.py)
+- [2026-10-26 13:18] CHORE: 号C(id=3, bizuin=3686452923) 已封号，置 `enabled=0`、备注"封号(2026-10-26 用户确认)"，不再告警/出稿 (Runtime: data/gzhzdfw.db)
+- [2026-10-26 13:18] TEST: 全量 739 passed / 1 skipped
+
+- [2026-10-26 13:10] FEAT: 账号统一显示公众号真实名称（`nickname`），不再用"号A/号B"冒充；`mpls` 对拿不到名称的号明确标注"真实名称未知，重扫后自动补全" (Files: main.py)
+- [2026-10-26 13:10] FEAT: `mplogin` 增加 bizuin 校验（扫错号不落库，避免多账号选择时覆盖错行）；登录/导入后**当场验证续期**：permit=1 立即 `--force-switch` 一次并落库，permit=0 直接提示 (Files: main.py, publishers/mp_renew.py)
+- [2026-10-26 13:10] CHORE: 回填顺心漫笔(id=4)/顺心鮟鱇(id=5)/有梦的男孩(id=6) 的真实名称；按服务端 `last_login_time` 校正登录时间 (Runtime: data/gzhzdfw.db)
+- [2026-10-26 13:12] FEAT: `mplogin` 不指定 `--account` 时按 bizuin 自动匹配库内账号并保留原别名（新增 `mp_store.by_bizuin`），用户不必先知道编号即可扫码；配合 bizuin 校验可安全处理"选择账号"弹窗 (Files: main.py, publishers/mp_store.py)
+- [2026-10-26 13:10] TEST: 全量 739 passed / 1 skipped
+
+- [2026-10-26 12:48] DOCS: 深挖号续续期实现（主进程字符串证据）——步骤名、6 类跳过/失败原因码（not_permitted/switch_off/already_renewed_today/no_fingerprint/home_sync_failed 等）、通用参数与 switch 后必须 GET home；确认每个号每天只续一次 (Files: doc/mp后台接口备忘.md)
+- [2026-10-26 12:48] FIX: switch 成功后即使随后 home 超时也把新 cookie 落库（服务端已作废旧会话，不保存会让下轮拿废 cookie 探测） (Files: main.py)
+- [2026-10-26 12:48] TEST: 全量 739 passed / 1 skipped
+
+- [2026-10-26 12:44] FEAT: 查清长期免扫码的真实条件（社区实测 60~100 天）——扫码微信需绑定 ≥2 个公众号/服务号/小程序，并在确认页勾选「登录后，免扫码切换我的公众号、服务号、小程序」；不足 2 个可用同一微信申请小程序测试号。`scan_login_browser` 增加尽力自动勾选 + 手机端提示；`mplogin` 打印完整前置条件与测试号申请地址 (Files: publishers/mp_session.py, main.py, doc/mp后台接口备忘.md, README.md, .workbuddy/memory/MEMORY.md)
+- [2026-10-26 12:44] DOCS: 记录默认登录态约 3 天、续期一次保 2~3 天、不要用后台「切换账号」UI 手动切号；permit 与 fingerprint 无关（实测 3 种 fingerprint 均为 0）
+- [2026-10-26 12:44] TEST: 全量 739 passed / 1 skipped
+
+- [2026-10-26 12:15] FEAT: mp 登录态续期改为 `switchacct` 机制（对齐号续运行日志）：`publishers/mp_renew.py` 新增 `acct_info/switch_account/renew/describe_permit`；`mpkeepalive` 每 4h 检查一次，有切换权限(permit=1)且距上次登录 ≥ `MP_RENEW_CHECK_HOURS`(20h) 时自动 switch 重签，可长期免扫码；permit=0 时滚动保活并在登录满 `MP_RENEW_WARN_HOURS`(72h) 飞书告警；新增 `--account/--force-switch` (Files: publishers/mp_renew.py, publishers/mp_session.py, main.py, config/settings.py, .env.example, README.md, doc/mp后台接口备忘.md, .workbuddy/memory/MEMORY.md, tests/test_mp_renew.py)
+- [2026-10-26 12:15] FIX: 更正“每日访问即自动续期”的错误结论——实测 home+editor 前后服务端 `last_login_time` 不变；`switchacct` 列表对失效会话返回 200003（只读的 `appmsg` 列表仍返回 200，会假阳性），`mpkeepalive` 不再据此误报“有效” (Files: publishers/mp_session.py, publishers/mp_renew.py, main.py)
+- [2026-10-26 12:15] DOCS: 记录号续续期三步接口、`account_switch_permit` 语义、201501 不破坏会话；`mpls --probe` / `mpprobe` / `mpimport` / `mplogin` 均显示续期能力 (Files: doc/mp后台接口备忘.md, README.md, main.py)
+- [2026-10-26 12:15] TEST: 新增 15 条续期测试；全量 739 passed / 1 skipped
+
+- [2026-10-26 11:12] FIX: 保活任务改为每 4 小时并 `WakeToRun`；`mpkeepalive` 访问编辑器续写会话、收 Set-Cookie；只读/失效号通过飞书告警（12 小时去重）；`mplogin` 支持 `--account` 按库内 id 覆盖登录 (Files: main.py, publishers/mp_session.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-26 11:12] TEST: 全量 724 passed / 1 skipped
+
+- [2026-10-26 10:56] FIX: 爆款加急先检查写权限，只读号直接跳过（实测 #4461 强爆款给只读号出 3 版后投放 invalid session，白烧 token） (Files: pipeline/burst.py, tests/test_burst.py)
+- [2026-10-26 10:56] FIX: `mp_session.keepalive` 增加编辑器页访问并收下 Set-Cookie；`gzhzdfw-mpkeepalive` 改为每 6 小时（原每天 09:00），提高写会话存活率 (Files: publishers/mp_session.py, main.py)
+- [2026-10-26 10:56] TEST: 全量 724 passed / 1 skipped
+
+- [2026-10-25 23:52] FIX: `auto_pick_best` / `db.pick` 改为按号隔离 —— 同资源多号分发时，号A 已投不再挡住号B，picked 也不会跨号互相清掉（实测号E/F 的稿一直卡在本地） (Files: pipeline/scheduler.py, core/db.py, main.py, server/routers/tasks.py, tests/test_push_guard.py)
+- [2026-10-25 23:52] FEAT: 爆款加急出稿后默认直接投草稿箱（`BURST_AUTO_PUSH=1`），以前只留在本地却提示"草稿已出" (Files: pipeline/burst.py, config/settings.py, .env, .env.example, README.md, doc/决策索引-完整版.md)
+- [2026-10-25 23:52] CHORE: 补投号E 2 篇、号F 3 篇全部成功；同资源 #3734/#3962/#4289 已在多个号各自成稿
+- [2026-10-25 23:52] TEST: 全量 723 passed / 1 skipped
+
+- [2026-10-25 14:36] FIX: `runner.process` 入口硬拦"没有我方可用网盘链接"的资源稿（在抓 mp 之前），补上手工 `run/batch` 绕过决策层的口子；全量 `main.py links` 复核 235 篇全部我方链接、0 缺失/0 他人 (Files: pipeline/runner.py, tests/test_filters.py)
+- [2026-10-25 14:36] TEST: 全量 722 passed / 1 skipped
+
+- [2026-10-25 14:32] FIX: `main.py` 全局控制台 `errors="replace"`，修复 `mplogin` 扫码成功后打印 `✓` 触发 GBK UnicodeEncodeError、导致 cookie 在 `mp_store.save()` 前丢失的问题 (Files: main.py)
+- [2026-10-25 14:32] CHORE: 号C 重新扫码成功（id=3, bizuin=3686452923, note=browser）；读写探测均可用；补投 3 篇草稿（#3954、#3625、#3554）全部成功
+- [2026-10-25 14:32] TEST: 全量 721 passed / 1 skipped
+
+- [2026-10-25 13:47] CHORE: 配置飞书自定义机器人 webhook 并实测成功（`burst --test-alert`，飞书返回 code=0）；爆款提醒现在会同时检查 HTTP 状态与 body.code，避免 HTTP 200 假成功 (Files: .env, pipeline/burst.py, tests/test_burst.py)
+- [2026-10-25 13:47] TEST: 全量 721 passed / 1 skipped
+
+- [2026-10-25 13:44] FEAT: 爆款提醒支持飞书/ServerChan/通用 webhook，新增 `main.py burst --test-alert` 验证；新建每 10 分钟计划任务 `gzhzdfw-burst`（`burst --generate`，已验证运行） (Files: pipeline/burst.py, main.py, .env.example, README.md, doc/决策索引-完整版.md, tests/test_burst.py)
+- [2026-10-25 13:44] TEST: 全量 720 passed / 1 skipped
+
+- [2026-10-25 13:36] FEAT: 爆款资源豁免同题材上限（`DECIDE_TOPIC_BURST_EXEMPT=1`）：read/peer_read ≥ BURST_READ 的资源每个号都能发；普通同题材换皮仍受 6 篇/天限制 (Files: pipeline/decider.py, config/settings.py, .env, .env.example, README.md, doc/决策索引-完整版.md, tests/test_decider.py)
+- [2026-10-25 13:36] TEST: 全量 719 passed / 1 skipped
+
+- [2026-10-25 13:30] FIX: 同题材上限改为跨号全局统计（`today_titles(None)`），否则 6 个号各算 6 篇等于 36 篇；实测今日「演唱会座位」已 14 篇，超限稿全部顺延 (Files: pipeline/decider.py)
+
+- [2026-10-25 13:29] FEAT: 按最优策略调整：每号配额 6→3；同资源允许多号发（`CROSS_ACCOUNT_COOLDOWN=0`），但注入"换标题/开头/结构"的差异化指令并保留跨号文字去重；新增同题材 4-gram 软上限 6/天、强爆款额外 2 篇/天、养号立意跨号冷却 7 天 (Files: config/settings.py, .env, .env.example, core/db.py, pipeline/runner.py, pipeline/decider.py, pipeline/burst.py, pipeline/nurture.py, README.md, doc/决策索引-完整版.md)
+- [2026-10-25 13:29] TEST: 新增题材上限/同资源历史/强爆款/养号冷却测试；全量 717 passed / 1 skipped
+
+- [2026-10-25 13:14] FIX: 多号轮转每轮换起点（`_rotated`），避免固定顺序下前面的号吃光共享候选、后面的号整轮 0 篇（实测 10-25 号A/B/D 各6篇、号E/F 0篇） (Files: pipeline/scheduler.py, tests/test_push_guard.py)
+
+- [2026-10-25 13:13] FEAT: `main.py report` 增加题材簇统计（4-gram ≥3 篇），用于发现"一天全在发同一题材"（类目多样性只看大类，抓不到） (Files: main.py)
+- [2026-10-25 13:13] CHORE: 新建每日 `mpkeepalive` 计划任务 `gzhzdfw-mpkeepalive`（每天 09:00，已验证成功，下次 2026-10-26 09:00）
+- [2026-10-25 13:13] TEST: 全量 710 passed / 1 skipped
+
+- [2026-10-25 13:09] FEAT: 增加时效硬上限 `MAX_AGE_DAYS=5`（按 `publish_at`，超过直接 blocks），解决 `cron --days` 按 `created_at` 导致补采旧文混入的问题；爆款另加 `BURST_MAX_AGE_DAYS=3` (Files: pipeline/decider.py, pipeline/burst.py, config/settings.py, .env, .env.example, README.md, doc/决策索引-完整版.md, tests/test_decider.py, tests/test_burst.py)
+- [2026-10-25 13:09] TEST: 全量 710 passed / 1 skipped
+
+- [2026-10-24 22:56] FIX: 调度出稿前增加写权限检查（`can_edit`），只读 cookie 的号直接跳过，不再先生成再逐篇 200003 (Files: pipeline/scheduler.py)
+
+- [2026-10-24 22:56] CHORE: 导入新号「号F(新)」(id=6, bizuin=3710362595)，读写探测均通过；实际创建测试草稿 100000620 并成功删除，确认导入 cookie 可建草稿；号C 仍为 cookie(只读)
+
+- [2026-10-24 22:48] FEAT: 新增 `mp_session.can_edit()` 写权限探测；`mpls --probe` / `mpprobe` / `mpkeepalive` 分别显示"读有效 · 写可用/不可用"；`mpimport` 只读 cookie 标记 `cookie(只读)` 并给出扫码提示 (Files: publishers/mp_session.py, main.py, README.md, doc/mp后台接口备忘.md, tests/test_wx_net.py)
+- [2026-10-24 22:48] CHORE: 号C 标记为 `cookie(只读)`（能读列表、编辑器页跳登录、建草稿 200003；实测完整/精简/补 uuid 三种 cookie 组合均失败）
+- [2026-10-24 22:48] TEST: 全量 706 passed / 1 skipped
+
+- [2026-10-24 22:24] FIX: 修正 mp 探活对 200003 的假阳性（原代码把 `ret.*=.*200003` 当字面量字符串，永远匹配不到 JSON），并补回归测试 (Files: publishers/mp_session.py, tests/test_wx_net.py)
+- [2026-10-24 22:24] TEST: 全量 705 passed / 1 skipped
+
+- [2026-10-24 22:20] FEAT: `push-pending` 新增 `--today` / `--days N` 日期过滤；`--account` 改为"只补这个号名下的稿"，避免把别号稿改投进当前号 (Files: main.py)
+- [2026-10-24 22:20] CHORE: 删除号D 内容红线草稿 #3935(media 100000386)；补投号A 今日 8 篇；今日共 16 篇进草稿箱（号A 8 / 号B 4 / 号D 2 / 号E 2）；号C 3 篇因 invalid session 待重新扫码
+- [2026-10-24 22:20] TEST: 全量 704 passed / 1 skipped
+
+- [2026-10-24 21:58] FEAT: 自动投草稿支持 review 版本（`AUTO_PUSH_REVIEW=1`，仍只建草稿不群发）；计划任务改为 `--all-accounts --push` 五号轮转 (Files: pipeline/scheduler.py, config/settings.py, .env, .env.example)
+- [2026-10-24 21:58] FIX: 内容红线补中文页数（"三百多页/一百页/十几页"），修复模型用中文数字绕过 `388页` 拦截的问题 (Files: pipeline/filters.py, tests/test_filters.py)
+- [2026-10-24 21:58] FIX: 内容红线失败的文章全局拉黑 30 天，避免 5 个号轮流重洗同一篇烧 token (Files: core/db.py, pipeline/decider.py, tests/test_dedup.py)
+- [2026-10-24 21:58] FIX: 投放前探活 + 单号登录态失效熔断，掉线号不再逐篇生成后再失败 (Files: pipeline/scheduler.py, tests/test_push_guard.py)
+- [2026-10-24 21:58] DOCS: README/决策索引补充自动投放 review、五号轮转、中文页数与熔断说明 (Files: README.md, doc/决策索引-完整版.md)
+- [2026-10-24 21:58] TEST: 全量 704 passed / 1 skipped
+
+- [2026-10-24 11:58] FEAT: 爆款加急通道（`pipeline/burst.py`）——调度器每 10 分钟只读扫描，阅读≥1000 立即出稿+选版+提醒（JSONL/可选 webhook），只建草稿；加急上限 2 篇/天 (Files: pipeline/burst.py, pipeline/scheduler.py, config/settings.py, .env.example)
+- [2026-10-24 11:58] FEAT: 新增 `python main.py burst [--generate]` 爆款扫描/手动加急 (Files: main.py, tests/test_cli.py, tests/test_burst.py)
+- [2026-10-24 11:58] FIX: 调度锁测试改用临时目录，避免跑测试删掉正在运行的 `data/scheduler.lock` (Files: tests/test_links.py)
+- [2026-10-24 11:58] DOCS: README/决策索引补充爆款加急策略与配置 (Files: README.md, doc/决策索引-完整版.md)
+- [2026-10-24 11:58] TEST: 全量 695 passed / 1 skipped
+
+- [2026-10-24 11:14] FEAT: 新增 `main.py report --days N` 样本报告（成稿状态/原创与合规分布/字数图数token中位/撞车/失败/决策变化/爆款例外/每日产出） (Files: main.py, tests/test_cli.py)
+- [2026-10-24 11:14] FIX: 日志控制台输出对 GBK 不可编码字符做替换，修复 Windows 下 `ℹ` 导致调度每轮中断 (Files: core/log.py, tests/test_quality_gates.py)
+- [2026-10-24 11:14] CHORE: 启动两天采样调度（每小时一轮、每轮最多 3 篇、每篇 3 版、不自动投递） (Runtime: data/scheduler.lock)
+- [2026-10-24 11:14] TEST: 全量 690 passed / 1 skipped
+
+- [2026-10-24 11:05] FEAT: 决策增加"同题/同资源最高阅读"旁证（`peer_read`，bench conf 0.6）与爆款例外（配额剩余时最多放 `DECIDE_PROVEN_MAX` 条，不降全局阈值） (Files: sources/redian_source.py, pipeline/decider.py, config/settings.py, .env.example, tests/test_decider.py)
+- [2026-10-24 11:05] DOCS: 记录"入口/测试类题材是长尾爆款"的实测数据（刺绣1863/梦女1197/恋爱956）与爆款例外口径 (Files: README.md, doc/决策索引-完整版.md)
+- [2026-10-24 11:05] TEST: 新增 3 条爆款例外/peer_read 测试；全量 688 passed / 1 skipped
+
+- [2026-10-24 00:17] FEAT: 借封面增加"同类目高阅读"兜底（跨题材，日志标注请复核；`COVER_BORROW_CATEGORY=0` 可关） (Files: pipeline/cover_pick.py, config/settings.py, .env.example, tests/test_cover_pick.py)
+
+- [2026-10-24 00:14] FEAT: 封面改为"优先借同类高流量文章封面"——原文封面 → 同资源/正文首图 → 同类高阅读 → 本地生成（仅官方 API）；新增 `fetch_cover` 只抓封面 (Files: pipeline/cover_pick.py, sources/mp_fetcher.py, pipeline/runner.py, config/settings.py, .env.example)
+- [2026-10-24 00:14] FEAT: 新增 `python main.py cover <id> [--fetch]` 研究并选用同行封面 (Files: main.py, tests/test_cli.py, tests/test_cover_pick.py)
+- [2026-10-24 00:14] FIX: cookie 路线不再生成本地速览卡/本地封面；image_count 不再虚报 (Files: pipeline/runner.py)
+- [2026-10-24 00:14] DOCS: README/决策索引补充封面借用顺序、版权提醒与 AI 生图限制 (Files: README.md, doc/决策索引-完整版.md)
+- [2026-10-24 00:14] TEST: 新增 4 条借封面测试；全量 684 passed / 1 skipped
+
+- [2026-10-23 23:56] DOCS: 记录决策实测结论——关掉闲鱼后不要靠下调 DECIDE_PASS 补量（55 分会放进大量入口/测试稿），应扩数据源 (Files: doc/决策索引-完整版.md)
+
+- [2026-10-23 23:56] FIX: cookie 路线不再生成注定传不上去的本地速览卡/本地封面，避免 `image_count` 虚报与无效上传日志；原文 CDN 图/封面不受影响 (Files: pipeline/runner.py, doc/决策索引-完整版.md)
+
+- [2026-10-23 23:52] FEAT: 新增跨平台同行参考（抖音/B站/微博/小红书）——只进洗稿 prompt 与标题撞车检查，不直接当可发候选；旧源标注"数据较旧"；小红书留外部只读源契约 (Files: sources/reference.py, pipeline/reference.py, config/reference_sources.py, config/settings.py, prompts/rewrite.py, pipeline/rewriter.py, pipeline/runner.py, .env.example)
+- [2026-10-23 23:52] FEAT: 新增 `python main.py ref "标题"` 预览会拿到哪些跨平台参考 (Files: main.py, tests/test_cli.py)
+- [2026-10-23 23:52] DOCS: 明确"封面功能已实现"的边界——原文 mmbiz CDN 封面可直接用，只有本地生成图传不上去 (Files: README.md, doc/决策索引-完整版.md, doc/mp后台接口备忘.md)
+- [2026-10-23 23:52] TEST: 新增 8 条跨平台参考测试；全量 679 passed / 1 skipped (Files: tests/test_reference.py)
+
+- [2026-10-23 22:53] FIX: 自动选版/批量投放优先选"事实干净"的版本，事实待核的版本不再因为原创度更高而被优先投 (Files: pipeline/scheduler.py, server/routers/tasks.py, main.py, tests/test_server.py)
+- [2026-10-23 22:53] TEST: 全量 670 passed / 1 skipped
+
+- [2026-10-23 22:52] FEAT: 多版出稿并发（默认 3 版同时洗，`VARIANT_CONCURRENCY` 可调；骨架压缩只做一次） (Files: pipeline/runner.py, config/settings.py, .env.example, tests/test_quality_gates.py)
+- [2026-10-23 22:52] FIX: `decisions` 审计流水只记变化（publish/acted/结论变化），不再每小时整池落库 (Files: pipeline/decider.py, core/db.py, tests/test_decider.py)
+- [2026-10-23 22:52] DOCS: README 补充多版并发与决策流水口径 (Files: README.md)
+- [2026-10-23 22:52] TEST: 全量 669 passed / 1 skipped
+
+- [2026-10-23 22:38] FIX: 内容红线增加"成稿新标题"与"投放前"两道检查；模型把「388页」写进新标题时不再漏放 (Files: pipeline/runner.py, publishers/dispatch.py, main.py, server/routers/tasks.py, tests/test_dispatch.py)
+- [2026-10-23 22:38] FEAT: 新增 `push-pending` 命令，批量投递所有已出稿未投的 safe 版本（自动跳过已投/内容红线） (Files: main.py, tests/test_cli.py)
+- [2026-10-23 22:38] FIX: 网页批量投放优先投已选定版本，不再按分数绕过 picked (Files: server/routers/tasks.py, tests/test_server.py)
+- [2026-10-23 22:38] DOCS: 更新 README/决策索引/API 文档中的红线三道闸与批量投放说明 (Files: README.md, doc/决策索引-完整版.md, doc/API.md)
+
+- [2026-10-23 22:34] FEAT: 出稿后自动选定"原创度 safe 且分最高"的版本（不投放）；已投过草稿的稿子不再改选 (Files: pipeline/decider.py, pipeline/scheduler.py, tests/test_push_guard.py)
+- [2026-10-23 22:34] FIX: 标题/摘要按公众号硬限制收口（标题 ≤64、摘要 ≤120），超长标题给出提示 (Files: pipeline/rewriter.py, tests/test_quality_gates.py)
+- [2026-10-23 22:34] FEAT: 事实核对增加反向检查（原文有、成稿没提的规格/书名/提取码），结果落库 (Files: pipeline/facts.py, pipeline/runner.py)
+- [2026-10-23 22:34] FEAT: 成稿记录新增 src_chars/src_kind/facts/facts_missing 字段，选稿页显示"事实待核"与原文基准 (Files: core/db.py, pipeline/runner.py, server/routers/tasks.py, frontend/src/types.ts, frontend/src/pages/Tasks.tsx)
+- [2026-10-23 22:34] DOCS: 新增 doc/API.md（端点总览 + 关键接口示例 + 质量字段说明）；同步 README/决策索引 (Files: doc/API.md, README.md, doc/决策索引-完整版.md)
+- [2026-10-23 22:34] TEST: 全量 662 passed / 1 skipped；前端已构建到 web/dist (Files: tests/, frontend/, web/dist)
+
+- [2026-10-23 22:18] FIX: 抓取失败/正文为空时按"没有原文"处理，提示词明令禁止编造 (Files: pipeline/runner.py, pipeline/rewriter.py, prompts/rewrite.py, config/settings.py)
+- [2026-10-23 22:18] FIX: 多版出稿的"内容速览卡"文件名加入版本号，避免三版互相覆盖 (Files: pipeline/runner.py)
+- [2026-10-23 22:18] FIX: 自动补插配图的 caption 改为最近的标题/段落，不再一律写"配图" (Files: pipeline/formatter.py)
+- [2026-10-23 22:18] FEAT: 新增事实核对闸门，回检成稿里的规格/书名/提取码是否来自原文 (Files: pipeline/facts.py, pipeline/runner.py, tests/test_quality_gates.py)
+- [2026-10-23 22:18] FIX: 原创度基准不足 600 字时，safe 降级为 review，避免不可信的自动投放 (Files: pipeline/runner.py, config/settings.py)
+- [2026-10-23 22:18] FIX: 定点修复支持全半角/空白差异匹配，并记录未能对齐的句子数 (Files: pipeline/runner.py)
+- [2026-10-23 22:18] CHORE: 输出目录名拒绝 "." / ".."，防止路径逃逸 (Files: pipeline/runner.py)
+- [2026-10-23 22:18] FEAT: 需求源开关 `DEMAND_XIANYU`；本项目按"公众号草稿"口径关闭闲鱼，需求分只保留迅雷群+B站，热度窗口按中性需求计 (Files: config/settings.py, sources/demand.py, sources/redian_source.py, pipeline/decider.py, pipeline/heat.py, .env, .env.example)
+- [2026-10-23 22:18] DOCS: 修正 README 因子权重表（八因子）并补充事实核对/原文可信度闸门；修正决策审计表落库说明与决策索引的需求源口径 (Files: README.md, pipeline/decider.py, doc/决策索引-完整版.md, .env.example)
+- [2026-10-23 22:18] TEST: 新增 9 条质量闸门回归测试；全量 659 passed (Files: tests/test_quality_gates.py)
