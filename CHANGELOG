@@ -1,5 +1,8 @@
 # 变更日志
 
+- [2026-10-28 21:35] DOCS: 新增 `doc/号续机制拆解与自研对比-2026-10-28.md`——只读拆解 app.asar/本地库/renew-logs：号续 Electron + 完整 fingerprint_profile（Chrome142/4096×2304/NVIDIA/Canvas·WebGL·Audio 噪声/硬件/电池/地理）、每号固定 SOCKS5 代理池（健康/延迟/exit IP）、27 次续期 27/27 成功（get_acct_list→switch→home 302，1.9-2.7s）；逐项对比自研并给出 P0（home 校验/原因码/每日一次/指纹补齐/刷新）与 P1（代理池表/健康检查/账号 vendor/一致性校验）升级路线 (Files: doc/号续机制拆解与自研对比-2026-10-28.md, README.md)
+- [2026-10-28 21:35] DOCS: 结论——续期核心已追平；差距在身份丰富度与代理池治理，不在续期算法；号续 permit=1 来自测试小程序，30 天是会员套餐，不是微信会话 (Files: doc/号续机制拆解与自研对比-2026-10-28.md)
+
 - [2026-10-28 21:24] FEAT: **多号不被关联**——账号级 `ua/proxy/browser_profile` 加密落库；`browser_profile(seed)` 按 bizuin/名称稳定生成 UA/分辨率/DPR/时区，`profile_init_script` 注入 Canvas/WebGL 噪声；`MP_PROXY_POOL` 按 bizuin 稳定分配代理；`session_from()` 与登录浏览器都使用账号自己的 UA/代理。实测 3 个 seed 的登录页 fingerprint 分别为 `34c045f9…/dd8dce1c…/1dce1e4e…`，互不相同 (Files: publishers/mp_session.py, publishers/mp_store.py, main.py, config/settings.py, .env.example, tests/test_mp_session.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 21:24] FEAT: `mplogin`/`mpimport`/`mpexport` 支持账号级 `--ua/--proxy`，批量导入 JSON 也接受 `ua/proxy/browser_profile` (Files: main.py)
 - [2026-10-28 21:24] DOCS: 写明“不填代理池仍共用本机 IP；要完全隔离必须每号一个固定出口” (Files: README.md, doc/mp后台接口备忘.md)
