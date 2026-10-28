@@ -520,7 +520,7 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
         if ok2:
             ok, msg, changed = ok2, msg2, (changed or changed2)
     if not ok:
-        return _mk(ok=False, text=msg, changed=changed,
+        return _mk(ok=False, text=msg, changed=bool(changed or switched),
                    switched=switched, notes=notes)
 
     write_ok = "写可用" in msg
@@ -531,8 +531,11 @@ def _renew_impl(acct: MPAccount, *, force_switch: bool = False,
     text = msg
     if switched and "服务端下发了新 cookie" not in msg:
         text += "，switch 续期成功"
-    return _mk(ok=True, text=text, changed=changed, write_ok=write_ok,
-               switched=switched, days_left=days_left, notes=notes)
+    # ★ switch 已经重签了 slave_sid，必须落库；keepalive 里 jar 已重建，
+    #   比较出来可能是“没变化”，不能让 changed=False 把新会话丢掉。
+    return _mk(ok=True, text=text, changed=bool(changed or switched),
+               write_ok=write_ok, switched=switched, days_left=days_left,
+               notes=notes)
 
 
 def save_if_changed(acct: MPAccount, res: RenewResult) -> bool:
