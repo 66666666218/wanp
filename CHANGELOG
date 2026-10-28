@@ -1,5 +1,9 @@
 # 变更日志
 
+- [2026-10-28 13:31] FEAT: 补齐号续同款"三层身份"——mp 后台请求支持固定出口代理 `MP_PROXY`（留空复用 `WX_PROXY`）、UA 可配 `MP_UA`（默认 Chrome 140）并自动带匹配的 `sec-ch-ua`；登录浏览器也走代理并固定 `zh-CN/Asia/Shanghai`。`_fingerprint()` 继续优先用号续导入的 fingerprint。说明：这三层只保证有 permit 后 switch 不被拒，不产生 permit=1 (Files: config/settings.py, publishers/mp_session.py, .env.example, tests/test_mp_session.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 13:31] DOCS: 解释号续"内置浏览器"的真实作用——它只用于登录/抓 cookie/生成指纹，每日续期是纯 HTTP；稳定续期靠 cookie+指纹+代理三层一致 (Files: doc/mp后台接口备忘.md, README.md)
+- [2026-10-28 13:31] TEST: 新增代理/UA 头测试；全量 834 passed / 1 skipped
+
 - [2026-10-28 13:23] FEAT: 找到长效续期的正解——给登录微信免费申请「小程序测试号」（带 1 小程序 + 1 小游戏测试号），使 `get_acct_list` 可见 ≥2 个账号，扫码时勾选「免扫码切换」即可 `permit=1`。实测号续**当前**完整会话 + token/fingerprint 导入后 `permit=1`；用户手里的"最开始"9 字段快照是 `200003` 会话过期，不是缺 `wxuin`；把当前有效 cookie 去掉 `wxuin` 仍 `permit=1`，说明 `wxuin` 只影响无 token 时的根页取 token，不是 permit 条件 (Files: publishers/mp_renew.py, publishers/mp_session.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 13:23] DOCS: 排除两条伪路线——`bypass_wechat_qrcode_scanning` 的 `wap_sid2` 约 1 天过期、非 MP 后台流程；redian 的 wemp 客户端遇 200003 只要求重扫，没有续期实现 (Files: doc/mp后台接口备忘.md)
 - [2026-10-28 13:23] TEST: 全量 833 passed / 1 skipped

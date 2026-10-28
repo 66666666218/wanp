@@ -81,6 +81,16 @@ class Settings:
     #   api.weixin.qq.com, **看不到 AppSecret / access_token 明文**。
     #   形如 socks5://user:pass@1.2.3.4:1080 或 http://1.2.3.4:8080。留空=本机直连。
     wx_proxy: str = field(default_factory=lambda: _get("WX_PROXY", ""))
+    # mp.weixin.qq.com 后台请求的出口。留空则复用 WX_PROXY；再空=本机直连。
+    # ★ 号续的每个号都走固定 SOCKS5（如广州电信），cookie+指纹+代理三者一致才像
+    #   同一台设备；只换 cookie 不改出口，服务端可能把 switch 当成异常登录。
+    mp_proxy: str = field(default_factory=lambda: _get("MP_PROXY", "") or _get("WX_PROXY", ""))
+    # mp 后台请求的 User-Agent。默认对齐号续内置浏览器的 Chrome 140；
+    # 改这里会同时改 sec-ch-ua 头，避免 UA 与客户端提示头不一致。
+    mp_ua: str = field(default_factory=lambda: _get(
+        "MP_UA",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"))
     # 仅在确实要"反代"时才改这里(如 https://wx-proxy.yourdomain.com)。
     # ⚠️ 反代会解密再转发, 中转机能看到全部请求内容 —— 只有你自己完全掌控
     #    那台机器时才用, 第三方中转一律不要填。

@@ -399,3 +399,20 @@ def test_key_generated_only_when_env_truly_has_none(tmp_path, monkeypatch):
     # 生成的 key 能正常加解密
     blob = mp_session._encrypt({"cookies": {"k": "v"}})
     assert mp_session._decrypt(blob) == {"cookies": {"k": "v"}}
+
+
+def test_sess_applies_proxy_and_ua_headers(monkeypatch):
+    """mp 后台请求必须能走固定代理，并带与 UA 一致的 sec-ch-ua。"""
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "mp_proxy", "socks5://u:p@127.0.0.1:1080")
+    monkeypatch.setattr(
+        mp_session, "UA",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+    s = mp_session._sess()
+    assert s.proxies["http"] == "socks5://u:p@127.0.0.1:1080"
+    assert s.proxies["https"] == "socks5://u:p@127.0.0.1:1080"
+    assert "Chrome/140" in s.headers["User-Agent"]
+    assert '"140"' in s.headers["sec-ch-ua"]
+    assert s.headers["sec-ch-ua-platform"] == '"Windows"'

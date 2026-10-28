@@ -253,6 +253,25 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 - ⇒ 只允许扫一次时，必须选一个**登录上下文能看到 ≥2 个账号**的号（本次是号 6）；
   号 1/2 要么换登录上下文，要么先让登录微信绑定第二个公众号/服务号/小程序。
 
+### 号续的“内置浏览器”到底起什么作用（2026-10-28）
+- 号续是 Electron 应用（`%APPDATA%/haoxu` 下有 `Cache/GPUCache`），内置浏览器用于
+  **扫码登录、抓 cookie、生成设备指纹**；但**每日续期是纯 HTTP**——
+  renew-logs 里只有 `fetchOfficialAcctList → postOfficialSwitchAcct → fetchMpHomeAfterRenew`
+  三个 API，没有页面点击。
+- 它固定的是**三层身份**：
+  1. cookie：`slave_sid` / `bizuin` / `slave_user`（会话层）；
+  2. fingerprint：UA/时区/分辨率/Canvas 噪声/WebGL 噪声/GPU 等生成的 hash
+     （号续库里单独存一列，`get_acct_list`/`switch` 的 `fingerprint` 参数）；
+  3. 出口代理：每个号固定 SOCKS5（如广州电信），不随本机网络变化。
+- 只带 cookie、但换 IP/UA/fingerprint 时，`switch` 可能被当成异常登录；
+  三层一致才会像号续一样稳定。
+- 本项目现在补齐了这三层：
+  - `MP_PROXY`（留空复用 `WX_PROXY`）—— mp 后台和登录浏览器都走它；
+  - `MP_UA`（默认 Chrome 140，自动带匹配的 `sec-ch-ua`）；
+  - `MPAccount.fingerprint`（`mpimport-haoxu` 会导入，`_fingerprint()` 优先用它）。
+- ★ 但这三层**都不产生 permit=1**：permit 仍来自登录上下文
+  “可见 ≥2 个账号 + 勾选免扫码切换”。身份层只保证有 permit 后 switch 不被拒。
+
 ### 长效续期的正解：给登录微信补 2 个「小程序测试号」（2026-10-28 实证）
 这条把"只允许扫一次"彻底解开了：
 - 号续（haoxu）的每个号 `get_acct_list` 都是 `1 个公众号 + 2 个小程序测试号`，

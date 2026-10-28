@@ -29,9 +29,12 @@ try:  # 加密可选: 没装也能跑(退化为 base64 混淆), 但强烈建议�
 except Exception:  # pragma: no cover
     _HAS_CRYPTO = False
 
+from config.settings import settings
+
 MP = "https://mp.weixin.qq.com"
-UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+UA = (settings.mp_ua or
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
 
 # 扫码登录各阶段返回的 wx_errcode 含义(实测归纳, 官方无文档)
 _ERRCODE_HINT = {
@@ -233,9 +236,25 @@ def scan_login_browser(name: str, timeout: float = 300,
                            "pip install playwright && playwright install chromium")
 
     with sync_playwright() as p:
-        b = p.chromium.launch(headless=headless)
+        launch_kw: dict = {"headless": headless}
+        if settings.mp_proxy:
+            # 号续登录/续期都走固定代理；登录浏览器也要走，否则 cookie 的
+            # 登录 IP 与后续请求 IP 不一致，服务端更容易判异常。
+            from urllib.parse import urlparse
+            u = urlparse(settings.mp_proxy)
+            if u.scheme and u.hostname:
+                pd = {"server": f"{u.scheme}://{u.hostname}:{u.port or 1080}"}
+                if u.username:
+                    pd["username"] = u.username
+                if u.password:
+                    pd["password"] = u.password
+                launch_kw["proxy"] = pd
+            else:
+                launch_kw["proxy"] = {"server": settings.mp_proxy}
+        b = p.chromium.launch(**launch_kw)
         # device_scale_factor 调大, 二维码截图才够清晰(否则 122px 手机难扫)
         ctx = b.new_context(user_agent=UA, device_scale_factor=3,
+                            locale="zh-CN", timezone_id="Asia/Shanghai",
                             viewport={"width": 560, "height": 760})
         pg = ctx.new_page()
         try:
@@ -388,6 +407,25 @@ class MPLoginError(RuntimeError):
         super().__init__(f"[{step}] {detail}" + (f" → {hint}" if hint else ""))
 
 
+def _apply_identity(s: requests.Session) -> None:
+    """补齐出口代理 + UA-CH 头，尽量和号续内置浏览器的身份一致。
+
+    ★ 号续的续期不是浏览器点页面，而是纯 HTTP；它把 cookie、fingerprint、
+      代理 IP、UA 四样固定成同一台“设备”。只带 cookie 不改出口/UA 时，
+      switchacct 可能被当成异常登录（同样的 cookie 在号续里却正常）。
+    """
+    if settings.mp_proxy:
+        s.proxies.update({"http": settings.mp_proxy, "https": settings.mp_proxy})
+    m = re.search(r"Chrome/(\d+)", UA)
+    if m:
+        v = m.group(1)
+        s.headers.setdefault(
+            "sec-ch-ua",
+            f'"Chromium";v="{v}", "Not=A?Brand";v="24", "Google Chrome";v="{v}"')
+        s.headers.setdefault("sec-ch-ua-mobile", "?0")
+        s.headers.setdefault("sec-ch-ua-platform", '"Windows"')
+
+
 def _sess() -> requests.Session:
     s = requests.Session()
     s.headers.update({
@@ -396,6 +434,7 @@ def _sess() -> requests.Session:
         "Accept": "application/json, text/plain, */*",
         "X-Requested-With": "XMLHttpRequest",
     })
+    _apply_identity(s)
     return s
 
 

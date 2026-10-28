@@ -495,6 +495,12 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > 号续之所以 9 个号全部 `permit=1`，就是每个号都绑了 2 个测试号；它不需要破解扫码。
 > 号续 cookie 是**最小会话**，token/fingerprint 单独存；原始快照会随会话过期，
 > 不能当长效凭证。`wxuin` 只影响 `mpimport` 无 token 时的根页取 token，不是 permit 条件。
+>
+> **号续的“内置浏览器”不是每天点页面**：它的续期是纯 HTTP（get_acct_list → switch → home），
+> 内置浏览器/指纹配置是为了固定**三层身份**——cookie + fingerprint + 出口代理。
+> 本项目对应支持：`MP_PROXY`（留空复用 `WX_PROXY`）、`MP_UA`（默认 Chrome 140）、
+> 以及导入号续时带上的 `fingerprint`。三层不一致时，即使 cookie 有效，
+> `switch` 也可能被当成异常登录。
 
 结论三选一：`publish`（≥62 分且无拦截且还有配额）/ `hold`（先存着）/ `skip`（不值得发）。
 **硬性拦截**永远优先于分数：已出过稿、同资源或同标题 14 天内发过、本批重复、未换取我方盘链、标题踩平台硬红线。
