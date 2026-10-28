@@ -63,6 +63,8 @@
 | 刷新指纹 | POST | `/mp/refresh-profile` | 需重新登录 |
 | 手动续期 switch | POST | `/mp/renew/switch` | 默认不 switch，手动触发 |
 | 续期报告 | GET | `/mp/renew/report` | 成功率/寿命/原因 |
+| 自动续期状态 | GET | `/mp/scheduler` | 开关/间隔/上次/下次/结果 |
+| 立即续期检查 | POST | `/mp/scheduler/run` | 后台线程跑一轮 |
 | 代理列表 | GET | `/mp/proxies` | 掩码显示 |
 | 新增代理 | POST | `/mp/proxies` | 手动填写 |
 | 批量导入代理 | POST | `/mp/proxies/import` | 文本/CSV/JSON，逐行校验 |
@@ -398,8 +400,28 @@
 - `extract_url` 只落库、列表只返回 `has_extract_url`，不会回显明文。
 - `expires_on=""` 清空到期日；`extract_url=""` 清空链接。
 
-### POST `/mp/renew/switch` — 手动续期（会切换会话）
+### GET `/mp/scheduler` — 进程内自动续期
 
+```json
+{
+  "enabled": true, "thread_alive": true, "running": false,
+  "interval_min": 60, "last_finished": 1793230722.5,
+  "next_run": 1793234322.5,
+  "last_results": [{
+    "account_id": 1, "label": "演示一号", "ok": true, "reason": "ok",
+    "text": "今日已续期", "switched": false, "days_left": 2.5
+  }],
+  "note": "自动续期已开启：按检查间隔逐号判断，已续/未到期/退避中的号会跳过。"
+}
+```
+
+- 桌面安装版启动后端时设 `GZH_AUTO_RENEW=1`（默认 60 分钟一轮）；
+  开发/CLI 默认关闭，避免误动开发库。
+- `POST /mp/scheduler/run` 立即在后台线程跑一轮，不阻塞请求。
+- 只处理 `enabled=1` 且 `renew_owner=self` 的号；每日一次/退避/无指纹拒绝由
+  `mp_renew.renew` 自己判断。
+
+### POST `/mp/renew/switch` — 手动续期（会切换会话）
 ```json
 {"account_id": 3, "force": true}
 ```

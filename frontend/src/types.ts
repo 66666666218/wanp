@@ -696,3 +696,25 @@ export interface AlertsResponse {
   };
   sync: { created: number; updated: number; resolved: number; active: number };
 }
+
+export interface RenewSchedulerStatus {
+  enabled: boolean;
+  thread_alive: boolean;
+  running: boolean;
+  interval_min: number;
+  started_at: number;
+  last_run: number;
+  last_finished: number;
+  next_run: number;
+  last_error: string;
+  last_results: {
+    account_id: number;
+    label: string;
+    ok: boolean;
+    reason: string;
+    text: string;
+    switched: boolean;
+    days_left: number | null;
+  }[];
+  note: string;
+}

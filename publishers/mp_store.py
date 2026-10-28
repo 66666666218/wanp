@@ -52,17 +52,19 @@ def save(acct: MPAccount) -> int:
                         (acct.bizuin,)).fetchone()
         if row:
             c.execute("""UPDATE mp_accounts SET name=?, nickname=?, cookies_blob=?,
-                         token=?, note=?, tags=?, updated_at=? WHERE id=?""",
+                         token=?, note=?, tags=?, enabled=?, updated_at=? WHERE id=?""",
                       (acct.name, acct.nickname, blob, acct.token,
-                       acct.note, acct.tags or "", time.time(), row["id"]))
+                       acct.note, acct.tags or "", 1 if acct.enabled else 0,
+                       time.time(), row["id"]))
             c.commit()
             acct.id = int(row["id"])
             return acct.id
         cur = c.execute("""INSERT INTO mp_accounts
                        (name, bizuin, nickname, cookies_blob, token, note, tags,
-                        updated_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)""",
+                        enabled, updated_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
                     (acct.name, acct.bizuin, acct.nickname, blob, acct.token,
-                     acct.note, acct.tags or "", time.time(), time.time()))
+                     acct.note, acct.tags or "", 1 if acct.enabled else 0,
+                     time.time(), time.time()))
         c.commit()
         acct.id = int(cur.lastrowid)
         return acct.id

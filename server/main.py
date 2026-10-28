@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
@@ -42,6 +43,7 @@ from server.routers import (
     tasks,
     team,
 )
+from server.renew_scheduler import scheduler as renew_scheduler
 
 if getattr(sys, "frozen", False):
     # onefile 解包目录：web/dist 通过 --add-data 放在这里
@@ -69,6 +71,15 @@ code{background:#f0f1f3;padding:2px 6px;border-radius:4px}p{color:#57606a}
 
 
 def create_app() -> FastAPI:
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        # 桌面版通过 GZH_AUTO_RENEW=1 开启；CLI/测试默认关闭
+        renew_scheduler.start()
+        try:
+            yield
+        finally:
+            renew_scheduler.stop()
+
     app = FastAPI(
         title="gzhzdfw API",
         version=system.VERSION,
@@ -76,6 +87,7 @@ def create_app() -> FastAPI:
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
+        lifespan=_lifespan,
     )
 
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]

@@ -21,6 +21,7 @@ from core import db, licensing, mp_isolation, proxy_pool
 from publishers import mp_renew, mp_session, mp_store
 from publishers.mp_session import MPLoginError
 from server import mp_jobs
+from server import renew_scheduler as scheduler_mod
 from server.schemas import (
     MpBulkIn,
     MpEnableIn,
@@ -559,6 +560,24 @@ def assign_proxy(body: MpProxyAssignIn) -> dict:
     mp_store.save(acct)
     return {"ok": True, "account": _account_view(acct),
             "warning": "当前已登录会话的 IP/指纹不会热切换；建议重新扫码登录"}
+
+
+@router.get("/mp/scheduler")
+def scheduler_status() -> dict:
+    """自动续期调度器状态（桌面版默认开启）。"""
+    return scheduler_mod.scheduler.status()
+
+
+@router.post("/mp/scheduler/run")
+def scheduler_run() -> dict:
+    """立即跑一轮续期检查（后台线程，不阻塞请求）。"""
+    import threading
+
+    if scheduler_mod.scheduler.status()["running"]:
+        return {"ok": True, "started": False, "reason": "already_running"}
+    threading.Thread(target=scheduler_mod.scheduler.run_once,
+                     name="gzh-renew-manual", daemon=True).start()
+    return {"ok": True, "started": True}
 
 
 @router.get("/mp/health")

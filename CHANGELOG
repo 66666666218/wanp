@@ -1,5 +1,8 @@
 # 变更日志
 
+- [2026-10-29 07:50] FEAT(C-3): 进程内自动续期——后端启动时按 `GZH_AUTO_RENEW` 拉起守护线程（桌面安装版默认为 1，每 60 分钟一轮，启动延迟 60s）；只处理 enabled 且 renew_owner=self 的号，复用 `mp_renew.renew` 的每日一次/退避/无指纹拒绝；账号页新增「自动续期」卡片（上次/下次/立即检查）；`/api/mp/scheduler` + `/api/mp/scheduler/run`；修复 `mp_store.save` 未持久化 enabled 的问题；settings/API/README/PRD/.env.example 同步 (Files: server/renew_scheduler.py, server/main.py, server/routers/mp.py, publishers/mp_store.py, config/settings.py, desktop/main.js, frontend/src/api.ts, frontend/src/types.ts, frontend/src/pages/MpAccounts.tsx, web/dist, .env.example, README.md, desktop/README.md, doc/API.md, doc/自研公众号软件-完整功能规格-2026-10-28.md)
+- [2026-10-29 07:50] TEST: 调度器跳过 haoxu/停用号、异常隔离、空池、启停测试；全量 916 passed / 1 skipped / 20 subtests；浏览器巡检自动续期卡片，0 失败请求 / 0 控制台错误 (Files: tests/test_renew_scheduler.py)
+
 - [2026-10-29 07:42] FEAT(C-2): 告警中心——`alerts` 表与幂等同步（账号缺指纹/无代理、续期 dead/switch_failed/permit=0/即将到期、代理 failed/slow/过期/临期、代理池空、授权失效）；条件消失自动 resolved，已确认不被重开；支持确认/解决/静默；`/api/alerts*` + 前端「告警中心」页；API/README/PRD 同步 (Files: core/alerts.py, core/db.py, server/routers/alerts.py, server/main.py, server/schemas.py, frontend/src/api.ts, frontend/src/types.ts, frontend/src/pages/Alerts.tsx, frontend/src/App.tsx, frontend/src/components/Layout.tsx, frontend/src/components/ui.tsx, web/dist, doc/API.md, README.md, doc/自研公众号软件-完整功能规格-2026-10-28.md)
 - [2026-10-29 07:42] TEST: 告警派生/幂等/确认/解决/静默/API 测试；全量 912 passed / 1 skipped / 20 subtests；浏览器巡检告警页 4 条告警与确认动作，0 失败请求 / 0 控制台错误 (Files: tests/test_alerts.py)
 

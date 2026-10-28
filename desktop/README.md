@@ -47,6 +47,8 @@ powershell -ExecutionPolicy Bypass -File .\build-server.ps1
   - `logs/desktop.log`
 - 托盘：打开主界面 / 重启后端 / 打开数据目录 / 打开日志 / 开机自启 / 退出
 - 单实例：重复启动会唤起已有窗口
+- 自动续期：安装版默认 `GZH_AUTO_RENEW=1`，后端进程内每 60 分钟逐号检查；
+  可在「账号续期」页看下次执行时间并手动「立即检查」
 
 ## 自动更新（可选）
 

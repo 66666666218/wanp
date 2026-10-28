@@ -94,6 +94,9 @@ function startServer() {
     API_HOST: "127.0.0.1",
     API_PORT: String(port),
     PYTHONIOENCODING: "utf-8",
+    // 安装版默认开启进程内自动续期；开发模式保持关闭，避免动开发库
+    GZH_AUTO_RENEW: process.env.GZH_AUTO_RENEW || (isDev ? "0" : "1"),
+    GZH_RENEW_INTERVAL_MIN: process.env.GZH_RENEW_INTERVAL_MIN || "60",
   };
   const pw = path.join(process.resourcesPath || "", "ms-playwright");
   if (!isDev && fs.existsSync(pw)) env.PLAYWRIGHT_BROWSERS_PATH = pw;

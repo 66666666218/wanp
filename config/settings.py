@@ -154,6 +154,14 @@ class Settings:
         default_factory=lambda: _get("MP_STATS_IMPORT", "1") == "1")
     mp_stats_days: int = field(
         default_factory=lambda: int(_get("MP_STATS_DAYS", "30")))
+    # 进程内自动续期（桌面安装版由 Electron 设环境变量=1；.env 也可开）
+    auto_renew: bool = field(
+        default_factory=lambda: _get("GZH_AUTO_RENEW", "0").strip().lower()
+        in ("1", "true", "yes", "on"))
+    renew_interval_min: int = field(
+        default_factory=lambda: max(5, min(1440, int(_get("GZH_RENEW_INTERVAL_MIN", "60")))))
+    renew_start_delay: int = field(
+        default_factory=lambda: max(0, min(3600, int(_get("GZH_RENEW_START_DELAY", "60")))))
 
     # ---- 洗稿 ----
     # 成稿最少配图数(公众号图文没图体验极差; 原文无图时按实际可用数走)

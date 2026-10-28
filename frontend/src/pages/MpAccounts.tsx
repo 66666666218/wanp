@@ -244,10 +244,10 @@ function ImportModal({
 export default function MpAccounts() {
   const { data, error, loading, reload } = useFetch(
     async () => {
-      const [health, accounts, report] = await Promise.all([
-        api.mpHealth(), api.mpAccounts(14), api.mpReport(14),
+      const [health, accounts, report, scheduler] = await Promise.all([
+        api.mpHealth(), api.mpAccounts(14), api.mpReport(14), api.mpScheduler(),
       ]);
-      return { health, accounts, report };
+      return { health, accounts, report, scheduler };
     },
     [],
   );
@@ -262,7 +262,7 @@ export default function MpAccounts() {
   if (error) return <Notice kind="err">{error}</Notice>;
   if (!data) return <Empty title="还没有 mp 登录态" hint="点右上角「扫码登录」或「导入 Cookie」" />;
 
-  const { health, accounts, report } = data;
+  const { health, accounts, report, scheduler } = data;
   const healthData: MpHealth = health;
   const reportData: MpReport = report;
 
@@ -325,6 +325,20 @@ export default function MpAccounts() {
     });
   };
 
+  const runScheduler = async () => {
+    setBusy("scheduler");
+    setMsg(null);
+    try {
+      const r = await api.mpSchedulerRun();
+      setMsg({ kind: "ok", text: r.started ? "已开始检查，稍后刷新看结果" : "已有一轮在跑" });
+      setTimeout(() => reload(), 2500);
+    } catch (e) {
+      setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setBusy("");
+    }
+  };
+
   return (
     <div style={{ display: "grid", gap: 14 }}>
       {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
@@ -342,6 +356,44 @@ export default function MpAccounts() {
         <Stat label="代理池" value={healthData.proxies.total} />
         <Stat label="失败代理" value={healthData.proxies.counts.failed || 0} />
       </div>
+
+      <Card
+        title="自动续期"
+        sub={scheduler.note}
+        extra={
+          <button className="btn ghost sm" disabled={busy === "scheduler"} onClick={runScheduler}>
+            {busy === "scheduler" ? "启动中…" : "立即检查"}
+          </button>
+        }
+      >
+        <div className="row">
+          {scheduler.enabled
+            ? <Tag kind="ok">已开启</Tag>
+            : <Tag kind="warn">未开启</Tag>}
+          {scheduler.running && <Tag kind="info">正在检查</Tag>}
+          <span className="sub">每 {scheduler.interval_min} 分钟检查一次</span>
+          <span className="sub">上次：{fmt(scheduler.last_finished)}</span>
+          <span className="sub">下次：{fmt(scheduler.next_run)}</span>
+        </div>
+        {scheduler.last_error && <Notice kind="err">{scheduler.last_error}</Notice>}
+        {scheduler.last_results.length > 0 && (
+          <table style={{ marginTop: 10 }}>
+            <thead>
+              <tr><th>账号</th><th>结果</th><th>原因</th><th>剩余</th></tr>
+            </thead>
+            <tbody>
+              {scheduler.last_results.map((r) => (
+                <tr key={r.account_id}>
+                  <td>{r.label}</td>
+                  <td>{r.ok ? <Tag kind="ok">成功</Tag> : <Tag kind="warn">跳过/失败</Tag>}</td>
+                  <td className="sub">{r.reason} · {r.text}</td>
+                  <td className="num">{r.days_left == null ? "-" : `${r.days_left.toFixed(1)} 天`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </Card>
 
       <div className="row" style={{ justifyContent: "space-between" }}>
         <div className="row tight">

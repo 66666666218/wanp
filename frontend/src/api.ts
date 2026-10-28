@@ -25,6 +25,7 @@ import type {
   OutboundIp,
   ProbeResponse,
   Quota,
+  RenewSchedulerStatus,
   SourceHealth,
   RewritePayload,
   Stats,
@@ -330,6 +331,13 @@ export const api = {
     }),
 
   mpReport: (days = 14) => request<MpReport>(`/mp/renew/report?${q({ days })}`),
+
+  mpScheduler: () => request<RenewSchedulerStatus>("/mp/scheduler"),
+
+  mpSchedulerRun: () =>
+    request<{ ok: boolean; started: boolean; reason?: string }>("/mp/scheduler/run", {
+      method: "POST",
+    }),
 
   mpProxies: () => request<MpProxiesResponse>("/mp/proxies"),
 
