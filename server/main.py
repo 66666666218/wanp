@@ -32,6 +32,7 @@ from server.routers import (
     candidates,
     decisions,
     jobs as jobs_router,
+    mp,
     nurture,
     rewrite,
     system,
@@ -92,7 +93,7 @@ def create_app() -> FastAPI:
         return await call_next(request)
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
-                tasks, jobs_router):
+                tasks, jobs_router, mp):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)

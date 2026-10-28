@@ -7,6 +7,12 @@ import type {
   DecisionsResponse,
   Job,
   JobsResponse,
+  MpAccountsResponse,
+  MpHealth,
+  MpIdentityResponse,
+  MpJob,
+  MpProxiesResponse,
+  MpReport,
   NurturePayload,
   NurtureResponse,
   OutboundIp,
@@ -211,4 +217,119 @@ export const api = {
 
   jobs: (limit = 10) => request<JobsResponse>(`/jobs?${q({ limit })}`),
   job: (id: string) => request<Job>(`/jobs/${id}?log_tail=120`),
+
+  /* ------------------------------------------------------------ mp 登录态 / 续期 */
+  mpHealth: () => request<MpHealth>("/mp/health"),
+
+  mpAccounts: (days = 14) => request<MpAccountsResponse>(`/mp/accounts?${q({ days })}`),
+
+  mpEnable: (aid: number, enabled: boolean, note = "") =>
+    request<{ ok: boolean; enabled: boolean }>(`/mp/accounts/${aid}/enable`, {
+      method: "POST",
+      body: JSON.stringify({ enabled, note }),
+    }),
+
+  mpDelete: (aid: number) =>
+    request<{ ok: boolean; note: string }>(`/mp/accounts/${aid}`, { method: "DELETE" }),
+
+  mpImport: (body: {
+    cookie: string;
+    name?: string;
+    group?: string;
+    ua?: string;
+    proxy?: string;
+    dry_run?: boolean;
+    require_permit?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      dry_run?: boolean;
+      account: unknown;
+      permit: boolean;
+      write_ok?: boolean;
+      require_permit_ok?: boolean;
+      message: string;
+      reason?: string;
+    }>("/mp/import", { method: "POST", body: JSON.stringify(body) }),
+
+  mpLogin: (body: {
+    account_id?: number;
+    name?: string;
+    group?: string;
+    ua?: string;
+    proxy?: string;
+    timeout?: number;
+    require_permit?: boolean;
+  }) =>
+    request<{ job_id: string; state: string }>("/mp/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  mpJob: (id: string) => request<MpJob>(`/mp/jobs/${id}`),
+
+  /** 二维码图片直链（<img src> 用，带时间戳防缓存） */
+  mpJobQr: (id: string) => `/api/mp/jobs/${id}/qr?t=${Date.now()}`,
+
+  mpIdentity: () => request<MpIdentityResponse>("/mp/identity"),
+
+  mpRefreshProfile: (body: {
+    account_id: number;
+    group?: string;
+    ua?: string;
+    proxy?: string;
+  }) =>
+    request<{ ok: boolean; account: unknown; warning: string }>(
+      "/mp/refresh-profile",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  mpSwitch: (account_id: number, force = true) =>
+    request<{
+      ok: boolean;
+      reason: string;
+      text: string;
+      permit: boolean;
+      write_ok: boolean;
+      switched: boolean;
+      ret: number;
+      notes: string[];
+    }>("/mp/renew/switch", {
+      method: "POST",
+      body: JSON.stringify({ account_id, force }),
+    }),
+
+  mpReport: (days = 14) => request<MpReport>(`/mp/renew/report?${q({ days })}`),
+
+  mpProxies: () => request<MpProxiesResponse>("/mp/proxies"),
+
+  mpAddProxy: (body: { label: string; url: string; group?: string; note?: string }) =>
+    request<{ ok: boolean; id: number }>("/mp/proxies", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  mpDeleteProxy: (pid: number) =>
+    request<{ ok: boolean }>(`/mp/proxies/${pid}`, { method: "DELETE" }),
+
+  mpCheckProxies: (ids: number[] = []) =>
+    request<{
+      items: {
+        id: number;
+        label: string;
+        url: string;
+        status: string;
+        latency_ms: number;
+        exit_ip: string;
+        error: string;
+      }[];
+      count: number;
+      failed: number;
+    }>("/mp/proxies/check", { method: "POST", body: JSON.stringify({ ids }) }),
+
+  mpAssignProxy: (account_id: number, proxy_id: number) =>
+    request<{ ok: boolean; account?: unknown; warning: string }>("/mp/proxies/assign", {
+      method: "POST",
+      body: JSON.stringify({ account_id, proxy_id }),
+    }),
 };

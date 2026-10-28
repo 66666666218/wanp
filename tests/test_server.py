@@ -272,3 +272,27 @@ def test_choose_variant_prefers_fact_clean():
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMpRoutes(ServerTestBase):
+    def test_mp_health(self):
+        r = self.c.get("/api/mp/health")
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertIn("accounts", d)
+        self.assertIn("proxies", d)
+        self.assertIn("只建草稿", d["safety"])
+
+    def test_mp_accounts_never_leak_secrets(self):
+        r = self.c.get("/api/mp/accounts")
+        self.assertEqual(r.status_code, 200)
+        body = r.text
+        self.assertNotIn("slave_sid", body)
+        self.assertNotIn("data_ticket", body)
+        self.assertNotIn("cookies_blob", body)
+        self.assertIn("items", r.json())
+
+    def test_mp_proxies_and_identity(self):
+        self.assertEqual(self.c.get("/api/mp/proxies").status_code, 200)
+        self.assertEqual(self.c.get("/api/mp/identity").status_code, 200)
+        self.assertEqual(self.c.get("/api/mp/renew/report?days=7").status_code, 200)

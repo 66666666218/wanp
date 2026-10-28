@@ -430,3 +430,133 @@ export interface SourceHealth {
   warnings: string[];
   days: number;
 }
+
+
+/* ------------------------------------------------------------ mp 登录态 / 续期 */
+export interface MpProfileBrief {
+  viewport: string;
+  device_scale_factor?: number;
+  hardware_concurrency?: number;
+  device_memory?: number;
+  webgl_vendor?: string;
+  webgl_renderer?: string;
+  geolocation?: { latitude: number; longitude: number; accuracy: number };
+  vendor?: string;
+}
+
+export interface MpRenewLast {
+  id: number;
+  account_id: number;
+  action: string;
+  ok: number;
+  reason: string;
+  permit: number;
+  ret: number;
+  last_login_ts: number;
+  age_h: number | null;
+  days_left: number | null;
+  write_ok: number;
+  switched: number;
+  changed: number;
+  duration_ms: number;
+  note: string;
+  created_at: number;
+}
+
+export interface MpAccount {
+  id: number;
+  name: string;
+  nickname: string;
+  label: string;
+  bizuin: string;
+  enabled: boolean;
+  renew_owner: string;
+  has_fingerprint: boolean;
+  ua: string;
+  proxy: string;
+  proxy_raw: string;
+  proxy_group: string;
+  profile: MpProfileBrief;
+  note: string;
+  updated_at: number;
+  last?: MpRenewLast | null;
+  next_action?: string;
+  consecutive_fail?: number;
+  issues?: string[];
+  identity_ok?: boolean;
+}
+
+export interface MpAccountsResponse { items: MpAccount[]; count: number }
+
+export interface MpJob {
+  id: string;
+  kind: string;
+  state: "queued" | "running" | "waiting_scan" | "done" | "error";
+  message: string;
+  error: string;
+  result: Record<string, unknown>;
+  has_qr: boolean;
+  logs: string[];
+  created_at: number;
+  finished_at: number;
+}
+
+export interface MpProxy {
+  id: number;
+  label: string;
+  url: string;
+  group: string;
+  status: string;
+  latency_ms: number;
+  exit_ip: string;
+  last_check: number;
+  enabled: boolean;
+}
+
+export interface MpProxiesResponse {
+  items: MpProxy[];
+  count: number;
+  counts: Record<string, number>;
+}
+
+export interface MpIdentityResponse {
+  items: MpAccount[];
+  bad: number;
+  count: number;
+}
+
+export interface MpReportAccount {
+  account_id: number;
+  label: string;
+  attempts: number;
+  ok: number;
+  switched: number;
+  qr_attempts: number;
+  qr_ok: number;
+  consecutive_fail: number;
+  last: MpRenewLast | null;
+  next_action: string;
+  lifetimes_h: number[];
+}
+
+export interface MpReport {
+  days: number;
+  total: number;
+  ok: number;
+  deaths: number;
+  lifetimes_h: number[];
+  accounts: MpReportAccount[];
+}
+
+export interface MpHealth {
+  accounts: {
+    total: number;
+    enabled: number;
+    with_fingerprint: number;
+    with_proxy: number;
+    no_fingerprint: number;
+  };
+  proxies: { total: number; counts: Record<string, number> };
+  renew: { accounts: number; failed: number };
+  safety: string;
+}

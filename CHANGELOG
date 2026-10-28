@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-10-28 23:45] FEAT: Phase B-1/2——新增 `/api/mp/*`（账号/导入/扫码登录任务/二维码/身份/刷新/续期switch/报告/代理池/体检/绑定/健康）；后台 mp 任务独立于洗稿串行锁；新增前端 4 页「账号续期/身份指纹/代理池/首次引导」并接入导航与路由；前端已构建到 web/dist；真实页面巡检 0 报错 (Files: server/routers/mp.py, server/mp_jobs.py, server/schemas.py, server/main.py, frontend/src/api.ts, frontend/src/types.ts, frontend/src/App.tsx, frontend/src/components/Layout.tsx, frontend/src/components/ui.tsx, frontend/src/pages/MpAccounts.tsx, frontend/src/pages/MpIdentity.tsx, frontend/src/pages/MpProxy.tsx, frontend/src/pages/Onboarding.tsx, web/dist, tests/test_server.py)
+- [2026-10-28 23:45] TEST: 新增 mp 接口测试；全量 849 passed / 1 skipped
 - [2026-10-28 23:10] DOCS: 新增 `doc/自研公众号软件-完整功能规格-2026-10-28.md`——15 个模块（账号/身份/代理/续期/采集/决策/洗稿/配图/投放/稿件库/统计/养号/告警/设置/产品化）的完整 PRD、数据模型、API 面、调度、安全、桌面版/授权/团队版交付物、路线图与验收清单；逐项标注 ✅/🟡/❌ 现状 (Files: doc/自研公众号软件-完整功能规格-2026-10-28.md, README.md)
 
 - [2026-10-28 23:00] DOCS: P2 结论——稿件库/批量草稿/统计/UI/云同步在本项目已有等价物（outputs+rewrite_tasks、push-pending、stats/report、React 6 页），不重复造号续同款；1:1 复刻稿件库/标签/云同步属于另一个内容产品，不阻塞续期 (Files: doc/号续机制拆解与自研对比-2026-10-28.md)

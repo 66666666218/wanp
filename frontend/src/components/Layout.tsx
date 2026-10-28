@@ -7,10 +7,14 @@ import { useAccount } from "../hooks/useAccount";
 
 const NAV = [
   { to: "/", label: "概览", icon: "dashboard", title: "概览" },
+  { to: "/mp/accounts", label: "账号续期", icon: "account", title: "账号与自动续期" },
+  { to: "/mp/identity", label: "身份指纹", icon: "identity", title: "每号独立身份" },
+  { to: "/mp/proxies", label: "代理池", icon: "proxy", title: "代理池与健康检查" },
   { to: "/decide", label: "智能决策", icon: "decide", title: "今天该发什么" },
   { to: "/candidates", label: "选稿洗稿", icon: "pick", title: "从 redian 挑选题" },
   { to: "/tasks", label: "成稿管理", icon: "tasks", title: "成稿 / 投草稿箱" },
   { to: "/nurture", label: "养号稿", icon: "nurture", title: "原创养号稿（不带任何链接）" },
+  { to: "/onboarding", label: "首次引导", icon: "onboard", title: "从代理到 permit=1" },
   { to: "/settings", label: "设置自检", icon: "settings", title: "配置与连通性" },
 ];
 
@@ -54,6 +58,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const loc = useLocation();
   const { running } = useJob();
   const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
+  const isMp = loc.pathname.startsWith("/mp") || loc.pathname === "/onboarding";
 
   return (
     <div className="shell">
@@ -85,7 +90,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         <header className="topbar">
           <h1>{current?.title || "工作台"}</h1>
           <span className="spacer" />
-          <AccountSwitch />
+          {isMp ? <span className="tag plain">mp 登录态 · 本地 DB</span> : <AccountSwitch />}
           {running && <span className="tag info">任务进行中</span>}
           <span className="tag plain">本地 · 免登录</span>
         </header>

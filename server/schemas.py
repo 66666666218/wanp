@@ -72,3 +72,57 @@ class NurtureIn(BaseModel):
     push: bool = Field(False, description="生成后直接投草稿箱")
     force: bool = Field(False, description="忽略 3 天间隔, 立即生成")
     account_id: int = Field(0, description="目标公众号")
+
+
+# ---------------------------------------------------------------- mp 登录态 / 续期
+class MpImportIn(BaseModel):
+    cookie: str = Field(..., min_length=10, description="完整 Cookie 字符串")
+    name: str = ""
+    group: str = Field("", description="代理分组")
+    ua: str = ""
+    proxy: str = ""
+    dry_run: bool = False
+    require_permit: bool = True
+
+
+class MpLoginIn(BaseModel):
+    account_id: int = Field(0, description="覆盖已有号；0 = 按扫码结果新增/匹配")
+    name: str = ""
+    group: str = ""
+    ua: str = ""
+    proxy: str = ""
+    timeout: int = Field(300, ge=60, le=900)
+    require_permit: bool = True
+
+
+class MpRefreshProfileIn(BaseModel):
+    account_id: int
+    group: str = ""
+    ua: str = ""
+    proxy: str = ""
+
+
+class MpEnableIn(BaseModel):
+    enabled: bool
+    note: str = ""
+
+
+class MpProxyIn(BaseModel):
+    label: str = ""
+    url: str = Field(..., min_length=8, description="socks5://user:pass@host:port")
+    group: str = ""
+    note: str = ""
+
+
+class MpProxyCheckIn(BaseModel):
+    ids: list[int] = Field(default_factory=list, description="空 = 全部")
+
+
+class MpProxyAssignIn(BaseModel):
+    account_id: int
+    proxy_id: int = Field(..., ge=0, description="0 = 清空（本机 IP）")
+
+
+class MpSwitchIn(BaseModel):
+    account_id: int
+    force: bool = True
