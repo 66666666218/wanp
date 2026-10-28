@@ -728,10 +728,16 @@ def import_cookie(raw: str, name: str = "", log=print) -> MPAccount:
     s = session_from(acct)
 
     # 先确认登录态真的有效, 再花力气去提 token
+    # ★ 实测 2026-10-28: 手工从号续/浏览器抄 cookie 时最容易漏 `wxuin`;
+    #   同一份号续记录补上 wxuin 后就能拿到 token 并看到 permit=1。
+    if "wxuin" not in cookies:
+        log("  ! cookie 里没有 wxuin —— 号续/手工导出最容易漏这一项；"
+            "缺了通常拿不到 token，建议重新导出完整 cookie")
     ok, msg = probe(acct)
     if not ok:
         raise MPLoginError("校验cookie", f"cookie 无效: {msg}",
-                           "在浏览器里重新登录 mp 后台, 复制完整 cookie(注意别漏 key/ua_id/bizuin)")
+                           "重新导出完整 cookie，至少包含 bizuin/slave_sid/slave_user/"
+                           "wxuin/ua_id/uuid（号续的 cookie 也要带 wxuin）")
 
     acct.token = extract_token(s)
     acct.bizuin = _find_bizuin(s, cookies, acct.token)

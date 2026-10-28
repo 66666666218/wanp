@@ -203,7 +203,10 @@ def permit_hint(info: AcctInfo) -> str:
     if info.total_bound <= 1:
         return (f"permit=0：该登录微信只可见 {info.total_bound} 个账号（{detail}）。"
                 f"微信要求扫码微信绑定≥2 个账号（公众号/服务号/小程序任意组合）"
-                f"才会出现「免扫码切换」；请换一个绑定≥2 个账号的微信重新扫码并勾选。")
+                f"才会出现「免扫码切换」。最便宜的解法：用这个微信扫码申请"
+                f"「小程序测试号」（免费，会带 1 个小程序 + 1 个小游戏测试号），"
+                f"https://developers.weixin.qq.com/miniprogram/dev/devtools/sandbox.html"
+                f"，然后再扫公众号并勾选。")
     return (f"permit=0：该微信可见 {info.total_bound} 个账号（{detail}），"
             f"但登录时未勾选「免扫码切换」；请重新扫码并勾选。")
 

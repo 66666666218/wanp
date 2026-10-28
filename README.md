@@ -487,6 +487,13 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > `get_acct_list` 只有 1 项，代码无法接管第二个号。
 > 用 `mplogin --require-permit` / `mpimport --require-permit` 可当场验证，
 > permit=0 会返回码 2，不会把"这次接入"误判成可自动续期。
+>
+> **长效正解（2026-10-28 实证）**：`permit=1` 只要求扫码微信可见 **≥2 个账号**。
+> 最便宜的做法是用登录公众号的微信免费申请「小程序测试号」
+> （https://developers.weixin.qq.com/miniprogram/dev/devtools/sandbox.html ，
+> 会带 1 个小程序 + 1 个小游戏测试号），再扫公众号并勾选「免扫码切换」。
+> 号续之所以 9 个号全部 `permit=1`，就是每个号都绑了 2 个测试号；它不需要破解扫码。
+> 从号续导出的 cookie **必须带 `wxuin`**，少了会拿不到 token。
 
 结论三选一：`publish`（≥62 分且无拦截且还有配额）/ `hold`（先存着）/ `skip`（不值得发）。
 **硬性拦截**永远优先于分数：已出过稿、同资源或同标题 14 天内发过、本批重复、未换取我方盘链、标题踩平台硬红线。

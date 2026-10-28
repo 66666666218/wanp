@@ -1,5 +1,9 @@
 # 变更日志
 
+- [2026-10-28 13:23] FEAT: 找到长效续期的正解——给登录微信免费申请「小程序测试号」（带 1 小程序 + 1 小游戏测试号），使 `get_acct_list` 可见 ≥2 个账号，扫码时勾选「免扫码切换」即可 `permit=1`；实测号续完整 cookie（含 wxuin）导入后 `permit=1`，手工漏掉 wxuin 的同一份 cookie 则拿不到 token。已写入 permit 提示与文档 (Files: publishers/mp_renew.py, publishers/mp_session.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 13:23] DOCS: 排除两条伪路线——`bypass_wechat_qrcode_scanning` 的 `wap_sid2` 约 1 天过期、非 MP 后台流程；redian 的 wemp 客户端遇 200003 只要求重扫，没有续期实现 (Files: doc/mp后台接口备忘.md)
+- [2026-10-28 13:23] TEST: 全量 833 passed / 1 skipped
+
 - [2026-10-28 13:18] CHORE: 导入号1（只想安稳睡个觉）cookie——可写，但该登录上下文**只可见 1 个账号**，permit 结构性为 0（微信不显示「免扫码切换」），只能撑约 2.2 天；已与号6 的 4 账号上下文对照（同一 wxuin，差异来自登录上下文/权限） (Runtime: data/gzhzdfw.db)
 - [2026-10-28 13:18] DOCS: 记录实测结论——只允许扫一次时，必须选登录上下文能看到 ≥2 个账号的号；号1/2 当前上下文无法拿到 permit=1 (Files: doc/mp后台接口备忘.md)
 
