@@ -167,44 +167,70 @@ def collect_issues(accounts: Iterable[MPAccount] | None = None,
 def sync(issues: list[dict[str, Any]] | None = None) -> dict[str, int]:
     items = collect_issues() if issues is None else list(issues)
     now = time.time()
-    created = updated = resolved = 0
+    created = updated = resolved = suppressed = 0
     with db.session() as c:
         rows = c.execute(
             "SELECT * FROM alerts WHERE status IN ('open','acked')"
         ).fetchall()
         existing = {str(r["dedupe_key"]): r for r in rows}
+        # 手动“解决”后条件仍在：用 last_seen>0 表示“用户已关闭但问题没消失”，
+        # 不重复打开；等条件消失（last_seen 置 0）后再次出现才新建。
+        resolved_rows = c.execute(
+            "SELECT * FROM alerts WHERE status='resolved' ORDER BY id DESC"
+        ).fetchall()
+        resolved_map: dict[str, Any] = {}
+        for r in resolved_rows:
+            resolved_map.setdefault(str(r["dedupe_key"]), r)
+
         seen: set[str] = set()
         for it in items:
             key = str(it["dedupe_key"])
             seen.add(key)
             row = existing.get(key)
             if row is None:
+                old = resolved_map.get(key)
+                if old is not None and float(old["last_seen"] or 0) > 0:
+                    c.execute(
+                        """UPDATE alerts SET level=?, kind=?, title=?, detail=?,
+                           account_id=?, proxy_id=?, last_seen=?, updated_at=?
+                           WHERE id=?""",
+                        (it["level"], it["kind"], it["title"], it["detail"],
+                         it["account_id"], it["proxy_id"], now, now,
+                         int(old["id"])),
+                    )
+                    suppressed += 1
+                    continue
                 c.execute(
                     """INSERT INTO alerts
                        (dedupe_key, level, kind, title, detail, account_id,
-                        proxy_id, status, muted_until, created_at, updated_at)
-                       VALUES (?,?,?,?,?,?,?,'open',0,?,?)""",
+                        proxy_id, status, muted_until, last_seen, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,'open',0,?,?,?)""",
                     (key, it["level"], it["kind"], it["title"], it["detail"],
-                     it["account_id"], it["proxy_id"], now, now),
+                     it["account_id"], it["proxy_id"], now, now, now),
                 )
                 created += 1
             else:
                 c.execute(
                     """UPDATE alerts SET level=?, kind=?, title=?, detail=?,
-                       account_id=?, proxy_id=?, updated_at=? WHERE id=?""",
+                       account_id=?, proxy_id=?, last_seen=?, updated_at=? WHERE id=?""",
                     (it["level"], it["kind"], it["title"], it["detail"],
-                     it["account_id"], it["proxy_id"], now, int(row["id"])),
+                     it["account_id"], it["proxy_id"], now, now, int(row["id"])),
                 )
                 updated += 1
         for key, row in existing.items():
             if key not in seen:
                 c.execute(
-                    "UPDATE alerts SET status='resolved', updated_at=? WHERE id=?",
+                    "UPDATE alerts SET status='resolved', last_seen=0, updated_at=? "
+                    "WHERE id=?",
                     (now, int(row["id"])),
                 )
                 resolved += 1
+        # 已解决且本轮没看到 → 记录“条件已消失”，下次出现可新建
+        for key, row in resolved_map.items():
+            if key not in seen and float(row["last_seen"] or 0) != 0:
+                c.execute("UPDATE alerts SET last_seen=0 WHERE id=?", (int(row["id"]),))
     return {"created": created, "updated": updated, "resolved": resolved,
-            "active": len(items)}
+            "suppressed": suppressed, "active": len(items)}
 
 
 def _where(status: str) -> tuple[str, list[Any]]:
@@ -268,9 +294,9 @@ def get(alert_id: int) -> dict[str, Any] | None:
 def ack(alert_id: int, actor: str = "local") -> bool:
     with db.session() as c:
         cur = c.execute(
-            "UPDATE alerts SET status='acked', acked_by=?, acked_at=?, updated_at=? "
-            "WHERE id=? AND status IN ('open','acked')",
-            (actor, time.time(), time.time(), int(alert_id)),
+            "UPDATE alerts SET status='acked', acked_by=?, acked_at=?, "
+            "last_seen=?, updated_at=? WHERE id=? AND status IN ('open','acked')",
+            (actor, time.time(), time.time(), time.time(), int(alert_id)),
         )
         return cur.rowcount > 0
 
@@ -278,9 +304,9 @@ def ack(alert_id: int, actor: str = "local") -> bool:
 def resolve(alert_id: int, actor: str = "local") -> bool:
     with db.session() as c:
         cur = c.execute(
-            "UPDATE alerts SET status='resolved', acked_by=?, acked_at=?, updated_at=? "
-            "WHERE id=? AND status!='resolved'",
-            (actor, time.time(), time.time(), int(alert_id)),
+            "UPDATE alerts SET status='resolved', acked_by=?, acked_at=?, "
+            "last_seen=?, updated_at=? WHERE id=? AND status!='resolved'",
+            (actor, time.time(), time.time(), time.time(), int(alert_id)),
         )
         return cur.rowcount > 0
 

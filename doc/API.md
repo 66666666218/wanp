@@ -574,13 +574,14 @@
   }],
   "count": 1,
   "summary": {"err": 1, "warn": 2, "info": 0, "open": 3, "acked": 0, "active": 3},
-  "sync": {"created": 3, "updated": 0, "resolved": 0, "active": 3}
+  "sync": {"created": 3, "updated": 0, "resolved": 0, "suppressed": 0, "active": 3}
 }
 ```
 
 - 每次 GET 先做一次幂等同步：账号缺指纹/无代理、续期 dead/switch_failed/permit=0/即将到期、
   代理 failed/slow/过期/3 天内到期、代理池为空、授权失效都会生成告警。
 - 同一问题 `dedupe_key` 稳定；条件消失自动 `resolved`，再出现时新建一条。
+- 手动「解决」后若条件仍在，后续同步只更新 `last_seen`、不会重开；等条件消失后再出现才新建。
 - `status`：`active`（默认，open+acked）/ `open` / `acked` / `resolved` / `all`。
 - 已确认的告警不会被后续同步重新打开；`mute` 只影响展示与计数。
 

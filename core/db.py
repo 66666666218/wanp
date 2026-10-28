@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     muted_until  REAL DEFAULT 0,
     acked_by     TEXT DEFAULT '',
     acked_at     REAL DEFAULT 0,
+    last_seen    REAL DEFAULT 0,               -- 最近一次同步仍看到该问题；0=条件已消失
     created_at   REAL,
     updated_at   REAL
 );
@@ -338,6 +339,11 @@ def _migrate(c: sqlite3.Connection) -> None:
     acols = {r[1] for r in c.execute("PRAGMA table_info(mp_accounts)")}
     if acols and "tags" not in acols:
         c.execute("ALTER TABLE mp_accounts ADD COLUMN tags TEXT DEFAULT ''")
+
+    # 告警后加的列（老库补齐）
+    alcols = {r[1] for r in c.execute("PRAGMA table_info(alerts)")}
+    if alcols and "last_seen" not in alcols:
+        c.execute("ALTER TABLE alerts ADD COLUMN last_seen REAL DEFAULT 0")
 
 
 @contextmanager

@@ -83,6 +83,27 @@ def test_ack_survives_resync(alert_db):
     assert alerts.summary()["acked"] >= 1
 
 
+def test_manual_resolve_suppresses_until_condition_disappears(alert_db):
+    one = issue(key="k-manual")
+    alerts.sync([one])
+    aid = alerts.list_alerts("open")["items"][0]["id"]
+    assert alerts.resolve(aid)
+
+    # 条件还在：不新建、不重开
+    r = alerts.sync([one])
+    assert r["created"] == 0 and r["suppressed"] == 1
+    assert alerts.get(aid)["status"] == "resolved"
+
+    # 条件消失一轮
+    alerts.sync([])
+    assert alerts.get(aid)["last_seen"] == 0
+
+    # 再次出现 → 新开一条
+    r = alerts.sync([one])
+    assert r["created"] == 1
+    assert alerts.list_alerts("open")["count"] == 1
+
+
 def test_resolve_and_mute(alert_db):
     alerts.sync([issue(key="k")])
     aid = alerts.list_alerts("open")["items"][0]["id"]
