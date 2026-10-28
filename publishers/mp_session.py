@@ -93,6 +93,9 @@ class MPAccount:
     updated_at: float = 0.0
     note: str = ""
     enabled: bool = True          # 封号/停用的号置 False，调度与续期都会跳过
+    #: 谁负责续期：self=本项目 switch；haoxu=号续续期，本项目只同步凭证、不 switch
+    #: ★ 两边同时 switch 会互相作废 session，必须二选一。
+    renew_owner: str = "self"
 
     @property
     def configured(self) -> bool:

@@ -501,6 +501,11 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > 本项目对应支持：`MP_PROXY`（留空复用 `WX_PROXY`）、`MP_UA`（默认 Chrome 140）、
 > 以及导入号续时带上的 `fingerprint`。三层不一致时，即使 cookie 有效，
 > `switch` 也可能被当成异常登录。
+>
+> **号续负责续期、本项目只同步（推荐，零冲突）**：号已经在号续里登录过时，
+> 每天号续 00:01 续完后跑 `python main.py mpimport-haoxu --sync`，本项目只导入
+> 最新 cookie/token/fingerprint 并标成 `renew_owner=haoxu`，`mpkeepalive` 会跳过这些号。
+> 如需本项目接管，用 `mpimport-haoxu --account N --renew`，并在号续里关掉该号续期。
 
 结论三选一：`publish`（≥62 分且无拦截且还有配额）/ `hold`（先存着）/ `skip`（不值得发）。
 **硬性拦截**永远优先于分数：已出过稿、同资源或同标题 14 天内发过、本批重复、未换取我方盘链、标题踩平台硬红线。

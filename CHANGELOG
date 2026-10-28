@@ -1,5 +1,9 @@
 # 变更日志
 
+- [2026-10-28 17:22] FEAT: 号续凭证同步模式——`mpimport-haoxu --sync` 只读号续本地库，导入最新 cookie/token/fingerprint 并把账号标成 `renew_owner=haoxu`；`mpkeepalive` 自动跳过这些号（两边同时 switch 会互相作废 session）；默认导入也按号续归属处理，只有 `--renew` 才由本项目接管并提示去号续关掉该号续期；`mpls` 显示"[续期由号续负责]" (Files: publishers/mp_session.py, publishers/mp_store.py, main.py, tests/test_haoxu.py, README.md, doc/mp后台接口备忘.md)
+- [2026-10-28 17:22] DOCS: 写明两种续期归属模式（号续续期+本项目只同步 / 本项目接管）及前提：号必须已经在号续里登录过；当前 5 个号不在号续库，需先登进号续 (Files: doc/mp后台接口备忘.md, README.md)
+- [2026-10-28 17:22] TEST: 新增 renew_owner 持久化测试；全量 835 passed / 1 skipped
+
 - [2026-10-28 13:31] FEAT: 补齐号续同款"三层身份"——mp 后台请求支持固定出口代理 `MP_PROXY`（留空复用 `WX_PROXY`）、UA 可配 `MP_UA`（默认 Chrome 140）并自动带匹配的 `sec-ch-ua`；登录浏览器也走代理并固定 `zh-CN/Asia/Shanghai`。`_fingerprint()` 继续优先用号续导入的 fingerprint。说明：这三层只保证有 permit 后 switch 不被拒，不产生 permit=1 (Files: config/settings.py, publishers/mp_session.py, .env.example, tests/test_mp_session.py, README.md, doc/mp后台接口备忘.md)
 - [2026-10-28 13:31] DOCS: 解释号续"内置浏览器"的真实作用——它只用于登录/抓 cookie/生成指纹，每日续期是纯 HTTP；稳定续期靠 cookie+指纹+代理三层一致 (Files: doc/mp后台接口备忘.md, README.md)
 - [2026-10-28 13:31] TEST: 新增代理/UA 头测试；全量 834 passed / 1 skipped

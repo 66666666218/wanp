@@ -307,6 +307,25 @@ GET  /cgi-bin/home?t=home/index&lang=zh_CN&token=..
 - 第三方平台 `authorizer_refresh_token` 是官方长期方案，但需要企业主体、
   第三方平台 AppID/Secret、号主授权，属于另一套（官方 API）路线，不是 cookie 路线。
 
+### 模式选择：号续负责续期 vs 本项目接管（2026-10-28）
+- **前提**：号必须已经在号续里登录过，号续库里才有它的 cookie/token/fingerprint。
+  本项目只读 `%APPDATA%/haoxu/haoxu.db`，不修改号续。
+- **模式 A（推荐，零冲突）：号续续期，本项目只同步**
+  ```bash
+  python main.py mpimport-haoxu --sync        # 号续每天 00:01 续完后跑一次
+  ```
+  - 同步会导入最新 cookie/token/fingerprint，并把账号标成 `renew_owner=haoxu`；
+  - `mpkeepalive` 会**自动跳过**这些号，不会两边同时 `switch` 互相顶号；
+  - 本项目用这份凭证发稿，凭证随号续每天刷新。
+- **模式 B（本项目接管）**
+  ```bash
+  python main.py mpimport-haoxu --account 6 --renew
+  ```
+  - 立即 `switch` 验证一次，`renew_owner` 改成 `self`；
+  - **必须在号续里关掉该号的自动续期**，否则两边会互相作废 session。
+- 默认导入（不带 `--sync`/`--renew`）按**模式 A**处理（owner=haoxu），避免误接管。
+- 当前 5 个号不在号续库里；要读凭证，先把它们逐个登进号续。
+
 ### 本项目的续期策略（2026-10-28 起：按观测寿命而不是固定 4 天）
 - **真实到期** = `last_login_time + 会话寿命`。寿命不是固定 4 天：
   号 4/5 实测 **97h（4.05 天）**，号 6 实测 **54h（2.25 天）**，所以 4 天只是上限。
@@ -341,6 +360,7 @@ python main.py mpkeepalive --account 4 --qr --qr-timeout 300  # 单号扫码续�
 python main.py mprenew-report --days 14     # 续期流水: 成功率/观测寿命/下一步
 python main.py mplogin --account 1 --require-permit  # 一次扫码必须 permit=1，否则返回 2
 python main.py mpadopt --account 1 [--apply]         # 一次登录接管可见的所有公众号（实验）
+python main.py mpimport-haoxu --sync                # 号续续期+本项目只同步（不 switch，零冲突）
 python main.py mpimport-haoxu --list        # 列出号续里的账号（只读）
 python main.py mpimport-haoxu --renew       # 导入匹配的号续 cookie 并验证 switch
 python main.py mpexport --account 4 --out 4.json   # 导出 cookie（含 token，仅本机保存）

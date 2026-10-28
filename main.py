@@ -1751,8 +1751,10 @@ def cmd_mpls(a: argparse.Namespace) -> int:
         alias = (f"  别名={x.name}" if x.nickname and x.name
                  and x.name != x.nickname else "")
         off = "" if x.enabled else "  （已停用，不参与调度/续期）"
+        owner = ("  [续期由号续负责]" if getattr(x, "renew_owner", "self") == "haoxu"
+                 else "")
         print(f"  {star} id={x.id}  {shown}  bizuin={x.bizuin}  "
-              f"更新于 {x.age_text()}{alias}{tag}{off}")
+              f"更新于 {x.age_text()}{alias}{tag}{off}{owner}")
     if a.probe:
         print("\n== 逐个探测（只读，不写任何东西）==")
         from publishers import mp_renew
@@ -1812,6 +1814,51 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
                   f"switch_on={int(x.switch_on)} status={x.status}")
         return 0
 
+    # ---- 模式 S: 只同步（号续负责续期，本项目只拿凭证去发稿）----
+    # ★ 这是"登进号续、我读凭证"的正确姿势：号续每天 00:01 自己 switch，
+    #   本项目只把最新的 cookie/token/fingerprint 抄过来用，**绝不 switch**。
+    #   两边同时 switch 会互相作废 session，所以同步后把 renew_owner 标成 haoxu，
+    #   mpkeepalive 会跳过这些号。
+    if getattr(a, "sync", False):
+        accts = mp_store.list_enabled()
+        if a.account:
+            one = mp_store.get(a.account)
+            if not one:
+                print(f"  id={a.account} 不存在")
+                return 1
+            accts = [one]
+        synced = miss = 0
+        for acct in accts:
+            h = haoxu.find_for(acct, items)
+            if not h or not h.cookie or not h.bizuin:
+                print(f"  - {acct.label}: 号续里没有匹配/不完整（bizuin={acct.bizuin}）")
+                miss += 1
+                continue
+            age = ((_time.time() - h.last_renew_ts) / 3600
+                   if h.last_renew_ts else None)
+            print(f"  → {acct.label} ← 号续「{h.label}」bizuin={h.bizuin} "
+                  + (f"最近续期 {age:.1f}h 前" if age is not None else "无续期记录"))
+            if a.dry_run:
+                synced += 1
+                continue
+            acct.cookies = dict(h.cookie)
+            if h.token:
+                acct.token = h.token
+            if h.fingerprint:
+                acct.fingerprint = h.fingerprint
+            acct.renew_owner = "haoxu"
+            acct.note = "haoxu-sync"
+            acct.updated_at = _time.time()
+            mp_store.save(acct)
+            # 只读探测 permit；不 switch（switch 交给号续）
+            print(f"    已同步 · {mp_renew.describe_permit(acct)}")
+            synced += 1
+        print(f"\n同步 {synced} 个，未匹配 {miss} 个"
+              + ("（dry-run，未写库）" if a.dry_run else ""))
+        print("  号续负责续期；本项目 mpkeepalive 会跳过这些号，避免两边 switch 互相顶号。")
+        print("  如需本项目接管：mpimport-haoxu --account N --renew，并在号续里关掉该号续期。")
+        return 0
+
     # ---- 模式 A: 把号续里所有在用号作为新账号导入 ----
     if a.add_all:
         existing = {str(x.bizuin or "") for x in mp_store.list_all() if x.bizuin}
@@ -1830,7 +1877,8 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
                 continue
             acct = MPAccount(name=h.name, nickname=h.name, bizuin=h.bizuin,
                              cookies=dict(h.cookie), token=h.token,
-                             fingerprint=h.fingerprint, note="haoxu", enabled=True)
+                             fingerprint=h.fingerprint, note="haoxu", enabled=True,
+                             renew_owner=("self" if a.renew else "haoxu"))
             aid = mp_store.save(acct)
             added += 1
             if a.renew:
@@ -1874,11 +1922,17 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
             acct.token = h.token
         if h.fingerprint:
             acct.fingerprint = h.fingerprint
+        # 默认认为号续负责续期（它是 cookie 的来源，且每天在 switch）；
+        # 只有显式 --renew 才是"本项目接管"，并在下面提示去号续关掉该号续期。
+        acct.renew_owner = "self" if a.renew else "haoxu"
         acct.note = "haoxu"
         acct.updated_at = _time.time()
         mp_store.save(acct)
         desc = mp_renew.describe_permit(acct)
         print(f"    已导入 · {desc}")
+        if a.renew:
+            print("    ⚠ 本项目已接管续期：请在号续里关掉该号的自动续期，"
+                  "否则两边 switch 会互相顶号。")
         if a.renew:
             res = mp_renew.renew(acct, force_switch=True)
             mp_renew.save_if_changed(acct, res)
@@ -2120,6 +2174,17 @@ def cmd_mpkeepalive(a: argparse.Namespace) -> int:
     long_login: list[str] = []
     stale: list[str] = []
     stale_labels: list[str] = []
+    # ★ 号续负责续期的号：本项目只同步凭证、不 switch，否则两边会互相顶号。
+    external = [x for x in accts if getattr(x, "renew_owner", "self") == "haoxu"]
+    if external:
+        print(f"  ℹ {len(external)} 个号由号续续期，本项目跳过 switch: "
+              f"{', '.join(x.label for x in external)}")
+        print("    如需本项目接管：mpimport-haoxu --account N --renew，"
+              "并在号续里关掉该号自动续期。")
+    accts = [x for x in accts if getattr(x, "renew_owner", "self") != "haoxu"]
+    if not accts:
+        print("  本轮没有需要本项目续期的号（全部由号续负责或已停用）。")
+        return 0
     warn_h = float(settings.mp_renew_warn_hours)
     stale_h = float(settings.mp_renew_stale_hours)
     state = mp_renew.load_state()
@@ -3137,6 +3202,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--add-all", action="store_true",
                    help="把号续里所有在用号作为新账号导入（已存在的跳过）")
     p.add_argument("--list", action="store_true", help="只列出号续里的账号")
+    p.add_argument("--sync", action="store_true",
+                   help="只同步号续的最新凭证（号续负责续期，本项目不 switch）")
     p.add_argument("--dry-run", action="store_true", help="只匹配，不写库")
     p.add_argument("--renew", action="store_true", help="导入后立即验证 switch 续期")
     p.set_defaults(fn=cmd_mpimport_haoxu)

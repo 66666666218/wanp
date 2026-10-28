@@ -49,3 +49,19 @@ def test_missing_db_returns_empty(monkeypatch, tmp_path):
     monkeypatch.setenv("HAOXU_DB", str(tmp_path / "nope.db"))
     assert haoxu.available() is False
     assert haoxu.list_accounts() == []
+
+
+def test_renew_owner_roundtrip(tmp_path, monkeypatch):
+    """号续负责续期的号要能持久化 renew_owner，mpkeepalive 据此跳过 switch。"""
+    from config.settings import settings
+    from publishers import mp_store
+
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    a = MPAccount(name="号X", bizuin="123456", cookies={"slave_sid": "s"},
+                  token="tok", fingerprint="fp", renew_owner="haoxu")
+    aid = mp_store.save(a)
+    got = mp_store.get(aid)
+    assert got is not None and got.renew_owner == "haoxu"
+    got.renew_owner = "self"
+    mp_store.save(got)
+    assert mp_store.get(aid).renew_owner == "self"
