@@ -30,7 +30,7 @@ def _dec_token(value: str) -> str:
     from publishers.mp_session import _decrypt
 
     plain = _decrypt(text[4:])
-    return plain if isinstance(plain, str) else text
+    return plain if isinstance(plain, str) else ""
 
 
 def _row(r) -> MPAccount:

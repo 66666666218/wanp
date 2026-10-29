@@ -996,7 +996,7 @@ def _dec_proxy_url(value: str) -> str:
     from publishers.mp_session import _decrypt
 
     plain = _decrypt(text[4:])
-    return plain if isinstance(plain, str) else text
+    return plain if isinstance(plain, str) else ""
 
 
 def add_proxy(label: str, url: str, note: str = "", group_name: str = "",
