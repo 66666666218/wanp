@@ -458,7 +458,7 @@ python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 
 1. 每 `BURST_CHECK_MIN`（默认 10 分钟）只读扫一遍候选；
 2. `max(本文阅读, 同题/同资源最高阅读) ≥ BURST_READ`（默认 1000）→ 判为爆款；
-3. **立即出稿（3 版）、自动选定并投进草稿箱**（`BURST_AUTO_PUSH=1`），仍然**只建草稿、不群发**；
+3. **立即出稿（默认 2 版，`DEFAULT_VARIANTS`）、自动选定并投进草稿箱**（`BURST_AUTO_PUSH=1`），仍然**只建草稿、不群发**；
 4. 写 `data/burst_alerts.jsonl` + 日志；配置 `BURST_ALERT_WEBHOOK` 后同时推送
    飞书 / ServerChan / 通用 webhook（`BURST_ALERT_KIND`）。
 
@@ -807,7 +807,7 @@ python main.py ref "身高差模拟器"        # 预览这条选题会拿到哪�
 | 维度 | 按号之后的行为 |
 |---|---|
 | 已处理进度 | A 号发过的资源，B 号还能发（否则两个号变成一个号 + 一个摆设） |
-| 每日配额 | 3 篇/天/号，A 号吃满不连累 B 号 |
+| 每日配额 | 2 篇/天/号；可用 `DAILY_QUOTA_OVERRIDES=5:3,6:3` 给强号单独提量 |
 | 养号节奏 | 每个号各自的 3 天周期，A 号昨天出过不拖住 B 号 |
 | 养号方向池 | 各写各的 24 个立意 |
 | 决策因子 | "账号匹配"、同资源冷却只看这个号的历史 |
@@ -815,6 +815,9 @@ python main.py ref "身高差模拟器"        # 预览这条选题会拿到哪�
 
 ```ini
 PER_ACCOUNT_PROGRESS=1      # 1=每个号各自进度与配额(默认) / 0=全局唯一进度
+DAILY_QUOTA=2               # 全局每号每天推进几篇(按 2026-10-29 阅读复盘从 3 降到 2)
+DAILY_QUOTA_OVERRIDES=5:3,6:3  # 按号覆盖：强号保留 3，弱号跟全局 2
+DEFAULT_VARIANTS=2          # 每篇生成几版(实测只选 0.9 版建草稿, 2 版足够)
 CROSS_ACCOUNT_COOLDOWN=0    # 0=同一资源允许多号发(当前) / 1=换号也算 14 天冷却
 CROSS_ACCOUNT_DEDUP=1       # 1=自己抄自己也算撞车(换号也算) / 0=仅本号
 DECIDE_MAX_PER_TOPIC=6      # 同一 4-gram 题材簇每天最多几篇(跨号软上限, 0=关闭)
@@ -1098,9 +1101,14 @@ python main.py cron --no-agent           # 关掉决策, 退回按时间排序�
 python main.py cron --account 2          # 全部产出落到第 2 个号
 ```
 
+**每日固定出稿时间**：Windows 计划任务 `gzhzdfw-sampling` 每天 **05:00** 跑
+`cron --once --all-accounts --push`，把当天配额内的草稿准备好；发布窗口按
+`doc/策略-2026-10-26.md` 的实测建议：日更系列 **06:00–08:00**，工具/模拟器 10:00 前后补一条。
+爆款加急仍由 `gzhzdfw-burst` 每 10 分钟独立检查。
+
 调度默认走智能决策：每轮先评估候选池，只对 `publish` 的动手。**每日配额**
-（`DAILY_QUOTA`，默认 3）按"今天已推进篇数"消耗——洗完不投也算推进，否则在
-`AUTO_PUSH=0` 的默认模式下配额永不消耗，一小时一轮会一天产出几十篇。
+（`DAILY_QUOTA`，默认 2；可用 `DAILY_QUOTA_OVERRIDES` 按号覆盖）按"今天已推进篇数"消耗——洗完不投也算推进，否则在
+`AUTO_PUSH=0` 的默认模式下配额永不消耗，多轮调度会一天产出几十篇。
 养号稿**不占**这个配额：它按自己的 `NURTURE_INTERVAL_DAYS`（默认 3 天）走，每轮开头检查一次是否到期。
 
 自动投放规则（四道闸）：**未命中合规红线**（诱导/夸大）→ **未与已出稿撞车** → 同篇多版里优先"合规通过 + 事实干净"的那版 → **原创度**。

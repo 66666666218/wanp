@@ -415,7 +415,7 @@ def agent():
     rows = ds[:60]
     # 配额已满时 publish 全被降级成 hold, 页面必须解释清楚, 否则看起来像"今天没有值得发的"
     qualified = sum(1 for d in ds if not d.blocks and d.score >= settings.decide_pass)
-    used, cap = db.advanced_today(), settings.daily_quota
+    used, cap = db.advanced_today(), settings.quota_for(None)
     quota = {
         "used": used, "cap": cap, "full": used >= cap, "would": qualified,
         "drafted": db.drafted_today(),

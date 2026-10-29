@@ -105,6 +105,13 @@
 
 ## 关键接口
 
+### GET `/config` — 按号配额（2026-10-29 变更）
+
+`?account_id=` 指定时，`agent.daily_quota` 返回该号的**生效值**：命中
+`DAILY_QUOTA_OVERRIDES`（如 `5:3,6:3`）则用覆盖值，否则用全局 `DAILY_QUOTA`。
+响应新增 `agent.daily_quota_overrides`（`{"5": 3, "6": 3}`）。`GET /stats` 的
+`quota_cap`、`GET /decisions` 的配额汇总同口径。
+
 ### GET `/tasks` — 成稿列表
 
 **Query**

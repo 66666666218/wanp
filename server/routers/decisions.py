@@ -68,7 +68,7 @@ def decisions(days: int = Query(7, ge=1, le=90),
     ds = decider.evaluate(days=days, pool=pool or settings.decide_pool, account_id=account_id)
     # 配额口径与评估口径保持一致：按号算就只看这个号
     acct = account_id if settings.per_account_progress else None
-    used, cap = db.advanced_today(acct), settings.daily_quota
+    used, cap = db.advanced_today(acct), settings.quota_for(acct)
     qualified = sum(1 for d in ds if not d.blocks and d.score >= settings.decide_pass)
     return {
         "items": [_decision(d) for d in ds],

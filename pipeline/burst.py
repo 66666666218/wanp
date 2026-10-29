@@ -275,7 +275,7 @@ def _acct(account_id: int) -> int:
 def _quota_full(account_id: int) -> bool:
     acct = account_id if settings.per_account_progress else None
     try:
-        return db.advanced_today(acct) >= settings.daily_quota
+        return db.advanced_today(acct) >= settings.quota_for(acct)
     except Exception:  # noqa: BLE001
         return False
 

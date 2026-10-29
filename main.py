@@ -970,7 +970,7 @@ def cmd_check(a: argparse.Namespace) -> int:
 
         acct = _dsp._target_id(0)
     scope = "本号" if acct is not None else "全部账号"
-    print(f"  每日配额: {db.advanced_today(acct)}/{settings.daily_quota} 已推进"
+    print(f"  每日配额: {db.advanced_today(acct)}/{settings.quota_for(acct)} 已推进"
           f"(其中投草稿 {db.drafted_today(acct)}) · 统计口径: {scope}")
     print(f"  多账号: 进度按号={'是' if settings.per_account_progress else '否(全局唯一)'}"
           f"  ·  同资源冷却={'跨账号' if settings.cross_account_cooldown else '仅本号'}"

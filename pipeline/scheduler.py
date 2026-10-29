@@ -417,7 +417,10 @@ def start(interval_min: int = 0, once: bool = False, days: int = 2,
     _log(f"调度启动: 每 {interval} 分钟一轮 · 每轮最多 {limit} 篇 · 每篇 {variants} 版 · "
           f"自动投草稿={'是' if push else '否'} · 决策={'智能' if agent else '按时间'}")
     _log(f"目标账号: {targets if all_accounts else targets[0]}")
-    _log(f"每日配额 {settings.daily_quota} 篇/号 · 同资源冷却 {settings.cooldown_days} 天 · "
+    _log(f"每日配额 {settings.daily_quota} 篇/号"
+         + (f"（按号覆盖 {settings.daily_quota_overrides}）"
+            if settings.daily_quota_overrides else "")
+         + f" · 同资源冷却 {settings.cooldown_days} 天 · "
           f"养号稿每 {settings.nurture_interval_days} 天一篇"
           f"{'(含自动投放)' if settings.auto_push else '(只出稿)'}")
     if not once:

@@ -605,7 +605,7 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
     cool_keys, cool_titles = cooldown_sets(settings.cooldown_days,
                                            account_id=None if settings.cross_account_cooldown else acct)
     used = db.advanced_today(acct)
-    cap = quota if quota is not None else settings.daily_quota
+    cap = quota if quota is not None else settings.quota_for(acct)
     # 今天已经发出去的类目也要占坑位 —— 否则每小时一轮调度里
     # 每轮都看到"本批没有重复类目", 一天下来照样全是同一类。
     try:
@@ -904,7 +904,7 @@ def explain(ds: list[Decision], limit: int = 0, account_id: int | None = None) -
     acct = account_id if settings.per_account_progress else None
     scope = f"账号 {account_id}" if acct is not None else "全部账号"
     lines.append(f"\n共 {len(rows)} 条 · 建议发 {n_pub} · 存着 {n_hold} · 弃 {n_skip} "
-                 f"· {scope}今日已推进 {db.advanced_today(acct)}/{settings.daily_quota}"
+                 f"· {scope}今日已推进 {db.advanced_today(acct)}/{settings.quota_for(acct)}"
                  f"(其中投草稿 {db.drafted_today(acct)})")
     dist = cat_distribution(rows)
     if dist:

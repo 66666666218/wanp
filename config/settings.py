@@ -41,6 +41,31 @@ def _get(key: str, default: str = "") -> str:
     return os.getenv(key) or _local_env.get(key) or _redian_env.get(key) or default
 
 
+def _parse_quota_overrides(raw: str) -> dict[int, int]:
+    """解析按号配额: `5:3,6:3`(也接受 `5=3` / 中文逗号)。
+
+    为什么需要: 全局 DAILY_QUOTA 只能定一个值, 但实测强号(号5/6)篇均阅读
+    128/156, 弱号(号1/2/4)只有 29-44。给弱号降量、强号保量, 才能在不增加
+    总量的前提下把配额放到有效账号上。
+    """
+    out: dict[int, int] = {}
+    for part in (raw or "").replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        sep = ":" if ":" in part else ("=" if "=" in part else "")
+        if not sep:
+            continue
+        key, val = part.split(sep, 1)
+        try:
+            account_id, quota = int(key.strip()), int(val.strip())
+        except ValueError:
+            continue
+        if account_id > 0 and quota >= 0:
+            out[account_id] = quota
+    return out
+
+
 @dataclass
 class Settings:
     # ---- 数据源 ----
@@ -223,6 +248,23 @@ class Settings:
     # ---- 智能决策(agent) ----
     # 每天最多自动推进几篇(防刷屏)
     daily_quota: int = field(default_factory=lambda: int(_get("DAILY_QUOTA", "3")))
+    # 按号覆盖每日配额, 如 `5:3,6:3`; 未列出的号用 daily_quota。
+    daily_quota_overrides: dict[int, int] = field(
+        default_factory=lambda: _parse_quota_overrides(_get("DAILY_QUOTA_OVERRIDES", "")))
+
+    def quota_for(self, account_id: int | None) -> int:
+        """按号取每日配额。
+
+        account_id=None 表示全局口径(per_account_progress=0 时), 直接用全局值;
+        指定账号时优先 DAILY_QUOTA_OVERRIDES, 没配则回落到 DAILY_QUOTA。
+        """
+        if account_id is None:
+            return self.daily_quota
+        try:
+            return self.daily_quota_overrides.get(int(account_id), self.daily_quota)
+        except (TypeError, ValueError):
+            return self.daily_quota
+
     # 推荐池大小: 每次评估多少个候选
     decide_pool: int = field(default_factory=lambda: int(_get("DECIDE_POOL", "60")))
     # 同一资源(标题归一后)多少天内不再重复发
