@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
+import sys
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Any
@@ -311,6 +312,28 @@ def _project_root():
     return Path(__file__).resolve().parent.parent
 
 
+def _env_file():
+    """mp 加密密钥所在的 .env。
+
+    ★ 打包成 onefile 后 `_project_root()` 是 PyInstaller 的临时解包目录，
+      往里生成的 key 重启就丢，已存 cookie 会全部解不开。frozen 时一律用
+      GZH_HOME（桌面版是用户数据目录）。
+    """
+    from pathlib import Path
+
+    try:
+        from config.settings import HOME
+
+        if getattr(sys, "frozen", False):
+            return Path(HOME) / ".env"
+        p = _project_root() / ".env"
+        if p.exists():
+            return p
+        return Path(HOME) / ".env"
+    except Exception:  # noqa: BLE001
+        return _project_root() / ".env"
+
+
 def reset_key_cache() -> None:
     global _KEY
     _KEY = None
@@ -323,7 +346,7 @@ def _key_from_env_file() -> str:
     用来兜底, 避免走到"生成新 key"的分支 —— 那会把已存的 cookie 全废掉。
     """
     try:
-        p = _project_root() / ".env"
+        p = _env_file()
         if not p.exists():
             return ""
         last = ""
@@ -358,11 +381,16 @@ def _load_or_make_key() -> bytes:
     #   python-dotenv 取最后一条生效, 顺序一变 cookie 就全解不开。
     if not key and _HAS_CRYPTO:
         new = Fernet.generate_key().decode()
+        env_path = _env_file()
         try:
-            with open(_project_root() / ".env", "a", encoding="utf-8") as f:
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(env_path, "a", encoding="utf-8") as f:
                 f.write(f"\n# 自动生成: 加密 mp 登录态的密钥(勿提交 git)\nMP_ENC_KEY={new}\n")
-        except Exception:
-            pass
+        except OSError as exc:
+            # 存不下就不要继续：否则 cookie 用临时 key 加密，重启后全解不开
+            raise RuntimeError(
+                f"无法保存 MP_ENC_KEY 到 {env_path}，请检查目录写权限"
+            ) from exc
         key = new.encode()
     _KEY = key
     return key

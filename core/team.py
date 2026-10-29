@@ -195,7 +195,6 @@ def update_user(
             raise TeamError("密码至少 8 位")
         fields.append("password_hash=?")
         args.append(hash_password(password))
-        fields.append("last_login=0")
     if not fields:
         return u
     args.append(user_id)

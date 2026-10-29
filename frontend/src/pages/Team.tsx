@@ -9,6 +9,8 @@ const fmt = (ts?: number | null) =>
   ts ? new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false }) : "-";
 
 function LicenseCard() {
+  const { status: auth } = useAuth();
+  const isAdmin = !auth?.user || auth.user.role === "admin";
   const { data, error, loading, reload } = useFetch<LicenseStatus>(api.license, []);
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -102,6 +104,7 @@ function LicenseCard() {
       {msg && <Notice kind="ok">{msg}</Notice>}
       {err && <Notice kind="err">{err}</Notice>}
 
+      {isAdmin ? (
       <div style={{ marginTop: 12 }}>
         <div className="field">
           <label>粘贴授权码（发给发行方机器码后可获得）</label>
@@ -117,6 +120,7 @@ function LicenseCard() {
           )}
         </div>
       </div>
+      ) : <Notice kind="warn">只有管理员可以激活/注销授权。</Notice>}
     </Card>
   );
 }

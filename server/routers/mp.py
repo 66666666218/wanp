@@ -13,7 +13,7 @@ import os
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from config.settings import settings
@@ -22,6 +22,7 @@ from publishers import mp_renew, mp_session, mp_store
 from publishers.mp_session import MPLoginError
 from server import mp_jobs
 from server import renew_scheduler as scheduler_mod
+from server.authz import require_admin
 from server.schemas import (
     MpBulkIn,
     MpEnableIn,
@@ -221,7 +222,8 @@ def enable_account(aid: int, body: MpEnableIn) -> dict:
 
 
 @router.delete("/mp/accounts/{aid}")
-def delete_account(aid: int) -> dict:
+def delete_account(aid: int, request: Request) -> dict:
+    require_admin(request)
     if mp_store.get(aid) is None:
         raise HTTPException(404, detail="账号不存在")
     return {"ok": mp_store.delete(aid), "note": "只删除登录态；历史成稿记录保留"}
@@ -235,12 +237,12 @@ def import_cookie(body: MpImportIn) -> dict:
                                         log=lambda m: None)
     except MPLoginError as e:
         raise HTTPException(400, detail=f"{e.step}: {e.detail}") from e
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         raise HTTPException(400, detail=f"{type(e).__name__}: {e}") from e
 
     old = mp_store.by_bizuin(acct.bizuin)
-    prof, ua, proxy, group, seed = _profile(old, body.name, body.group,
-                                            body.ua, body.proxy)
+    prof, ua, proxy, group, _seed = _profile(old, body.name, body.group,
+                                              body.ua, body.proxy)
     acct.ua, acct.proxy = ua, proxy
     acct.proxy_group, acct.browser_profile = group, json.dumps(
         prof, ensure_ascii=False)
@@ -352,11 +354,6 @@ def identity() -> dict:
     proxies = {str(r["url"]): r for r in db.list_proxies()}
     items = []
     for a in mp_store.list_enabled():
-        prof = {}
-        try:
-            prof = json.loads(a.browser_profile or "{}")
-        except Exception:  # noqa: BLE001
-            prof = {}
         issues = []
         if not a.fingerprint:
             issues.append("无指纹")
@@ -469,7 +466,7 @@ def add_proxy(body: MpProxyIn) -> dict:
         url = proxy_pool.validate_url(body.url)
         pid = db.add_proxy(body.label or _mask_proxy(url), url,
                            body.note, body.group)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise HTTPException(400, detail=f"保存失败: {exc}") from exc
     return {"ok": True, "id": pid}
 
@@ -500,7 +497,8 @@ def update_proxy(pid: int, body: MpProxyMetaIn) -> dict:
 
 
 @router.delete("/mp/proxies/{pid}")
-def delete_proxy(pid: int) -> dict:
+def delete_proxy(pid: int, request: Request) -> dict:
+    require_admin(request)
     return {"ok": db.delete_proxy(pid)}
 
 

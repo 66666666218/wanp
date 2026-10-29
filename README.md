@@ -167,6 +167,7 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 
 - 页面上创建首个管理员 → 之后所有 `/api/*` 需要登录；
 - 角色：`admin` 全部 / `operator` 业务写 / `viewer` 只读（非 GET 403）；
+  恢复/删除备份、激活/注销授权、删除 mp 账号/代理仅 `admin`；
 - 密码 PBKDF2-SHA256（260k 轮），令牌 30 天且只存 SHA-256；
 - 审计记录登录、授权、备份、成员变更等动作；
 - 首个管理员只能从本机回环创建，防止公网抢注。
@@ -175,7 +176,8 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 
 - `GET/POST /api/backups`、`POST /api/backups/{name}/restore`、`DELETE`、下载；
 - 用 SQLite 在线备份 API，快照一致；包内只有 `data/*.db + manifest.json`，
-  **不含 `.env` 与 Cookie 加密密钥**；
+  **不含 `.env` 与 Cookie 加密密钥**；Cookie 与代理 URL 在库里是密文，
+  换机器恢复后需重新扫码/填写代理；
 - 恢复前自动做 `pre-restore` 备份，可回退；恢复后无需重启。
 
 ## 链路
@@ -794,7 +796,9 @@ python main.py ref "身高差模拟器"        # 预览这条选题会拿到哪�
 - **告警中心**：打开页面即从账号/续期/代理/授权状态幂等同步；支持确认、解决、静默；
   条件消失自动标记已解决，已确认的问题不会被下次同步重新打开；
 - **进程内自动续期**：桌面安装版默认 `GZH_AUTO_RENEW=1`，每 60 分钟逐号检查，
-  账号页显示上次/下次执行并支持「立即检查」；CLI/开发默认关闭。
+  账号页显示上次/下次执行并支持「立即检查」；CLI/开发默认关闭；
+- **凭证加密**：mp cookie/登录指纹/token/代理 URL/extract_url 均用 `MP_ENC_KEY` Fernet 加密落库；
+  跨进程续期锁防止桌面版与计划任务同时 switch。
 
 ### 进度、配额、养号节奏也按号算（三个开关）
 

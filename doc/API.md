@@ -9,6 +9,10 @@
 > 3. 团队账号的会话令牌有效 = 放行（`viewer` 只读，非 GET 返回 403）；
 > 4. 否则当 `API_TOKEN` 已设置或已有团队账号时，返回 401。
 >
+> **角色边界**：`operator` 可做日常业务写（登录/续期/导入/投草稿/建备份/处理告警）；
+> **恢复/删除备份、激活/注销授权、删除 mp 账号/代理、团队成员管理**仅 `admin`。
+> 本机自用（无团队账号）或使用 `API_TOKEN` 时视为管理员。
+>
 > `/health`、`/docs`、`/auth/status`、`/auth/login`、`/team/bootstrap` 永远放行。
 >
 > **错误格式**：业务错误统一返回 `{"detail": "人话错误原因"}`，HTTP 状态码 4xx/5xx。
@@ -541,7 +545,8 @@
 ```
 
 - 备份包只含 `data/gzhzdfw.db`、`data/memory.db` 与 `manifest.json`；
-  **不含** `.env` 与 Cookie 加密密钥。
+  **不含** `.env` 与 Cookie 加密密钥。Cookie 与代理 URL 在库里是 Fernet 密文，
+  换机器恢复后需要重新扫码/重新填写代理（密钥不同无法解密）。
 - 目录：`%GZH_HOME%/backups`，自动清理最近 20 份之外的本项目自动备份。
 
 ### POST `/backups/{name}/restore` — 恢复（必须确认）

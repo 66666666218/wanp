@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from core import backup, team
+from server.authz import require_admin
 from server.schemas import BackupCreateIn, BackupRestoreIn
 
 router = APIRouter(tags=["backup"])
@@ -33,6 +34,7 @@ def create_backup(body: BackupCreateIn, request: Request) -> dict:
 
 @router.post("/backups/{name}/restore")
 def restore_backup(name: str, body: BackupRestoreIn, request: Request) -> dict:
+    require_admin(request)
     if not body.confirm:
         raise HTTPException(400, "恢复会覆盖当前数据，请传 confirm=true")
     try:
@@ -46,6 +48,7 @@ def restore_backup(name: str, body: BackupRestoreIn, request: Request) -> dict:
 
 @router.delete("/backups/{name}")
 def delete_backup(name: str, request: Request) -> dict:
+    require_admin(request)
     try:
         backup.delete(name)
     except backup.BackupError as exc:
@@ -55,7 +58,8 @@ def delete_backup(name: str, request: Request) -> dict:
 
 
 @router.get("/backups/{name}/download")
-def download_backup(name: str) -> FileResponse:
+def download_backup(name: str, request: Request) -> FileResponse:
+    require_admin(request)
     try:
         p = backup.download_path(name)
     except backup.BackupError as exc:

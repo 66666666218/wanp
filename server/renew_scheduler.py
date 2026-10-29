@@ -165,7 +165,7 @@ class RenewScheduler:
             self._last_error = ""
             summary = {
                 "ok": not any(not r["ok"] and r["reason"] not in
-                              ("backoff", "not_due", "already_renewed_today")
+                              ("backoff", "not_due", "already_renewed_today", "busy")
                               for r in results),
                 "accounts": len(results),
                 "success": sum(1 for r in results if r["ok"]),

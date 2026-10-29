@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
+from urllib.parse import urlparse
 
 from publishers import mp_store
 from publishers.mp_session import MPAccount
@@ -90,6 +92,22 @@ def _geo_key(prof: dict) -> str:
     return f"{lat},{lon}" if lat is not None and lon is not None else ""
 
 
+def _mask_proxy(url: str) -> str:
+    """隔离评分只需要知道"是否同出口"，不要把代理密码带出 API。"""
+    text = (url or "").strip()
+    if not text:
+        return ""
+    try:
+        u = urlparse(text)
+        host = u.hostname or ""
+        port = f":{u.port}" if u.port else ""
+        if host:
+            return f"{u.scheme}://***@{host}{port}" if u.username else f"{u.scheme}://{host}{port}"
+    except ValueError:
+        pass
+    return "***"
+
+
 def level_of(score: int) -> str:
     if score >= 60:
         return "high"
@@ -159,7 +177,7 @@ def audit(accounts: Iterable[MPAccount] | None = None,
             "id": a.id,
             "label": a.label,
             "enabled": a.enabled,
-            "proxy": a.proxy,
+            "proxy": _mask_proxy(a.proxy),
             "proxy_group": a.proxy_group,
             "fingerprint": bool(a.fingerprint),
             "ua": a.ua,

@@ -38,6 +38,8 @@ def test_identical_accounts_are_high_risk():
     issues = set(res["pairs"][0]["issues"])
     assert {"登录指纹相同", "代理出口相同", "浏览器指纹档案相同", "UA 相同"} <= issues
     assert res["items"][0]["score"] == 100
+    assert res["items"][0]["proxy"] == "socks5://***@1.1.1.1:1"
+    assert "u:p" not in res["items"][0]["proxy"]
 
 
 def test_distinct_accounts_are_clear():

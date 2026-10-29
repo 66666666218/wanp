@@ -132,7 +132,7 @@ def _verify(payload_b64: str, sig_b64: str) -> dict[str, Any]:
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise LicenseError("缺少 cryptography 依赖，无法校验授权") from exc
 
     try:
@@ -140,12 +140,12 @@ def _verify(payload_b64: str, sig_b64: str) -> dict[str, Any]:
         pub.verify(_b64d(sig_b64), payload_b64.encode("ascii"))
     except InvalidSignature as exc:
         raise LicenseError("授权签名无效（可能被改动过）") from exc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise LicenseError(f"授权格式错误: {exc}") from exc
 
     try:
         data = json.loads(_b64d(payload_b64))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise LicenseError("授权内容不是合法 JSON") from exc
     if not isinstance(data, dict) or data.get("v") != 1:
         raise LicenseError("授权版本不支持")

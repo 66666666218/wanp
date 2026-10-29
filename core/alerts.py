@@ -9,7 +9,8 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 
 from core import db, licensing, proxy_pool
 from publishers import mp_renew, mp_store
@@ -109,7 +110,6 @@ def collect_issues(accounts: Iterable[MPAccount] | None = None,
                     account_id=a.id,
                 ))
 
-    today = time.strftime("%Y-%m-%d")
     for r in proxy_rows:
         pid = int(_field(r, "id", 0))
         label = str(_field(r, "label", "") or f"代理 {pid}")
@@ -229,8 +229,19 @@ def sync(issues: list[dict[str, Any]] | None = None) -> dict[str, int]:
         for key, row in resolved_map.items():
             if key not in seen and float(row["last_seen"] or 0) != 0:
                 c.execute("UPDATE alerts SET last_seen=0 WHERE id=?", (int(row["id"]),))
+    prune()
     return {"created": created, "updated": updated, "resolved": resolved,
             "suppressed": suppressed, "active": len(items)}
+
+
+def prune(days: int = 90) -> int:
+    """清理很久以前已解决的告警，避免表无限长。"""
+    cut = time.time() - max(1, int(days)) * 86400
+    with db.session() as c:
+        cur = c.execute(
+            "DELETE FROM alerts WHERE status='resolved' AND updated_at < ?", (cut,)
+        )
+        return int(cur.rowcount or 0)
 
 
 def _where(status: str) -> tuple[str, list[Any]]:

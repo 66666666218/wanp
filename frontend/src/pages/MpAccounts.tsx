@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
+import { useAuth } from "../auth";
 import { Card, Empty, Loading, Notice, Stat, Tag } from "../components/ui";
 import { useFetch } from "../hooks/useFetch";
 import type { MpAccount, MpHealth, MpJob, MpReport } from "../types";
@@ -242,6 +243,8 @@ function ImportModal({
 }
 
 export default function MpAccounts() {
+  const { status: auth } = useAuth();
+  const isAdmin = !auth?.user || auth.user.role === "admin";
   const { data, error, loading, reload } = useFetch(
     async () => {
       const [health, accounts, report, scheduler] = await Promise.all([
@@ -535,13 +538,15 @@ export default function MpAccounts() {
                           })}>
                           {a.enabled ? "停用" : "启用"}
                         </button>
-                        <button className="btn danger sm"
-                          onClick={() => {
-                            if (!confirm(`删除「${a.label}」的登录态？历史成稿保留。`)) return;
-                            act(`del-${a.id}`, async () => { await api.mpDelete(a.id); });
-                          }}>
-                          删除
-                        </button>
+                        {isAdmin && (
+                          <button className="btn danger sm"
+                            onClick={() => {
+                              if (!confirm(`删除「${a.label}」的登录态？历史成稿保留。`)) return;
+                              act(`del-${a.id}`, async () => { await api.mpDelete(a.id); });
+                            }}>
+                            删除
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

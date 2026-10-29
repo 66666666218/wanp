@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
+import { useAuth } from "../auth";
 import { useFetch } from "../hooks/useFetch";
 import { Card, Empty, Loading, Notice, Tag } from "../components/ui";
 import type { BackupItem } from "../types";
@@ -30,6 +31,8 @@ function Summary({ item }: { item: BackupItem }) {
 }
 
 export default function Backup() {
+  const { status: auth } = useAuth();
+  const isAdmin = !auth?.user || auth.user.role === "admin";
   const { data, error, loading, reload } = useFetch(api.backups, []);
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState("");
@@ -77,7 +80,7 @@ export default function Backup() {
       >
         <Notice>
           备份包内只有 SQLite 数据库，<b>不包含 .env 与 Cookie 加密密钥</b>。
-          换机器恢复后，mp 登录态需要重新扫码（密钥不同）。
+          换机器恢复后，mp 登录态与代理 URL 都是密文，需要重新扫码/填写代理。
         </Notice>
         {msg && <Notice kind="ok">{msg}</Notice>}
         {err && <Notice kind="err">{err}</Notice>}
@@ -111,16 +114,22 @@ export default function Backup() {
                   <td className="num">{fmt(it.created_at)}</td>
                   <td>
                     <div className="row tight">
-                      <button className="btn ghost sm" disabled={!!busy}
-                        onClick={() => run(it.name, () => api.downloadBackup(it.name), "已开始下载")}>
-                        下载
-                      </button>
-                      <button className="btn line sm" disabled={!!busy} onClick={() => restore(it)}>
-                        恢复
-                      </button>
-                      <button className="btn danger sm" disabled={!!busy} onClick={() => remove(it)}>
-                        删除
-                      </button>
+                      {isAdmin && (
+                        <button className="btn ghost sm" disabled={!!busy}
+                          onClick={() => run(it.name, () => api.downloadBackup(it.name), "已开始下载")}>
+                          下载
+                        </button>
+                      )}
+                      {isAdmin ? (
+                        <>
+                          <button className="btn line sm" disabled={!!busy} onClick={() => restore(it)}>
+                            恢复
+                          </button>
+                          <button className="btn danger sm" disabled={!!busy} onClick={() => remove(it)}>
+                            删除
+                          </button>
+                        </>
+                      ) : <span className="sub">仅管理员可恢复/删除</span>}
                     </div>
                   </td>
                 </tr>

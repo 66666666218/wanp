@@ -109,6 +109,29 @@ def test_non_admin_cannot_manage_users(api):
     assert c.get("/api/team/users", headers=oh).status_code == 403
 
 
+def test_operator_cannot_do_admin_destructive_actions(api):
+    c, _ = api
+    admin = _bootstrap(c)
+    h = {"Authorization": f"Bearer {admin['token']}"}
+    c.post("/api/team/users", headers=h, json={
+        "username": "op3", "password": "password123", "role": "operator",
+    })
+    login = c.post("/api/auth/login", json={"username": "op3", "password": "password123"})
+    oh = {"Authorization": f"Bearer {login.json()['token']}"}
+
+    assert c.post("/api/backups/whatever.zip/restore", headers=oh,
+                  json={"confirm": True}).status_code == 403
+    assert c.delete("/api/backups/whatever.zip", headers=oh).status_code == 403
+    assert c.get("/api/backups/whatever.zip/download", headers=oh).status_code == 403
+    assert c.delete("/api/license", headers=oh).status_code == 403
+    assert c.delete("/api/mp/accounts/999", headers=oh).status_code == 403
+    assert c.delete("/api/mp/proxies/999", headers=oh).status_code == 403
+
+    # 管理员走到业务层，而不是被权限拦
+    assert c.delete("/api/mp/accounts/999", headers=h).status_code == 404
+    assert c.delete("/api/mp/proxies/999", headers=h).status_code == 200
+
+
 def test_bootstrap_only_once(api):
     c, _ = api
     _bootstrap(c)

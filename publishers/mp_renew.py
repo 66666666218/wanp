@@ -41,6 +41,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from core.filelock import try_lock
 from core.log import log as _log
 from publishers import mp_session, mp_store
 from publishers.mp_draft import _fingerprint
@@ -97,7 +98,7 @@ class RenewResult:
     ok: bool = False
     text: str = ""
     #: 结构化原因码：ok/dead/network/token/not_permitted/no_fingerprint/
-    #: already_renewed_today/home_sync_failed/switch_failed/suspended
+    #: already_renewed_today/home_sync_failed/switch_failed/suspended/busy
     reason: str = "ok"
     changed: bool = False          # cookie/token 是否有更新（决定是否落库）
     write_ok: bool = False         # 能否打开编辑器（写权限）
@@ -527,9 +528,32 @@ def clear_retry(acct: MPAccount) -> None:
     note_success(acct)
 
 
+def _renew_lock_path() -> Path:
+    """跨进程锁：桌面自动续期 / CLI / Windows 计划任务共用一把。"""
+    return state_path().parent / "mp_renew.lock"
+
+
 def renew(acct: MPAccount, *, force_switch: bool = False,
           check_hours: float | None = None) -> RenewResult:
-    """完整续期流程（带流水/退避记录）。实现见 `_renew_impl`。"""
+    """完整续期流程（带流水/退避记录 + 跨进程锁）。
+
+    ★ 两个进程同时 switch 同一个号会互相作废 session；拿不到锁直接跳过，
+      不排队（续期是周期任务，下一轮再来即可）。
+    """
+    lock = try_lock(_renew_lock_path())
+    if lock is None:
+        return RenewResult(ok=False, reason="busy",
+                           text="另一个进程/线程正在续期，本次跳过")
+    try:
+        return _renew_locked(acct, force_switch=force_switch,
+                             check_hours=check_hours)
+    finally:
+        lock.release()
+
+
+def _renew_locked(acct: MPAccount, *, force_switch: bool = False,
+                  check_hours: float | None = None) -> RenewResult:
+    """完整续期流程（调用方必须已持有 `_renew_lock_path()` 的锁）。"""
     started = time.time()
     due, nt = retry_due(acct)
     if not force_switch and not due:
@@ -770,7 +794,22 @@ def _qr_notify(acct: MPAccount, qr_path: str, days_left: float | None,
 def qr_renew(acct: MPAccount, timeout: float | None = None,
              popup: bool | None = None, note: str = "",
              headless: bool = True) -> RenewResult:
-    """主动扫码续期（带流水记录）。实现见 `_qr_renew_impl`。"""
+    """主动扫码续期（带流水记录 + 跨进程锁）。"""
+    lock = try_lock(_renew_lock_path())
+    if lock is None:
+        return RenewResult(ok=False, reason="busy",
+                           text="另一个进程/线程正在续期，本次跳过")
+    try:
+        return _qr_renew_locked(acct, timeout=timeout, popup=popup, note=note,
+                                headless=headless)
+    finally:
+        lock.release()
+
+
+def _qr_renew_locked(acct: MPAccount, timeout: float | None = None,
+                     popup: bool | None = None, note: str = "",
+                     headless: bool = True) -> RenewResult:
+    """主动扫码续期（调用方必须已持有锁）。实现见 `_qr_renew_impl`。"""
     started = time.time()
     res = _qr_renew_impl(acct, timeout=timeout, popup=popup, note=note,
                          headless=headless)

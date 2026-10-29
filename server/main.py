@@ -28,14 +28,13 @@ from fastapi.staticfiles import StaticFiles
 
 from config.settings import settings
 from core.log import setup as log_setup
+from server.renew_scheduler import scheduler as renew_scheduler
 from server.routers import (
     accounts,
     alerts,
     backup,
     candidates,
     decisions,
-    jobs as jobs_router,
-    license as license_router,
     mp,
     nurture,
     rewrite,
@@ -43,7 +42,12 @@ from server.routers import (
     tasks,
     team,
 )
-from server.renew_scheduler import scheduler as renew_scheduler
+from server.routers import (
+    jobs as jobs_router,
+)
+from server.routers import (
+    license as license_router,
+)
 
 if getattr(sys, "frozen", False):
     # onefile 解包目录：web/dist 通过 --add-data 放在这里

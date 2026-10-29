@@ -456,3 +456,26 @@ def test_session_from_applies_account_identity(monkeypatch):
     assert s.headers["User-Agent"] == ua
     assert s.proxies["https"] == "socks5://u:p@1.2.3.4:1080"
     assert '"139"' in s.headers["sec-ch-ua"]
+
+
+def test_key_persists_to_home_when_frozen(tmp_path, monkeypatch):
+    """打包后 _project_root 是临时解包目录，key 必须写 GZH_HOME。"""
+    import config.settings as cs
+
+    home = tmp_path / "home"
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(cs, "HOME", home)
+    monkeypatch.setattr(mp_session.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(cs.settings, "mp_enc_key", "")
+    monkeypatch.setattr(mp_session, "_project_root", lambda: project)
+    mp_session.reset_key_cache()
+
+    k1 = mp_session._load_or_make_key()
+    envf = home / ".env"
+    assert envf.exists(), "key 必须落在 GZH_HOME/.env"
+    assert f"MP_ENC_KEY={k1.decode()}" in envf.read_text(encoding="utf-8")
+    assert not (project / ".env").exists(), "不能写进临时解包目录"
+
+    mp_session.reset_key_cache()
+    assert mp_session._load_or_make_key() == k1, "重启后必须复用同一个 key"

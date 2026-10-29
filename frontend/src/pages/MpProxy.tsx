@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { api } from "../api";
+import { useAuth } from "../auth";
 import { Card, Empty, Loading, Notice, Stat, Tag } from "../components/ui";
 import { useFetch } from "../hooks/useFetch";
 import type { MpAccount } from "../types";
@@ -11,6 +12,8 @@ const kindOf = (s: string): "ok" | "warn" | "err" | "info" | "" =>
   s === "healthy" ? "ok" : s === "slow" ? "warn" : s === "failed" ? "err" : "info";
 
 export default function MpProxy() {
+  const { status: auth } = useAuth();
+  const isAdmin = !auth?.user || auth.user.role === "admin";
   const { data, error, loading, reload } = useFetch(
     async () => {
       const [proxies, accounts] = await Promise.all([api.mpProxies(), api.mpAccounts()]);
@@ -261,10 +264,12 @@ export default function MpProxy() {
                     </button>
                   </td>
                   <td>
-                    <button className="btn danger sm" disabled={busy === `del-${p.id}`}
-                      onClick={() => del(p.id)}>
-                      删除
-                    </button>
+                    {isAdmin && (
+                      <button className="btn danger sm" disabled={busy === `del-${p.id}`}
+                        onClick={() => del(p.id)}>
+                        删除
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}

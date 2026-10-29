@@ -8,10 +8,29 @@
 from __future__ import annotations
 
 import time
-from typing import Iterable
+from collections.abc import Iterable
 
 from core.db import connect
 from publishers.mp_session import MPAccount, _decrypt, _encrypt
+
+
+def _enc_token(token: str) -> str:
+    value = token or ""
+    if not value or value.startswith("enc:"):
+        return value
+    from publishers.mp_session import _encrypt
+
+    return "enc:" + _encrypt(value)
+
+
+def _dec_token(value: str) -> str:
+    text = str(value or "")
+    if not text.startswith("enc:"):
+        return text
+    from publishers.mp_session import _decrypt
+
+    plain = _decrypt(text[4:])
+    return plain if isinstance(plain, str) else text
 
 
 def _row(r) -> MPAccount:
@@ -20,7 +39,7 @@ def _row(r) -> MPAccount:
         name=r["name"] or "",
         bizuin=r["bizuin"] or "",
         nickname=r["nickname"] or "",
-        token=r["token"] or "",
+        token=_dec_token(r["token"] or ""),
         note=r["note"] or "",
         updated_at=float(r["updated_at"] or 0.0),
         enabled=bool(r["enabled"]) if r["enabled"] is not None else True,
@@ -53,7 +72,7 @@ def save(acct: MPAccount) -> int:
         if row:
             c.execute("""UPDATE mp_accounts SET name=?, nickname=?, cookies_blob=?,
                          token=?, note=?, tags=?, enabled=?, updated_at=? WHERE id=?""",
-                      (acct.name, acct.nickname, blob, acct.token,
+                      (acct.name, acct.nickname, blob, _enc_token(acct.token),
                        acct.note, acct.tags or "", 1 if acct.enabled else 0,
                        time.time(), row["id"]))
             c.commit()
@@ -62,7 +81,7 @@ def save(acct: MPAccount) -> int:
         cur = c.execute("""INSERT INTO mp_accounts
                        (name, bizuin, nickname, cookies_blob, token, note, tags,
                         enabled, updated_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                    (acct.name, acct.bizuin, acct.nickname, blob, acct.token,
+                    (acct.name, acct.bizuin, acct.nickname, blob, _enc_token(acct.token),
                      acct.note, acct.tags or "", 1 if acct.enabled else 0,
                      time.time(), time.time()))
         c.commit()

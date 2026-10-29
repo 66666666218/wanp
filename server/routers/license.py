@@ -4,6 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from core import licensing, team
+from server.authz import require_admin
 from server.schemas import LicenseActivateIn
 
 router = APIRouter(tags=["license"])
@@ -25,6 +26,7 @@ def license_status() -> dict:
 
 @router.post("/license/activate")
 def activate(body: LicenseActivateIn, request: Request) -> dict:
+    require_admin(request)
     try:
         st = licensing.activate(body.key)
     except licensing.LicenseError as exc:
@@ -36,6 +38,7 @@ def activate(body: LicenseActivateIn, request: Request) -> dict:
 
 @router.delete("/license")
 def deactivate(request: Request) -> dict:
+    require_admin(request)
     licensing.deactivate()
     team.audit(_actor(request), "license.deactivate", ip=_ip(request))
     st = licensing.status()

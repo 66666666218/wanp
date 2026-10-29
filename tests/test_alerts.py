@@ -130,3 +130,14 @@ def test_api_flow(alert_db):
     assert c.post(f"/api/alerts/{aid}/ack").status_code == 200
     assert c.post(f"/api/alerts/{aid}/mute", json={"hours": 1}).status_code == 200
     assert c.post("/api/alerts/sync").status_code == 200
+
+
+def test_prune_old_resolved(alert_db):
+    alerts.sync([issue(key="old")])
+    aid = alerts.list_alerts("open")["items"][0]["id"]
+    alerts.resolve(aid)
+    with db.session() as c:
+        c.execute("UPDATE alerts SET updated_at=? WHERE id=?",
+                  (__import__("time").time() - 400 * 86400, aid))
+    assert alerts.prune(90) == 1
+    assert alerts.get(aid) is None

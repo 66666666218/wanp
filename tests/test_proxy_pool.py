@@ -104,3 +104,20 @@ def test_cli_import_file(proxy_db, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "新增 2" in out
     assert len(db.list_proxies()) == 2
+
+
+def test_proxy_url_is_encrypted_at_rest(proxy_db):
+    db.add_proxy("A", "socks5://user:SECRET@1.1.1.1:1080")
+    assert "SECRET" in db.list_proxies()[0]["url"]  # 读取时解密
+    with db.session() as c:
+        raw = c.execute("SELECT url FROM mp_proxies").fetchone()[0]
+    assert raw.startswith("enc:")
+    assert "SECRET" not in raw
+
+
+def test_encrypted_proxy_dedupes_on_reimport(proxy_db):
+    db.add_proxy("A", "socks5://user:pass@1.1.1.1:1080")
+    db.add_proxy("B", "socks5://user:pass@1.1.1.1:1080")
+    rows = db.list_proxies()
+    assert len(rows) == 1
+    assert rows[0]["label"] == "B"

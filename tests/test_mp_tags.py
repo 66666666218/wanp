@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import pytest
+from cryptography.fernet import Fernet
 
 from config.settings import settings
 from core import db
-from publishers import mp_store
+from publishers import mp_session, mp_store
+from publishers.mp_session import MPAccount
 
 
 @pytest.fixture()
 def tags_db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "data" / "gzhzdfw.db"))
+    monkeypatch.setattr(mp_session, "_KEY", Fernet.generate_key())
     with db.session() as c:
         c.execute("INSERT INTO mp_accounts (name,bizuin,nickname,enabled) VALUES ('A','1','A',1)")
         c.execute("INSERT INTO mp_accounts (name,bizuin,nickname,enabled) VALUES ('B','2','B',1)")
@@ -56,3 +59,15 @@ def test_bulk_enable_disable(tags_db):
 
 def test_bulk_empty_ids(tags_db):
     assert mp_store.bulk_update([]) == 0
+
+
+def test_token_is_encrypted_at_rest(tags_db):
+    aid = _ids()[0]
+    acct = mp_store.get(aid)
+    acct.token = "SECRET-TOKEN"
+    mp_store.save(acct)
+    assert mp_store.get(aid).token == "SECRET-TOKEN"
+    with db.session() as c:
+        raw = c.execute("SELECT token FROM mp_accounts WHERE id=?", (aid,)).fetchone()[0]
+    assert raw.startswith("enc:")
+    assert "SECRET-TOKEN" not in raw

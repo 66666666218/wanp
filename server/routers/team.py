@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from config.settings import settings
 from core import licensing, team
+from server.authz import require_admin as _require_admin
 from server.schemas import TeamBootstrapIn, TeamLoginIn, TeamUserIn, TeamUserPatchIn
 
 router = APIRouter(tags=["team"])
@@ -32,12 +33,6 @@ def _user(request: Request) -> team.User | None:
 def _actor(request: Request) -> str:
     u = _user(request)
     return u.username if u else "local"
-
-
-def _require_admin(request: Request) -> None:
-    u = _user(request)
-    if u and u.role != "admin":
-        raise HTTPException(403, "只有管理员可以执行这个操作")
 
 
 def _check_fail_limit(ip: str, username: str) -> None:

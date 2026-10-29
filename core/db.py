@@ -254,18 +254,27 @@ CREATE INDEX IF NOT EXISTS ix_alerts_key ON alerts(dedupe_key, status);
 DEAD_RETS = (200003, 45166, 412)
 
 
+#: 表结构版本。改动 SCHEMA/迁移逻辑时 +1，老库连接时会自动跑一次。
+SCHEMA_VERSION = 1
+
+
 def connect() -> sqlite3.Connection:
     p = Path(settings.db_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     c = sqlite3.connect(str(p), timeout=15)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
-    c.executescript(SCHEMA)
-    _migrate(c)
-    c.execute("CREATE INDEX IF NOT EXISTS ix_rt_status ON rewrite_tasks(status)")
-    c.execute("CREATE INDEX IF NOT EXISTS ix_rt_article ON rewrite_tasks(article_id)")
-    c.execute("CREATE INDEX IF NOT EXISTS ix_dc_article ON decisions(article_id)")
-    c.commit()
+    # ★ 每次连接都 executescript 整个 SCHEMA 太浪费：告警/鉴权等一次请求会开
+    #   好几次连接。用 user_version 标记已初始化，之后只读一个 pragma。
+    version = int(c.execute("PRAGMA user_version").fetchone()[0] or 0)
+    if version < SCHEMA_VERSION:
+        c.executescript(SCHEMA)
+        _migrate(c)
+        c.execute("CREATE INDEX IF NOT EXISTS ix_rt_status ON rewrite_tasks(status)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_rt_article ON rewrite_tasks(article_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS ix_dc_article ON decisions(article_id)")
+        c.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        c.commit()
     return c
 
 
@@ -970,6 +979,26 @@ def renew_attempts(days: int = 14, account_id: int | None = None,
 
 
 # ---------------------------------------------------------------- 代理池
+def _enc_proxy_url(url: str) -> str:
+    """代理 URL 里通常带 user:pass，落库前用与 cookie 同一把 Fernet 加密。"""
+    value = (url or "").strip()
+    if not value or value.startswith("enc:"):
+        return value
+    from publishers.mp_session import _encrypt
+
+    return "enc:" + _encrypt(value)
+
+
+def _dec_proxy_url(value: str) -> str:
+    text = str(value or "")
+    if not text.startswith("enc:"):
+        return text  # 老库/手工插入的明文
+    from publishers.mp_session import _decrypt
+
+    plain = _decrypt(text[4:])
+    return plain if isinstance(plain, str) else text
+
+
 def add_proxy(label: str, url: str, note: str = "", group_name: str = "",
               expires_on: str = "", extract_url: str = "") -> int:
     """新增/复用一个代理（按 url 去重）。"""
@@ -981,22 +1010,30 @@ def add_proxy(label: str, url: str, note: str = "", group_name: str = "",
 def add_proxy_ex(label: str, url: str, note: str = "", group_name: str = "",
                  expires_on: str = "", extract_url: str = "") -> tuple[int, bool]:
     """返回 (id, 是否新建)。批量导入时用 created 区分新增/更新。"""
+    plain = (url or "").strip()
+    enc = _enc_proxy_url(plain)
     with closing(connect()) as c:
-        row = c.execute("SELECT id FROM mp_proxies WHERE url=?", (url,)).fetchone()
+        # Fernet 带随机 IV：同一明文每次密文不同，不能按密文查重。
+        # 代理池规模很小，逐行解密找同一 URL 即可（同时兼容老库明文）。
+        row = None
+        for r in c.execute("SELECT id, url FROM mp_proxies").fetchall():
+            if _dec_proxy_url(r["url"]) == plain:
+                row = r
+                break
         if row:
             c.execute(
-                "UPDATE mp_proxies SET label=?, note=?, group_name=?, enabled=1, "
+                "UPDATE mp_proxies SET url=?, label=?, note=?, group_name=?, enabled=1, "
                 "expires_on=COALESCE(NULLIF(?, ''), expires_on), "
                 "extract_url=COALESCE(NULLIF(?, ''), extract_url) WHERE id=?",
-                (label or "", note or "", group_name or "", expires_on or "",
-                 extract_url or "", int(row[0])))
+                (enc, label or "", note or "", group_name or "", expires_on or "",
+                 _enc_proxy_url(extract_url) if extract_url else "", int(row[0])))
             c.commit()
             return int(row[0]), False
         cur = c.execute(
             "INSERT INTO mp_proxies (label, url, group_name, note, expires_on, "
             "extract_url, created_at) VALUES (?,?,?,?,?,?,?)",
-            (label or "", url, group_name or "", note or "", expires_on or "",
-             extract_url or "", time.time()))
+            (label or "", enc, group_name or "", note or "", expires_on or "",
+             _enc_proxy_url(extract_url) if extract_url else "", time.time()))
         c.commit()
         return int(cur.lastrowid), True
 
@@ -1010,7 +1047,7 @@ def update_proxy_meta(proxy_id: int, *, expires_on: str | None = None,
                      ("note", note)):
         if val is not None:
             fields.append(f"{col}=?")
-            args.append(val)
+            args.append(_enc_proxy_url(val) if col == "extract_url" and val else val)
     if not fields:
         return False
     args.append(int(proxy_id))
@@ -1021,7 +1058,8 @@ def update_proxy_meta(proxy_id: int, *, expires_on: str | None = None,
 
 
 def list_proxies(enabled_only: bool = False,
-                 group_name: str | None = None) -> list[sqlite3.Row]:
+                 group_name: str | None = None) -> list[dict]:
+    """返回代理行（url 已解密）。写库时 url 是 Fernet 密文。"""
     sql = "SELECT * FROM mp_proxies WHERE 1=1"
     args: list = []
     if enabled_only:
@@ -1031,7 +1069,14 @@ def list_proxies(enabled_only: bool = False,
         args.append(group_name)
     sql += " ORDER BY status='healthy' DESC, latency_ms ASC, id"
     with closing(connect()) as c:
-        return list(c.execute(sql, tuple(args)))
+        rows = list(c.execute(sql, tuple(args)))
+    out: list[dict] = []
+    for r in rows:
+        item = dict(r)
+        item["url"] = _dec_proxy_url(item.get("url", ""))
+        item["extract_url"] = _dec_proxy_url(item.get("extract_url", ""))
+        out.append(item)
+    return out
 
 
 def update_proxy_check(proxy_id: int, status: str, latency_ms: int = 0,
