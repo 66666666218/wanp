@@ -529,10 +529,21 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > 2. **permit=0**：到期前 `mpkeepalive` 自动生成二维码、弹到桌面并等扫码（默认 180s），
 >    每轮最多 2 个号，结果加密落库。
 >
-> 已经登进号续的号，可以直接导入它的 permit=1 cookie（只读号续本地库）：
-> `python main.py mpimport-haoxu --list` → `--dry-run` → `--renew`。
-> 现有号要做到号续式自动续，需要 permit=1 的 cookie；批量先验证再导入：
-> `python main.py mpimport --batch 5个号.json --dry-run` → `--renew`。
+> 已经登进号续的号，可以直接导入它的 cookie/指纹/代理（只读号续本地库）：
+> - `python main.py mpimport-haoxu --list` 看号续里有哪些号；
+> - `python main.py mpimport-haoxu --haoxu <名称> --dry-run` 单号试跑，确认匹配；
+> - `python main.py mpimport-haoxu --haoxu <名称>` 导入一个号（只发稿模式）；
+> - `python main.py mpimport-haoxu --add-all` 批量导入所有在线号；
+> - `python main.py mpimport-haoxu --sync` 号续续期后同步最新 cookie/token。
+>
+> **只发稿（推荐）**：导入默认 `renew_owner=haoxu`，号续继续每天续期，本项目
+> `mpkeepalive` 会跳过这些号，只用它们的凭证发稿；号续续期后跑一次 `--sync` 刷新。
+> **完全接管**：加 `--renew` 后本项目负责 switch，**必须到号续里关掉这些号的自动续期**，
+> 否则两边 switch 会互相作废 session。
+>
+> 导入会一起带上号续绑定的 SOCKS5 代理和 UA/屏幕身份（`--no-proxy` 可关）。
+> ★ 号续代理必须用 **`socks5h://`（远端解析 DNS）**：`socks5://` 本地解析会在
+> HTTPS 握手时 SSL EOF（2026-10-30 实测，socks5h 正常）。
 > 反向迁移/备份用 `python main.py mpexport --account N --out x.json`（含 cookie，仅本机保存）。
 > `mpls --probe` 会显示 permit / 绑定数量 / 保守剩余天数；`mpkeepalive --qr` 可手动强制弹码。
 >

@@ -12,10 +12,29 @@ def _make_db(path, rows):
     c.execute("""CREATE TABLE accounts(
         id TEXT, name TEXT, wxid TEXT, cookie TEXT, token TEXT, fingerprint TEXT,
         switch_on INTEGER, status INTEGER, login_time REAL, last_renew_time REAL,
-        is_deleted INTEGER)""")
-    c.executemany("INSERT INTO accounts VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
+        is_deleted INTEGER, ip_proxy TEXT, fingerprint_profile TEXT)""")
+    c.executemany(
+        "INSERT INTO accounts(id,name,wxid,cookie,token,fingerprint,switch_on,status,"
+        "login_time,last_renew_time,is_deleted) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows)
     c.commit()
     c.close()
+
+
+def test_parse_proxy_and_profile():
+    proxy = haoxu.parse_proxy(
+        '{"label":"上海·电信","host":"tx01.example.com","port":47890,'
+        '"type":"SOCKS5","username":"u","password":"p@ss","exitIp":"1.2.3.4"}')
+    assert proxy["url"] == "socks5h://u:p%40ss@tx01.example.com:47890"
+    assert proxy["label"] == "上海·电信"
+    assert proxy["exit_ip"] == "1.2.3.4"
+
+    ua, viewport = haoxu.parse_profile(
+        '{"resolved":{"userAgent":"UA-TEST","screen":{"width":1400,"height":1050}}}')
+    assert ua == "UA-TEST"
+    assert viewport == {"width": 1400, "height": 1050}
+
+    assert haoxu.parse_proxy("") == {}
+    assert haoxu.parse_profile("not-json") == ("", None)
 
 
 def test_parse_cookie_and_match_by_bizuin(tmp_path, monkeypatch):
@@ -43,6 +62,32 @@ def test_find_by_name_when_bizuin_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("HAOXU_DB", str(p))
     acct = MPAccount(id=6, name="有梦的男孩", bizuin="999")
     assert haoxu.find_for(acct).name == "有梦的男孩"
+
+
+def test_list_reads_proxy_and_profile(tmp_path, monkeypatch):
+    p = tmp_path / "haoxu.db"
+    _make_db(p, [])
+    c = sqlite3.connect(p)
+    proxy_json = (
+        '{"label":"广州·电信","host":"h","port":1080,"type":"SOCKS5",'
+        '"username":"u","password":"p","exitIp":"9.9.9.9"}')
+    profile_json = (
+        '{"resolved":{"userAgent":"UA-H","screen":{"width":1400,"height":1050}}}')
+    c.execute(
+        ("INSERT INTO accounts(id,name,wxid,cookie,token,fingerprint,switch_on,status,"
+         "login_time,last_renew_time,is_deleted,ip_proxy,fingerprint_profile) "
+         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+        ("id-3", "号H", "gh_h", "bizuin=123; slave_sid=s; token=t", "tok", "fpH",
+         1, 1, 0, 0, 0, proxy_json, profile_json))
+    c.commit()
+    c.close()
+    monkeypatch.setenv("HAOXU_DB", str(p))
+    x = haoxu.list_accounts()[0]
+    assert x.proxy_url == "socks5h://u:p@h:1080"
+    assert x.proxy_label == "广州·电信"
+    assert x.exit_ip == "9.9.9.9"
+    assert x.ua == "UA-H"
+    assert x.viewport == {"width": 1400, "height": 1050}
 
 
 def test_missing_db_returns_empty(monkeypatch, tmp_path):

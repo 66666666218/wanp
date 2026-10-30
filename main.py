@@ -1904,6 +1904,69 @@ def cmd_mpprobe(a: argparse.Namespace) -> int:
     return 0 if bad == 0 else 1
 
 
+def _haoxu_pick(items, selector: str):
+    """按 id/名称/wxid/bizuin 精确匹配号续账号；没有精确命中时做唯一模糊匹配。"""
+    sel = (selector or "").strip()
+    if not sel:
+        return None
+    exact = [h for h in items
+             if sel in (h.id, h.name, h.wxid, h.bizuin)]
+    if exact:
+        return exact[0]
+    fuzzy = [h for h in items
+             if sel in (h.name or "") or sel in (h.wxid or "") or sel in (h.bizuin or "")]
+    return fuzzy[0] if len(fuzzy) == 1 else None
+
+
+def _haoxu_apply(acct, h, *, renew: bool = False, with_proxy: bool = True) -> None:
+    """把号续的 cookie/token/指纹/代理/浏览器身份写进本项目账号。
+
+    ★ 只抄凭证，不 switch。号续默认仍负责续期（renew_owner=haoxu），
+      mpkeepalive 会跳过这些号，避免两边 switch 互相顶号。
+    """
+    import json as _json
+    import time as _time
+
+    from core import db as _db
+
+    acct.cookies = dict(h.cookie or {})
+    if h.token:
+        acct.token = h.token
+    if h.fingerprint:
+        acct.fingerprint = h.fingerprint
+    if h.ua:
+        acct.ua = h.ua
+
+    proxy_url = h.proxy_url if with_proxy else ""
+    if proxy_url:
+        acct.proxy = proxy_url
+        acct.proxy_group = "haoxu"
+        try:
+            _db.add_proxy_ex(h.proxy_label or "号续代理", proxy_url,
+                             note=f"号续导入({h.label})", group_name="haoxu")
+        except Exception as e:  # noqa: BLE001 - 代理入库失败不影响账号导入
+            print(f"    ! 代理入库失败: {e}")
+
+    try:
+        prof = _json.loads(acct.browser_profile or "{}") or {}
+    except Exception:  # noqa: BLE001
+        prof = {}
+    if h.ua:
+        prof["ua"] = h.ua
+    if h.viewport:
+        prof["viewport"] = h.viewport
+    if proxy_url:
+        prof["proxy"] = proxy_url
+        prof["proxy_group"] = "haoxu"
+    prof.setdefault("locale", "zh-CN")
+    prof.setdefault("timezone_id", "Asia/Shanghai")
+    acct.browser_profile = _json.dumps(prof, ensure_ascii=False)
+
+    acct.renew_owner = "self" if renew else "haoxu"
+    acct.note = "haoxu"
+    acct.updated_at = _time.time()
+
+
 def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
     """从号续本地库导入 cookie（号续的号通常 permit=1，可 cookie-only 自动续期）。"""
     import time as _time
@@ -1920,7 +1983,44 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
         print(f"== 号续账号（{len(items)} 个）==")
         for x in items:
             print(f"  {x.label:24} wxid={x.wxid or '-':18} bizuin={x.bizuin or '-':12} "
-                  f"switch_on={int(x.switch_on)} status={x.status}")
+                  f"switch_on={int(x.switch_on)} status={x.status} "
+                  f"proxy={x.proxy_label or '本机'} exit={x.exit_ip or '-'}")
+        return 0
+
+    # ---- 单号导入/同步：先拿一个号试跑（--haoxu 名称/id/bizuin）----
+    if getattr(a, "haoxu", ""):
+        h = _haoxu_pick(items, a.haoxu)
+        if h is None:
+            print(f"  ✗ 号续里找不到「{a.haoxu}」；先跑 --list 看名称")
+            return 1
+        if not h.cookie or not h.bizuin:
+            print(f"  ✗ 号续「{h.label}」cookie/bizuin 不完整，换一个号")
+            return 1
+        existing = mp_store.by_bizuin(h.bizuin)
+        if existing:
+            acct = existing
+            print(f"  = 号续「{h.label}」已在本项目（id={acct.id}），按同步处理")
+        else:
+            acct = MPAccount(name=h.name or h.wxid, nickname=h.name,
+                             bizuin=h.bizuin, cookies=dict(h.cookie),
+                             token=h.token, fingerprint=h.fingerprint,
+                             note="haoxu", enabled=True)
+            print(f"  + 新号：{h.label} bizuin={h.bizuin}")
+        _haoxu_apply(acct, h, renew=a.renew, with_proxy=not a.no_proxy)
+        print(f"    代理: {h.proxy_label or '本机'}"
+              + (f"（出口 {h.exit_ip}）" if h.exit_ip else "")
+              + f" · 指纹: {h.fingerprint[:8] or '无'}"
+              + f" · UA: {h.ua[:40] or '全局'}")
+        if a.dry_run:
+            print("    （dry-run，未写库）")
+            return 0
+        aid = mp_store.save(acct)
+        print(f"  ✓ 已写入 id={aid}；renew_owner={acct.renew_owner}"
+              + ("（本项目接管续期）" if a.renew else "（号续负责续期，本项目只发稿）"))
+        # 只读探测：带代理走一次 get_acct_list，验证 cookie/permit/出口
+        print(f"  {mp_renew.describe_permit(acct)}")
+        if a.renew:
+            print("  ⚠ 已接管续期：请到号续里关掉该号的自动续期，否则两边 switch 会互相顶号。")
         return 0
 
     # ---- 模式 S: 只同步（号续负责续期，本项目只拿凭证去发稿）----
@@ -1950,14 +2050,7 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
             if a.dry_run:
                 synced += 1
                 continue
-            acct.cookies = dict(h.cookie)
-            if h.token:
-                acct.token = h.token
-            if h.fingerprint:
-                acct.fingerprint = h.fingerprint
-            acct.renew_owner = "haoxu"
-            acct.note = "haoxu-sync"
-            acct.updated_at = _time.time()
+            _haoxu_apply(acct, h, renew=False, with_proxy=not a.no_proxy)
             mp_store.save(acct)
             # 只读探测 permit；不 switch（switch 交给号续）
             print(f"    已同步 · {mp_renew.describe_permit(acct)}")
@@ -1986,9 +2079,11 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
                 continue
             acct = MPAccount(name=h.name, nickname=h.name, bizuin=h.bizuin,
                              cookies=dict(h.cookie), token=h.token,
-                             fingerprint=h.fingerprint, note="haoxu", enabled=True,
-                             renew_owner=("self" if a.renew else "haoxu"))
+                             fingerprint=h.fingerprint, note="haoxu", enabled=True)
+            _haoxu_apply(acct, h, renew=a.renew, with_proxy=not a.no_proxy)
             aid = mp_store.save(acct)
+            print(f"    id={aid} · 代理={h.proxy_label or '本机'}"
+                  + (f"（出口 {h.exit_ip}）" if h.exit_ip else ""))
             added += 1
             if a.renew:
                 desc = mp_renew.describe_permit(acct)
@@ -2026,16 +2121,7 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
               f"switch_on={int(h.switch_on)}")
         if a.dry_run:
             continue
-        acct.cookies = dict(h.cookie)
-        if h.token:
-            acct.token = h.token
-        if h.fingerprint:
-            acct.fingerprint = h.fingerprint
-        # 默认认为号续负责续期（它是 cookie 的来源，且每天在 switch）；
-        # 只有显式 --renew 才是"本项目接管"，并在下面提示去号续关掉该号续期。
-        acct.renew_owner = "self" if a.renew else "haoxu"
-        acct.note = "haoxu"
-        acct.updated_at = _time.time()
+        _haoxu_apply(acct, h, renew=a.renew, with_proxy=not a.no_proxy)
         mp_store.save(acct)
         desc = mp_renew.describe_permit(acct)
         print(f"    已导入 · {desc}")
@@ -3562,6 +3648,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("mpimport-haoxu",
                        help="从号续本地库导入 cookie（permit=1 时可 cookie-only 自动续期）")
     p.add_argument("--account", type=int, default=0, help="只导入这个 id 的号")
+    p.add_argument("--haoxu", default="",
+                   help="只导入号续里的一个号（名称/id/bizuin）；已存在则同步")
+    p.add_argument("--no-proxy", action="store_true",
+                   help="不导入号续绑定的出口代理（默认导入，避免 IP 不一致）")
     p.add_argument("--add-all", action="store_true",
                    help="把号续里所有在用号作为新账号导入（已存在的跳过）")
     p.add_argument("--list", action="store_true", help="只列出号续里的账号")

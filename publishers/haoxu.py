@@ -25,13 +25,20 @@
     python main.py mpimport-haoxu --dry-run       # 看能匹配上哪些，不写库
     python main.py mpimport-haoxu                 # 导入匹配上的号
     python main.py mpimport-haoxu --account 4     # 只导入指定号
+    python main.py mpimport-haoxu --haoxu 好云时光 --dry-run  # 单号试跑
+    python main.py mpimport-haoxu --sync          # 号续续期，只同步最新凭证
+
+默认会一起导入号续绑定的出口代理和 UA/屏幕身份（`--no-proxy` 可关），
+避免"登录走代理、发稿走本机 IP"被判异常设备。
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 
 @dataclass
@@ -46,6 +53,13 @@ class HaoxuAccount:
     status: int = 0
     login_ts: float = 0.0
     last_renew_ts: float = 0.0
+    #: 号续绑定的固定出口代理（socks5h://user:pass@host:port）；空=本机
+    proxy_url: str = ""
+    proxy_label: str = ""
+    exit_ip: str = ""
+    #: 号续指纹档案里解析出的浏览器身份（用于发稿请求，不影响 switch 指纹）
+    ua: str = ""
+    viewport: dict | None = None
 
     @property
     def bizuin(self) -> str:
@@ -78,6 +92,56 @@ def parse_cookie(text: str) -> dict[str, str]:
     return out
 
 
+def parse_proxy(raw: str) -> dict[str, str]:
+    """把号续 `ip_proxy` 的 JSON 转成本项目代理池的 URL。
+
+    号续每个号固定一个代理（每个号不轮换）；导入时必须一起带上，
+    否则登录 IP 与发稿/续期 IP 不一致，容易被判异常设备。
+    """
+    try:
+        d = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    host = str(d.get("host") or "").strip()
+    port = str(d.get("port") or "").strip()
+    if not host or not port:
+        return {}
+    kind = str(d.get("type") or "socks5").strip().lower()
+    # ★ 必须用 socks5h：号续的代理在远端解析 DNS，socks5:// 走本地解析会
+    #   在 HTTPS 握手时直接 SSL EOF（2026-10-30 实测：socks5 全失败，socks5h 正常）。
+    scheme = "socks5h" if kind.startswith("socks") else (kind or "socks5h")
+    label = str(d.get("label") or "").strip()
+    user = str(d.get("username") or "").strip()
+    pwd = str(d.get("password") or "").strip()
+    auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@" if user else ""
+    return {
+        "url": f"{scheme}://{auth}{host}:{port}",
+        "label": label or host,
+        "exit_ip": str(d.get("exitIp") or d.get("exit_ip") or "").strip(),
+    }
+
+
+def parse_profile(raw: str) -> tuple[str, dict | None]:
+    """从号续 fingerprint_profile 提取 UA 与屏幕尺寸。"""
+    try:
+        d = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return "", None
+    if not isinstance(d, dict):
+        return "", None
+    resolved = d.get("resolved") or {}
+    ua = str(resolved.get("userAgent") or "").strip()
+    screen = resolved.get("screen") or {}
+    try:
+        vw, vh = int(screen.get("width") or 0), int(screen.get("height") or 0)
+    except (TypeError, ValueError):
+        vw = vh = 0
+    viewport = {"width": vw, "height": vh} if vw and vh else None
+    return ua, viewport
+
+
 def available() -> bool:
     return db_path().is_file()
 
@@ -91,7 +155,8 @@ def list_accounts(include_disabled: bool = False) -> list[HaoxuAccount]:
         c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=3)
         c.row_factory = sqlite3.Row
         sql = ("SELECT id, name, wxid, cookie, token, fingerprint, switch_on, "
-               "status, login_time, last_renew_time, is_deleted FROM accounts")
+               "status, login_time, last_renew_time, ip_proxy, fingerprint_profile, "
+               "is_deleted FROM accounts")
         if not include_disabled:
             sql += " WHERE COALESCE(is_deleted, 0) = 0"
         rows = c.execute(sql).fetchall()
@@ -100,6 +165,8 @@ def list_accounts(include_disabled: bool = False) -> list[HaoxuAccount]:
         return []
     out = []
     for r in rows:
+        proxy = parse_proxy(str(r["ip_proxy"] or ""))
+        ua, viewport = parse_profile(str(r["fingerprint_profile"] or ""))
         out.append(HaoxuAccount(
             id=str(r["id"] or ""),
             name=str(r["name"] or ""),
@@ -111,6 +178,11 @@ def list_accounts(include_disabled: bool = False) -> list[HaoxuAccount]:
             status=int(r["status"] or 0),
             login_ts=float(r["login_time"] or 0),
             last_renew_ts=float(r["last_renew_time"] or 0),
+            proxy_url=proxy.get("url", ""),
+            proxy_label=proxy.get("label", ""),
+            exit_ip=proxy.get("exit_ip", ""),
+            ua=ua,
+            viewport=viewport,
         ))
     return out
 

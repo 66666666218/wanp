@@ -433,8 +433,12 @@ def test_browser_profile_is_stable_and_distinct():
 
 def test_browser_profile_assigns_proxy_from_pool(monkeypatch):
     from config.settings import settings
+    from core import db as core_db
     from publishers import mp_session
 
+    # 只测 MP_PROXY_POOL 回退；真实库里可能已有号续导入的代理，
+    # 不隔离的话池表优先，断言会落到真实代理上。
+    monkeypatch.setattr(core_db, "list_proxies", lambda *a, **k: [])
     monkeypatch.setattr(settings, "mp_proxy_pool",
                         "socks5://p1:1,socks5://p2:2")
     p = mp_session.browser_profile("biz-1")
