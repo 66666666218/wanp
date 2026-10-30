@@ -628,6 +628,31 @@ def cmd_memory(a: argparse.Namespace) -> int:
     return 0
 
 
+def _sync_haoxu_accounts() -> int:
+    """出稿前把号续托管号的 cookie 同步成最新（号续每天 00:01 switch 会换 cookie）。
+
+    只处理 renew_owner=haoxu 的启用号；本项目的 switch 不会碰它们。
+    """
+    from publishers import haoxu, mp_store
+
+    if not haoxu.available():
+        return 0
+    items = haoxu.list_accounts(include_disabled=True)
+    if not items:
+        return 0
+    synced = 0
+    for acct in mp_store.list_enabled():
+        if getattr(acct, "renew_owner", "self") != "haoxu":
+            continue
+        h = haoxu.find_for(acct, items)
+        if not h or not h.cookie:
+            continue
+        _haoxu_apply(acct, h, renew=False, with_proxy=True)
+        mp_store.save(acct)
+        synced += 1
+    return synced
+
+
 def cmd_cron(a: argparse.Namespace) -> int:
     from pipeline import scheduler
 
@@ -637,6 +662,15 @@ def cmd_cron(a: argparse.Namespace) -> int:
         memory.maybe_rebuild()
     except Exception as e:  # noqa: BLE001 - 记忆失败不能拖垮出稿
         print(f"  ! 记忆重建跳过: {e}")
+
+    # 号续托管的号：号续每天 00:01 会 switch 并更换 cookie，
+    # 出稿前必须先同步，否则 05:00 用的还是昨天的会话。
+    try:
+        n = _sync_haoxu_accounts()
+        if n:
+            print(f"  · 号续凭证已同步: {n} 个号")
+    except Exception as e:  # noqa: BLE001 - 同步失败不能拖垮出稿
+        print(f"  ! 号续凭证同步跳过: {e}")
 
     # 本号阅读数据每天导入一次（mp 后台内容分析），闭环更新 own_ 特征。
     try:

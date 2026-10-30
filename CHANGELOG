@@ -1,5 +1,6 @@
 # 变更日志
 
+- [2026-10-30 11:06] FEAT: `cron` 出稿前自动同步号续托管号——号续每天 00:01 switch 会更换 cookie，05:00 出稿前先对 `renew_owner=haoxu` 的启用号执行一次凭证/代理同步，避免用昨天的会话投草稿；同步失败不阻塞出稿 (Files: main.py, README.md)
 - [2026-10-30 11:03] FEAT: 号续接管增强——`mpimport-haoxu` 新增单号试跑 `--haoxu <名称|id|bizuin>` 与 `--no-proxy`；导入时一并带上号续的固定 SOCKS5 代理、UA/屏幕身份，并登记到代理池/`browser_profile`；SOCKS5 统一用 `socks5h://`（远端 DNS，修复 socks5 本地解析导致的 SSL EOF）；实测号续「好云时光的快乐星球」导入为 id=7（`renew_owner=haoxu`，只发稿不 switch），写权限正常并成功投 2 篇草稿 (Files: publishers/haoxu.py, main.py, tests/test_haoxu.py, README.md, doc/号续机制拆解与自研对比-2026-10-28.md)
 
 - [2026-10-29 20:23] FEAT: 发布节奏与按号配额——按 251 篇真实阅读复盘，`DAILY_QUOTA` 3→2；新增 `DAILY_QUOTA_OVERRIDES=5:3,6:3`（强号保留 3，弱号 2），决策/爆款/接口/报告统一走 `settings.quota_for(account_id)`；`DEFAULT_VARIANTS`/`AUTO_VARIANTS` 3→2（实测 3.2 版/篇只选 0.9 版建草稿）；每日出稿计划任务改为 05:00（06:00–08:00 发布窗口） (Files: config/settings.py, pipeline/decider.py, pipeline/burst.py, pipeline/scheduler.py, main.py, server/routers/decisions.py, server/routers/system.py, web/app.py, tests/test_settings_quota.py, .env.example, README.md, doc/API.md, doc/发布节奏与配额-2026-10-29.md)

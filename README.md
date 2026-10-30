@@ -537,7 +537,8 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > - `python main.py mpimport-haoxu --sync` 号续续期后同步最新 cookie/token。
 >
 > **只发稿（推荐）**：导入默认 `renew_owner=haoxu`，号续继续每天续期，本项目
-> `mpkeepalive` 会跳过这些号，只用它们的凭证发稿；号续续期后跑一次 `--sync` 刷新。
+> `mpkeepalive` 会跳过这些号，只用它们的凭证发稿；每日 `cron` 出稿前会自动把
+> `renew_owner=haoxu` 的号同步成号续最新 cookie，无需手工 `--sync`。
 > **完全接管**：加 `--renew` 后本项目负责 switch，**必须到号续里关掉这些号的自动续期**，
 > 否则两边 switch 会互相作废 session。
 >
