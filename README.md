@@ -571,7 +571,9 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 > `switch` 也可能被当成异常登录。
 >
 > **多号不被关联**：每号独立 UA / 分辨率 / DPR / Canvas·WebGL 噪声 / 指纹，
-> 以及账号级代理（`MP_PROXY_POOL` 按 bizuin 稳定分配，或 `mplogin --proxy`）。
+> 以及账号级代理（`MP_PROXY_POOL` 按 bizuin 稳定分配，或 `mplogin --proxy`）；
+> 新号不想自动分到代理池时用 `mplogin --no-proxy` 走本机 IP。
+> （号续代理是 `socks5h://`，HTTP 请求层直接使用；启动 Chromium 时会自动转成它认识的 `socks5://`。）
 > 不填代理池时各号仍共用本机 IP；要完全隔离，必须每号一个固定出口。
 >
 > 号续机制的完整拆解（指纹档案/代理池/27 次续期实测）与逐项对比、升级路线见

@@ -418,6 +418,17 @@ def test_sess_applies_proxy_and_ua_headers(monkeypatch):
     assert s.headers["sec-ch-ua-platform"] == '"Windows"'
 
 
+def test_chromium_proxy_normalizes_socks5h():
+    """Chromium 不认 socks5h://，启动浏览器时必须转成 socks5://。"""
+    from publishers.mp_session import chromium_proxy
+
+    assert chromium_proxy("socks5h://u:p@host.example:1080") == {
+        "server": "socks5://host.example:1080", "username": "u", "password": "p"}
+    assert chromium_proxy("socks5://host:1080")["server"] == "socks5://host:1080"
+    assert chromium_proxy("http://host:8080")["server"] == "http://host:8080"
+    assert chromium_proxy("") is None
+
+
 def test_browser_profile_is_stable_and_distinct():
     """每个号要有自己稳定的浏览器身份，避免多号同指纹。"""
     from publishers import mp_session

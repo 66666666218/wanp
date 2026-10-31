@@ -428,6 +428,29 @@ QR_SELECTOR = "img.login__type__container__scan__qrcode"
 _HOME_HINT = "cgi-bin/home"
 
 
+def chromium_proxy(proxy_url: str) -> dict | None:
+    """把账号代理转成 Chromium `launch(proxy=...)` 能接受的格式。
+
+    ★ Chromium 不认 socks5h://（ERR_NO_SUPPORTED_PROXIES）；Chrome 的 socks5
+      本身就是远端解析 DNS，所以这里统一转成 socks5。HTTP 请求层仍保留
+      socks5h（requests/PySocks 需要显式 h）。
+    """
+    if not proxy_url:
+        return None
+    from urllib.parse import urlparse
+
+    u = urlparse(proxy_url)
+    if not (u.scheme and u.hostname):
+        return {"server": proxy_url}
+    scheme = "socks5" if u.scheme.lower().startswith("socks") else u.scheme
+    pd = {"server": f"{scheme}://{u.hostname}:{u.port or 1080}"}
+    if u.username:
+        pd["username"] = u.username
+    if u.password:
+        pd["password"] = u.password
+    return pd
+
+
 def scan_login_browser(name: str, timeout: float = 300,
                        qr_png: str = "", log=print,
                        headless: bool = False, on_qr=None,
@@ -464,17 +487,7 @@ def scan_login_browser(name: str, timeout: float = 300,
         if proxy_or:
             # 登录浏览器必须和后续 HTTP 请求走同一个出口，否则服务端会看到
             # “登录 IP / 续期 IP”不一致。
-            from urllib.parse import urlparse
-            u = urlparse(proxy_or)
-            if u.scheme and u.hostname:
-                pd = {"server": f"{u.scheme}://{u.hostname}:{u.port or 1080}"}
-                if u.username:
-                    pd["username"] = u.username
-                if u.password:
-                    pd["password"] = u.password
-                launch_kw["proxy"] = pd
-            else:
-                launch_kw["proxy"] = {"server": proxy_or}
+            launch_kw["proxy"] = chromium_proxy(proxy_or)
         b = p.chromium.launch(**launch_kw)
         vp = viewport or {"width": 1280, "height": 1024}
         ctx = b.new_context(user_agent=ua_or, device_scale_factor=device_scale_factor,

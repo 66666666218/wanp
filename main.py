@@ -1775,6 +1775,10 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
              or ("" if (old_proxy_failed or group_changed)
                  else (old_acct.proxy if old_acct else ""))
              or prof.get("proxy") or settings.mp_proxy)
+    if getattr(a, "no_proxy", False):
+        # 本次登录强制本机 IP：避免新号自动分到号续那批共享代理上
+        proxy = ""
+        prof["proxy"] = ""
     vp = prof.get("viewport") or {"width": 1280, "height": 1024}
     dpr = float(prof.get("device_scale_factor") or 1.0)
     init_script = mp_session.profile_init_script(seed, group)
@@ -3644,6 +3648,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="覆盖这个号的 UA（默认按账号生成独立的 Chrome 身份）")
     p.add_argument("--proxy", default="",
                    help="覆盖这个号的出口代理（如 socks5://u:p@host:port）")
+    p.add_argument("--no-proxy", action="store_true",
+                   help="本次登录强制走本机 IP（不自动分配代理池）")
     p.add_argument("--group", default="",
                    help="代理分组（按项目/账号组隔离，池里同组的代理才会被选）")
     p.add_argument("--fast", action="store_true",
