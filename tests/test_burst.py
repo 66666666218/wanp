@@ -143,7 +143,8 @@ def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: True)
     burst.clear_state()
     st = burst._load_state()
-    st["generated"] = {"1": 1.0, "2": 2.0}
+    st["generated"] = {"1:101": 1.0, "1:102": 2.0}
+    st["articles"] = {"101": 1, "102": 1}
     burst._save_state(st)
 
     sig = burst.detect(_cd(read=1500))
@@ -164,3 +165,47 @@ def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
     msg = burst.generate(sig, account_id=1, force=True)
     assert msg.startswith("草稿已出")
     assert "手动放行" in msg
+
+
+def test_order_targets_priority(monkeypatch):
+    monkeypatch.setattr(settings, "burst_priority_accounts", [6, 5, 1])
+    assert burst.order_targets([1, 2, 4, 5, 6]) == [6, 5, 1, 2, 4]
+
+
+def test_per_account_cap_lets_other_accounts_generate(tmp_path, monkeypatch):
+    """加急名额按号计：号1 满了，号2 仍可吃同一条爆款（同一篇只给一个号）。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 1)
+    monkeypatch.setattr(settings, "burst_strong_extra", 0)
+    monkeypatch.setattr(settings, "burst_global_cap", 6)
+    monkeypatch.setattr(settings, "burst_over_quota", True)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: False)
+    burst.clear_state()
+    st = burst._load_state()
+    st["generated"] = {"1:101": 1.0}
+    st["articles"] = {"101": 1}
+    burst._save_state(st)
+
+    sig = burst.detect(_cd(read=1500))
+    assert sig is not None
+
+    assert "名额已满" in burst.generate(sig, account_id=1)
+
+    class _Task:
+        status = "rewritten"
+
+    monkeypatch.setattr("pipeline.runner.process", lambda *a, **k: [_Task()])
+    monkeypatch.setattr("pipeline.scheduler.auto_pick_best",
+                        lambda *a, **k: "已投草稿 v1")
+    monkeypatch.setattr(burst.db, "list_tasks", lambda *a, **k: [])
+
+    msg = burst.generate(sig, account_id=2)
+    assert msg.startswith("草稿已出")
+    st2 = burst._load_state()
+    assert "2:42" in st2["generated"]
+    assert st2["articles"]["42"] == 2
+
+    # 同一篇已经给号2，号3 不能再吃
+    assert "其它号" in burst.generate(sig, account_id=3)

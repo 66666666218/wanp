@@ -376,7 +376,7 @@ def _burst_tick(targets: list[int]) -> None:
     try:
         from pipeline import burst
 
-        for aid in targets:
+        for aid in burst.order_targets(targets):
             for msg in burst.tick(account_id=aid):
                 _log(f"  🔴 爆款加急: {msg}")
     except Exception as e:  # noqa: BLE001

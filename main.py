@@ -858,9 +858,20 @@ def cmd_burst(a: argparse.Namespace) -> int:
         return 0
 
     if a.generate:
-        msgs = burst.tick(account_id=a.account, days=a.days, limit=a.limit)
-        if not msgs:
-            print("没有发现新的爆款候选")
+        if getattr(a, "all_accounts", False):
+            from pipeline.scheduler import rotation_targets
+
+            targets = burst.order_targets(rotation_targets(True))
+            msgs: list[str] = []
+            for aid in targets:
+                msgs += [f"[号{aid}] {m}"
+                         for m in burst.tick(account_id=aid, days=a.days, limit=a.limit)]
+            if not msgs:
+                print("没有发现新的爆款候选（所有号）")
+        else:
+            msgs = burst.tick(account_id=a.account, days=a.days, limit=a.limit)
+            if not msgs:
+                print("没有发现新的爆款候选")
         for m in msgs:
             print("  " + m)
         return 0
@@ -3649,6 +3660,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--limit", type=int, default=3)
     p.add_argument("--account", type=int, default=0)
+    p.add_argument("--all-accounts", dest="all_accounts", action="store_true",
+                   help="遍历所有启用号（按 BURST_PRIORITY_ACCOUNTS 优先）")
     p.add_argument("--id", type=int, default=0,
                    help="只处理指定 article_id 的爆款候选")
     p.add_argument("--force", action="store_true",

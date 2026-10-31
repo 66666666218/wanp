@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-10-31 20:24] FEAT: 爆款加急改为按号分配——`BURST_DAILY_CAP` 改为每号 1 篇（强爆款 +1），新增 `BURST_GLOBAL_CAP=6` 跨号总闸与 `BURST_PRIORITY_ACCOUNTS=6,5,1,2,4,7,8` 强号优先；`burst --all-accounts` 遍历所有号，同一篇当天只给一个号；旧状态格式自动迁移；计划任务 `gzhzdfw-burst` 改为 `--all-accounts`。依据：近 6 天 17 条爆款稿全部落在号1（篇均 40.8），号5/6（117/153）一条没吃到，另有 17 条被全局名额拦掉 (Files: config/settings.py, pipeline/burst.py, pipeline/scheduler.py, main.py, tests/test_burst.py, .env.example, README.md, CHANGELOG)
+
 - [2026-10-31 20:16] FEAT: 爆款加急人工放行——`burst` 新增 `--id <article_id>` 与 `--force`（忽略今日加急名额/普通配额，`--force` 必须配合 `--id`）；名额满/配额满的提醒消息直接附带放行命令；`--id` 在决策池轮出后回数据源按 id 查找；补测试与 README (Files: pipeline/burst.py, main.py, tests/test_burst.py, README.md)
 
 - [2026-10-31 11:35] FIX: Chromium 启动不支持 `socks5h://`（`ERR_NO_SUPPORTED_PROXIES`，导致新号扫码登录打不开页面）——抽出 `chromium_proxy()` 统一转成 `socks5://`（Chrome 的 socks5 本身远端解析 DNS）；`mplogin` 新增 `--no-proxy` 强制本机 IP，避免新号自动分到号续共享代理；实测「一颗小青菜」小程序测试号申请成功，重扫并勾选「免扫码切换」后 `permit=1`、switch 成功（id=8） (Files: publishers/mp_session.py, main.py, tests/test_mp_session.py, README.md)

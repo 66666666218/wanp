@@ -96,10 +96,39 @@ def _load_state() -> dict:
     except Exception:  # noqa: BLE001
         d = {}
     if d.get("date") != _today():
-        d = {"date": _today(), "generated": {}, "alerted": {}}
+        d = {"date": _today(), "generated": {}, "articles": {}, "alerted": {}}
     d.setdefault("generated", {})
+    d.setdefault("articles", {})
     d.setdefault("alerted", {})
+    # 兼容旧格式：generated 的 key 是纯 article_id（全局共享名额）。
+    # 迁移到 articles（当天全局已出过的稿件），generated 只保留 "账号:文章"。
+    gen = d.get("generated") or {}
+    if any(str(k).isdigit() for k in gen):
+        new_gen, arts = {}, dict(d.get("articles") or {})
+        for k, v in gen.items():
+            if str(k).isdigit():
+                arts[str(k)] = 0
+            else:
+                new_gen[str(k)] = v
+        d["generated"], d["articles"] = new_gen, arts
     return d
+
+
+def _acct_key(account_id: int, article_id: int) -> str:
+    return f"{int(account_id)}:{int(article_id)}"
+
+
+def _per_acct_count(st: dict, account_id: int) -> int:
+    prefix = f"{int(account_id)}:"
+    return sum(1 for k in (st.get("generated") or {}) if str(k).startswith(prefix))
+
+
+def order_targets(targets: list[int]) -> list[int]:
+    """按 BURST_PRIORITY_ACCOUNTS 排序（强号优先），未列出的按 id 排在后面。"""
+    pri = [int(x) for x in (getattr(settings, "burst_priority_accounts", []) or [])]
+    pos = {aid: i for i, aid in enumerate(pri)}
+    return sorted((int(t) for t in targets),
+                  key=lambda a: (pos.get(a, len(pri)), int(a)))
 
 
 def _save_state(d: dict) -> None:
@@ -290,8 +319,13 @@ def _daily_limit(level: str) -> int:
 def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     """给爆款立即出稿(只出稿+选版, 不投递)。返回人话结果。
 
-    force=True: 人工放行，忽略今日加急名额与普通每日配额
-    （用于"看到好爆款但加急已满"的场景，仍会写 generated 状态防重复）。
+    force=True: 人工放行，忽略该号/全局加急名额与普通每日配额
+    （用于"看到好爆款但加急已满"的场景，仍会写状态防重复）。
+
+    名额口径（2026-10-31 起）:
+    - 每号每天 `BURST_DAILY_CAP` 篇（强爆款 + `BURST_STRONG_EXTRA`）；
+    - 全局每天 `BURST_GLOBAL_CAP` 篇；
+    - 同一篇文章当天只交给一个号，避免自己跟自己撞。
     """
     if not settings.burst_auto_gen and not force:
         return "仅提醒(未开启自动出稿)"
@@ -302,17 +336,26 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     can, why = _write_ok(acct)
     if not can:
         return f"该号只读({why}), 跳过加急"
+    key = _acct_key(acct, sig.article_id)
     with _lock:
         st = _load_state()
-        if str(sig.article_id) in st["generated"]:
-            return "今天已加急出过稿"
+        if key in st["generated"] or str(sig.article_id) in st.get("articles", {}):
+            return "今天已加急出过稿(可能已分配给其它号)"
         limit = _daily_limit(sig.level)
-        if not force and len(st["generated"]) >= limit:
-            return (f"今日加急名额已满({limit})；可手动放行: "
-                    f"python main.py burst --generate --id {sig.article_id} --force")
+        used = _per_acct_count(st, acct)
+        if not force and used >= limit:
+            return (f"号{acct}今日加急名额已满({used}/{limit})；可手动放行: "
+                    f"python main.py burst --generate --id {sig.article_id} "
+                    f"--force --account {acct}")
+        gcap = int(getattr(settings, "burst_global_cap", 0) or 0)
+        if not force and gcap and len(st.get("articles") or {}) >= gcap:
+            return (f"今日全局加急名额已满({gcap})；可手动放行: "
+                    f"python main.py burst --generate --id {sig.article_id} "
+                    f"--force --account {acct}")
         if not force and _quota_full(acct) and not settings.burst_over_quota:
-            return (f"今日配额已满, 仅提醒(未开超额加急)；可手动放行: "
-                    f"python main.py burst --generate --id {sig.article_id} --force")
+            return (f"号{acct}今日配额已满, 仅提醒(未开超额加急)；可手动放行: "
+                    f"python main.py burst --generate --id {sig.article_id} "
+                    f"--force --account {acct}")
 
     # 已经出过稿的不要重复出(扫描通常已排除, 这里再兜一次)
     try:
@@ -339,7 +382,8 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
         pick = f"选版/投放失败: {e}"
     with _lock:
         st = _load_state()
-        st["generated"][str(sig.article_id)] = time.time()
+        st["generated"][key] = time.time()
+        st.setdefault("articles", {})[str(sig.article_id)] = acct
         _save_state(st)
     return f"草稿已出 {len(good)} 版; {pick}" + ("（手动放行）" if force else "")
 
@@ -348,10 +392,12 @@ def tick(account_id: int = 0, days: int = 7, limit: int = 3) -> list[str]:
     """调度器每 N 分钟调用一次: 扫描 → 加急出稿 → 提醒。"""
     if not settings.burst_enabled:
         return []
+    aid = _acct(account_id)
     out: list[str] = []
     for sig in scan(days=days, account_id=account_id, limit=limit):
         st = _load_state()
-        if str(sig.article_id) in st["generated"]:
+        if (_acct_key(aid, sig.article_id) in st["generated"]
+                or str(sig.article_id) in st.get("articles", {})):
             continue
         if str(sig.article_id) in st["alerted"] and not settings.burst_auto_gen:
             continue

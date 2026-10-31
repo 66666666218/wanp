@@ -66,6 +66,22 @@ def _parse_quota_overrides(raw: str) -> dict[int, int]:
     return out
 
 
+def _parse_int_list(raw: str) -> list[int]:
+    """解析 `6,5,1` 这类 id 列表（也接受中文逗号/空格分隔）。"""
+    out: list[int] = []
+    for part in (raw or "").replace("，", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            n = int(part)
+        except ValueError:
+            continue
+        if n > 0 and n not in out:
+            out.append(n)
+    return out
+
+
 @dataclass
 class Settings:
     # ---- 数据源 ----
@@ -328,11 +344,17 @@ class Settings:
         default_factory=lambda: max(1, int(_get("BURST_MAX_AGE_DAYS", "3"))))
     burst_check_min: int = field(
         default_factory=lambda: max(1, int(_get("BURST_CHECK_MIN", "10"))))
-    # 每天最多加急出稿几篇；不占用正常配额，属于"抓流量"的额外名额。
+    # 每个号每天最多加急出稿几篇（**按号计**，不占用正常配额）。
     # 想严格控制账号节奏就设 0（只提醒不出稿）。
     burst_daily_cap: int = field(
-        default_factory=lambda: max(0, int(_get("BURST_DAILY_CAP", "2"))))
-    # 强爆款（≥2× BURST_READ）在普通爆款名额之外额外允许几篇/天。
+        default_factory=lambda: max(0, int(_get("BURST_DAILY_CAP", "1"))))
+    # 全局每天最多加急几篇（跨号总闸，防止每个号都放量）。
+    burst_global_cap: int = field(
+        default_factory=lambda: max(0, int(_get("BURST_GLOBAL_CAP", "6"))))
+    # 加急优先处理的账号顺序（强号优先，如 6,5,1,2,4）；未列出的排后面。
+    burst_priority_accounts: list[int] = field(
+        default_factory=lambda: _parse_int_list(_get("BURST_PRIORITY_ACCOUNTS", "")))
+    # 强爆款（≥2× BURST_READ）在普通爆款名额之外额外允许几篇/天（按号）。
     # 实测 2026-10-24 两条 2427 阅读的强爆款被 cap=2 挡掉。
     burst_strong_extra: int = field(
         default_factory=lambda: max(0, int(_get("BURST_STRONG_EXTRA", "2"))))

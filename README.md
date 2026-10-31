@@ -466,7 +466,10 @@ python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `BURST_DAILY_CAP` | 2 | 每天最多加急几篇，独立于普通配额 |
+| `BURST_DAILY_CAP` | 1 | **每个号**每天最多加急几篇，独立于普通配额 |
+| `BURST_STRONG_EXTRA` | 1 | 强爆款在该号名额之外额外允许几篇/天 |
+| `BURST_GLOBAL_CAP` | 6 | 全局每天最多加急几篇（跨号总闸） |
+| `BURST_PRIORITY_ACCOUNTS` | 空 | 加急优先账号顺序（如 `6,5,1,2,4`），强号先挑 |
 | `BURST_OVER_QUOTA` | 1 | 普通配额满了仍允许加急 |
 | `BURST_AUTO_GEN` | 1 | 发现后立即出稿；设 0 = 只提醒 |
 | `BURST_READ` | 1000 | 判定阈值；强爆款为 2× |
@@ -474,21 +477,27 @@ python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 
 ```bash
 python main.py burst                 # 扫描当前爆款候选（只读）
-python main.py burst --generate      # 手动加急出稿（会写提醒）
+python main.py burst --generate      # 手动加急出稿（只处理默认号）
+python main.py burst --generate --all-accounts   # 遍历所有号，按优先顺序分配名额
 python main.py burst --id 6666       # 只看指定爆款（池子轮出也能按 id 找到）
-python main.py burst --generate --id 6666 --force   # 人工放行：忽略今日加急名额/普通配额
+python main.py burst --generate --id 6666 --force --account 6   # 人工放行
 ```
 
+> **名额口径（2026-10-31 起）**：加急名额**按号计**（每号 `BURST_DAILY_CAP`，强爆款
+> 再加 `BURST_STRONG_EXTRA`），同时受全局 `BURST_GLOBAL_CAP` 约束；同一篇文章当天
+> 只交给一个号。这样多号矩阵不会让第一个号把名额吃光，强号（`BURST_PRIORITY_ACCOUNTS`）
+> 会先挑。
+>
 > **加急名额满了怎么办**：提醒里会带上 `article_id` 和放行命令；复制执行
-> `python main.py burst --generate --id <id> --force` 即可人工放行这一篇
-> （仍只建草稿、不群发）。`--force` 必须配合 `--id`，避免一次放行全部候选。
-> 想长期放宽就调 `BURST_DAILY_CAP`（普通爆款）或 `BURST_STRONG_EXTRA`（强爆款额外名额）。
+> `python main.py burst --generate --id <id> --force --account <号>` 即可人工放行
+> （仍只建草稿、不群发）。`--force` 必须配合 `--id`。
 
 > 同一天同一篇只提醒一次；已出过稿的不会重复出。加急稿会计入"今日新增"，
-> 但**不占用普通配额**，所以最多是 `DAILY_QUOTA + BURST_DAILY_CAP` 篇/天。
-> 觉得账号节奏太紧就设 `BURST_DAILY_CAP=0`（只提醒）或 `BURST_OVER_QUOTA=0`。
+> 但**不占用普通配额**。单个号一天最多约 `DAILY_QUOTA + BURST_DAILY_CAP` 篇，
+> 全局再受 `BURST_GLOBAL_CAP` 约束。觉得节奏太紧就设 `BURST_DAILY_CAP=0`（只提醒）。
 
-**及时提醒**：计划任务 `gzhzdfw-burst` 每 10 分钟跑一次 `python main.py burst --generate`，
+**及时提醒**：计划任务 `gzhzdfw-burst` 每 10 分钟跑一次
+`python main.py burst --generate --all-accounts`，按强号优先顺序遍历所有号，
 发现爆款立即出稿并推送。飞书群自定义机器人：
 
 ```ini
