@@ -406,6 +406,8 @@ def tick(account_id: int = 0, days: int = 7, limit: int = 3) -> list[str]:
                             and ("已投草稿" in msg or "已有草稿" in msg
                                  or "已自动选定" in msg))
                 else "found")
-        alert(sig, kind=kind, message=msg)
-        out.append(f"#{sig.article_id} {sig.title[:30]} → {msg or '仅提醒'}")
+        label = f"号{aid}"
+        alert(sig, kind=kind,
+              message=(f"[{label}] {msg}" if msg else f"[{label}] 仅提醒"))
+        out.append(f"[{label}] #{sig.article_id} {sig.title[:30]} → {msg or '仅提醒'}")
     return out

@@ -864,8 +864,7 @@ def cmd_burst(a: argparse.Namespace) -> int:
             targets = burst.order_targets(rotation_targets(True))
             msgs: list[str] = []
             for aid in targets:
-                msgs += [f"[号{aid}] {m}"
-                         for m in burst.tick(account_id=aid, days=a.days, limit=a.limit)]
+                msgs += burst.tick(account_id=aid, days=a.days, limit=a.limit)
             if not msgs:
                 print("没有发现新的爆款候选（所有号）")
         else:
