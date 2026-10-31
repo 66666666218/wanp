@@ -130,3 +130,37 @@ def test_tick_generates_and_alerts(tmp_path, monkeypatch):
     out = burst.tick(account_id=1)
     assert seen and seen[0][0] == "draft"
     assert "草稿已出" in out[0]
+
+
+def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
+    """加急名额满了仍允许人工放行指定爆款；普通调用只提醒并给出放行命令。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 2)
+    monkeypatch.setattr(settings, "burst_strong_extra", 0)
+    monkeypatch.setattr(settings, "burst_over_quota", False)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: True)
+    burst.clear_state()
+    st = burst._load_state()
+    st["generated"] = {"1": 1.0, "2": 2.0}
+    burst._save_state(st)
+
+    sig = burst.detect(_cd(read=1500))
+    assert sig is not None and sig.article_id == 42
+
+    msg = burst.generate(sig, account_id=1)
+    assert "名额已满" in msg
+    assert "--id 42 --force" in msg
+
+    class _Task:
+        status = "rewritten"
+
+    monkeypatch.setattr("pipeline.runner.process", lambda *a, **k: [_Task()])
+    monkeypatch.setattr("pipeline.scheduler.auto_pick_best",
+                        lambda *a, **k: "已投草稿 v1")
+    monkeypatch.setattr(burst.db, "list_tasks", lambda *a, **k: [])
+
+    msg = burst.generate(sig, account_id=1, force=True)
+    assert msg.startswith("草稿已出")
+    assert "手动放行" in msg

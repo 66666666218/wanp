@@ -815,6 +815,48 @@ def cmd_burst(a: argparse.Namespace) -> int:
     if getattr(a, "test_alert", False):
         return 0 if burst.send_test() else 1
 
+    if getattr(a, "force", False) and not getattr(a, "id", 0):
+        print("  --force 需要配合 --id 指定具体爆款，避免一次放行全部候选")
+        return 1
+
+    # 手动指定某条爆款（配合 --generate 立即出稿；--force 忽略今日名额）
+    if getattr(a, "id", 0):
+        sigs = burst.scan(days=a.days, account_id=a.account,
+                          limit=max(a.limit, 200))
+        sig = next((s for s in sigs if s.article_id == a.id), None)
+        if sig is None:
+            # 决策池只保留最近 300 条，稍早的爆款会轮出池子；手动指定 id 时
+            # 直接回数据源按 id 找，避免“刚看到提醒、几分钟后就放行不了”。
+            try:
+                from sources.redian_source import list_candidates
+
+                for cd in list_candidates(days=max(a.days, 7), limit=500):
+                    if cd.article_id != a.id:
+                        continue
+                    sig = burst.detect(cd)
+                    if sig is not None:
+                        sig.score = float(cd.score or 0)
+                    break
+            except Exception as e:  # noqa: BLE001 - 兜底失败仍按未找到处理
+                print(f"  ! 按 id 直接查找失败: {e}")
+        if sig is None:
+            print(f"  ✗ 没有找到 #{a.id} 的爆款候选"
+                  f"（阅读未达 {settings.burst_read}、发布超过 "
+                  f"{settings.burst_max_age_days} 天，或原文没有我方盘链）")
+            return 1
+        if not a.generate:
+            print(f"  #{sig.article_id} {sig.level} 分数 {sig.score:.1f} "
+                  f"{sig.reason} {sig.title[:42]}")
+            print(f"  加急出稿: python main.py burst --generate --id {sig.article_id}")
+            return 0
+        msg = burst.generate(sig, account_id=a.account, force=a.force)
+        print(f"  #{sig.article_id} {sig.title[:40]} → {msg}")
+        if msg.startswith("草稿已出"):
+            burst.alert(sig, kind="draft", message=msg)
+        else:
+            burst.alert(sig, kind="found", message=msg)
+        return 0
+
     if a.generate:
         msgs = burst.tick(account_id=a.account, days=a.days, limit=a.limit)
         if not msgs:
@@ -3607,6 +3649,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--limit", type=int, default=3)
     p.add_argument("--account", type=int, default=0)
+    p.add_argument("--id", type=int, default=0,
+                   help="只处理指定 article_id 的爆款候选")
+    p.add_argument("--force", action="store_true",
+                   help="人工放行：忽略今日加急名额/普通配额（需配合 --id）")
     p.add_argument("--generate", action="store_true",
                    help="立即出稿并写提醒(默认只扫描)")
     p.add_argument("--test-alert", dest="test_alert", action="store_true",

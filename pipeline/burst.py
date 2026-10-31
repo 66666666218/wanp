@@ -287,11 +287,15 @@ def _daily_limit(level: str) -> int:
     return base + (extra if level == "strong" else 0)
 
 
-def generate(sig: BurstSignal, account_id: int = 0) -> str:
-    """给爆款立即出稿(只出稿+选版, 不投递)。返回人话结果。"""
-    if not settings.burst_auto_gen:
+def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
+    """给爆款立即出稿(只出稿+选版, 不投递)。返回人话结果。
+
+    force=True: 人工放行，忽略今日加急名额与普通每日配额
+    （用于"看到好爆款但加急已满"的场景，仍会写 generated 状态防重复）。
+    """
+    if not settings.burst_auto_gen and not force:
         return "仅提醒(未开启自动出稿)"
-    if settings.burst_daily_cap <= 0:
+    if settings.burst_daily_cap <= 0 and not force:
         return "仅提醒(加急名额为 0)"
 
     acct = _acct(account_id)
@@ -303,10 +307,12 @@ def generate(sig: BurstSignal, account_id: int = 0) -> str:
         if str(sig.article_id) in st["generated"]:
             return "今天已加急出过稿"
         limit = _daily_limit(sig.level)
-        if len(st["generated"]) >= limit:
-            return f"今日加急名额已满({limit})"
-        if _quota_full(acct) and not settings.burst_over_quota:
-            return "今日配额已满, 仅提醒(未开超额加急)"
+        if not force and len(st["generated"]) >= limit:
+            return (f"今日加急名额已满({limit})；可手动放行: "
+                    f"python main.py burst --generate --id {sig.article_id} --force")
+        if not force and _quota_full(acct) and not settings.burst_over_quota:
+            return (f"今日配额已满, 仅提醒(未开超额加急)；可手动放行: "
+                    f"python main.py burst --generate --id {sig.article_id} --force")
 
     # 已经出过稿的不要重复出(扫描通常已排除, 这里再兜一次)
     try:
@@ -335,7 +341,7 @@ def generate(sig: BurstSignal, account_id: int = 0) -> str:
         st = _load_state()
         st["generated"][str(sig.article_id)] = time.time()
         _save_state(st)
-    return f"草稿已出 {len(good)} 版; {pick}"
+    return f"草稿已出 {len(good)} 版; {pick}" + ("（手动放行）" if force else "")
 
 
 def tick(account_id: int = 0, days: int = 7, limit: int = 3) -> list[str]:

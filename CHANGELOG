@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-10-31 20:16] FEAT: 爆款加急人工放行——`burst` 新增 `--id <article_id>` 与 `--force`（忽略今日加急名额/普通配额，`--force` 必须配合 `--id`）；名额满/配额满的提醒消息直接附带放行命令；`--id` 在决策池轮出后回数据源按 id 查找；补测试与 README (Files: pipeline/burst.py, main.py, tests/test_burst.py, README.md)
+
 - [2026-10-31 11:35] FIX: Chromium 启动不支持 `socks5h://`（`ERR_NO_SUPPORTED_PROXIES`，导致新号扫码登录打不开页面）——抽出 `chromium_proxy()` 统一转成 `socks5://`（Chrome 的 socks5 本身远端解析 DNS）；`mplogin` 新增 `--no-proxy` 强制本机 IP，避免新号自动分到号续共享代理；实测「一颗小青菜」小程序测试号申请成功，重扫并勾选「免扫码切换」后 `permit=1`、switch 成功（id=8） (Files: publishers/mp_session.py, main.py, tests/test_mp_session.py, README.md)
 - [2026-10-30 11:06] FEAT: `cron` 出稿前自动同步号续托管号——号续每天 00:01 switch 会更换 cookie，05:00 出稿前先对 `renew_owner=haoxu` 的启用号执行一次凭证/代理同步，避免用昨天的会话投草稿；同步失败不阻塞出稿 (Files: main.py, README.md)
 - [2026-10-30 11:03] FEAT: 号续接管增强——`mpimport-haoxu` 新增单号试跑 `--haoxu <名称|id|bizuin>` 与 `--no-proxy`；导入时一并带上号续的固定 SOCKS5 代理、UA/屏幕身份，并登记到代理池/`browser_profile`；SOCKS5 统一用 `socks5h://`（远端 DNS，修复 socks5 本地解析导致的 SSL EOF）；实测号续「好云时光的快乐星球」导入为 id=7（`renew_owner=haoxu`，只发稿不 switch），写权限正常并成功投 2 篇草稿 (Files: publishers/haoxu.py, main.py, tests/test_haoxu.py, README.md, doc/号续机制拆解与自研对比-2026-10-28.md)

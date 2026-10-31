@@ -475,7 +475,14 @@ python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 ```bash
 python main.py burst                 # 扫描当前爆款候选（只读）
 python main.py burst --generate      # 手动加急出稿（会写提醒）
+python main.py burst --id 6666       # 只看指定爆款（池子轮出也能按 id 找到）
+python main.py burst --generate --id 6666 --force   # 人工放行：忽略今日加急名额/普通配额
 ```
+
+> **加急名额满了怎么办**：提醒里会带上 `article_id` 和放行命令；复制执行
+> `python main.py burst --generate --id <id> --force` 即可人工放行这一篇
+> （仍只建草稿、不群发）。`--force` 必须配合 `--id`，避免一次放行全部候选。
+> 想长期放宽就调 `BURST_DAILY_CAP`（普通爆款）或 `BURST_STRONG_EXTRA`（强爆款额外名额）。
 
 > 同一天同一篇只提醒一次；已出过稿的不会重复出。加急稿会计入"今日新增"，
 > 但**不占用普通配额**，所以最多是 `DAILY_QUOTA + BURST_DAILY_CAP` 篇/天。
