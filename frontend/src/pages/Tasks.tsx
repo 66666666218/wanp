@@ -38,7 +38,8 @@ function PreviewModal({
           <button className="x-btn" onClick={onClose}>×</button>
         </div>
         <div className="modal-body">
-          <iframe className="phone-frame" src={`/api/preview/${aid}/${variant}`} title="预览" />
+          <iframe className="phone-frame" src={`/api/preview/${aid}/${variant}`}
+                  sandbox="" referrerPolicy="no-referrer" title="预览" />
         </div>
       </div>
     </div>

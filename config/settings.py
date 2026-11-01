@@ -481,6 +481,23 @@ class Settings:
     # 上线开关: 为空 = 本机免登录; 设了值则所有 /api 请求都要带
     # `Authorization: Bearer <token>`。本机自用留空即可, 部署到公网**必须**设置。
     api_token: str = field(default_factory=lambda: _get("API_TOKEN", ""))
+    # 公网部署时的安全开关：
+    # - API_DOCS_ENABLED=0 关闭 /api/docs、/api/openapi.json（默认开，方便本机调试）
+    # - BOOTSTRAP_TOKEN 首个管理员创建令牌（公网/反代后面必须设置）
+    # - ALLOW_INSECURE_PUBLIC=1 明确允许"对外监听但无任何鉴权"（仅调试）
+    # - ALLOW_PRIVATE_NETWORK=1 允许抓取内网/回环图片（仅测试）
+    api_docs_enabled: bool = field(
+        default_factory=lambda: _get(
+            "API_DOCS_ENABLED",
+            # 本机默认开（调试方便）；对外监听默认关（不泄露接口结构）
+            "1" if _get("API_HOST", "127.0.0.1").strip().lower()
+            in ("127.0.0.1", "localhost", "::1") else "0",
+        ) == "1")
+    bootstrap_token: str = field(default_factory=lambda: _get("BOOTSTRAP_TOKEN", ""))
+    allow_insecure_public: bool = field(
+        default_factory=lambda: _get("ALLOW_INSECURE_PUBLIC", "0") == "1")
+    allow_private_network: bool = field(
+        default_factory=lambda: _get("ALLOW_PRIVATE_NETWORK", "0") == "1")
     # 允许跨域的来源(逗号分隔)。只在用 Vite dev server 热更新时需要, 生产同源可为空。
     cors_origins: str = field(default_factory=lambda: _get(
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"))

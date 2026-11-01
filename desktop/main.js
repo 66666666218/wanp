@@ -153,6 +153,23 @@ function showWin() {
   win.focus();
 }
 
+function isLocalUrl(u) {
+  try {
+    const x = new URL(u);
+    return x.protocol === "http:" && x.hostname === "127.0.0.1" && String(x.port) === String(port);
+  } catch (_) {
+    return false;
+  }
+}
+
+function openExternalSafe(u) {
+  try {
+    const x = new URL(u);
+    // 只允许交给系统浏览器打开 http/https，阻止 file://、自定义协议等
+    if (x.protocol === "http:" || x.protocol === "https:") shell.openExternal(u);
+  } catch (_) { /* ignore */ }
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360,
@@ -167,6 +184,15 @@ function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webviewTag: false,
+      navigateOnDragDrop: false,
+      spellcheck: false,
+      devTools: isDev,
     },
   });
   win.loadURL(`http://127.0.0.1:${port}/`);
@@ -178,9 +204,17 @@ function createWindow() {
     }
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternalSafe(url);
     return { action: "deny" };
   });
+  win.webContents.on("will-navigate", (e, url) => {
+    if (!isLocalUrl(url)) {
+      e.preventDefault();
+      openExternalSafe(url);
+    }
+  });
+  win.webContents.on("will-attach-webview", (e) => e.preventDefault());
+  win.webContents.session.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
 }
 
 function stopServer() {
@@ -297,6 +331,15 @@ if (!got) {
 
 app.on("window-all-closed", () => {
   // 托盘应用：不退出
+});
+
+app.on("web-contents-created", (_e, contents) => {
+  // 任何子页面也不允许开新窗口/挂 webview
+  contents.setWindowOpenHandler(({ url }) => {
+    openExternalSafe(url);
+    return { action: "deny" };
+  });
+  contents.on("will-attach-webview", (e) => e.preventDefault());
 });
 
 app.on("before-quit", () => {

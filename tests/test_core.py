@@ -616,12 +616,12 @@ class TestPushPayload(unittest.TestCase):
         from unittest.mock import patch
 
         html = ('<p>正文</p><img src="https://mmbiz.qpic.cn/keep.jpg" />'
-                '<img src="https://other.cdn.com/foreign.jpg" />')
+                '<img src="https://example.com/foreign.jpg" />')
         with patch.object(self.wd, "get_token", return_value="tk"), \
              patch.object(self.wd.requests, "post", self._post), \
              patch.object(self.wd.requests, "get", self._get):
             res = self.wd.push_draft(title="标题", html=html, digest="摘要",
-                                     cover="http://x/cover.jpg")
+                                     cover="http://example.com/cover.jpg")
 
         self.assertTrue(res.verified)
         art = self.payloads["draft/add"]["articles"][0]
@@ -630,7 +630,7 @@ class TestPushPayload(unittest.TestCase):
         self.assertEqual(art["thumb_media_id"], "thumb_1")
         # 外链图必须换成微信 CDN, 否则草稿里是裂图
         self.assertIn("mmbiz.qpic.cn/replaced.jpg", art["content"])
-        self.assertNotIn("other.cdn.com", art["content"])
+        self.assertNotIn("example.com/foreign.jpg", art["content"])
 
     def test_never_calls_freepublish(self):
         """只投草稿是硬约束: 任何路径都不许出现群发接口"""
@@ -944,12 +944,20 @@ class TestMaterialCache(unittest.TestCase):
         self._orig = wechat_draft.MATERIAL_CACHE
         self.tmpdir = Path(tempfile.mkdtemp())
         wechat_draft.MATERIAL_CACHE = self.tmpdir / "mat.json"
+        # 本地封面只允许读 output_dir 内的文件；测试把 output_dir 指到临时目录
+        from config.settings import settings as _settings
+
+        self._orig_out = _settings.output_dir
+        _settings.output_dir = str(self.tmpdir)
         self.cover = self.tmpdir / "cover.jpg"
         self.cover.write_bytes(b"\xff\xd8\xff\xd9fakejpeg")
         self.posts: list[str] = []
 
     def tearDown(self):
         self.wd.MATERIAL_CACHE = self._orig
+        from config.settings import settings as _settings
+
+        _settings.output_dir = self._orig_out
         import shutil
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)

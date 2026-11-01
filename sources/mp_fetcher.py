@@ -117,6 +117,20 @@ def normalize_url(url: str) -> str:
     return u
 
 
+def assert_mp_url(url: str) -> str:
+    """只允许抓微信文章域，防止 redian 里的恶意 URL 变成 SSRF。"""
+    from urllib.parse import urlparse
+
+    p = urlparse(normalize_url(url))
+    host = (p.hostname or "").lower()
+    if p.scheme.lower() not in ("http", "https"):
+        raise FetchError(f"只允许 http/https: {url[:80]}")
+    if not (host == "mp.weixin.qq.com" or host == "weixin.qq.com"
+            or host.endswith(".weixin.qq.com")):
+        raise FetchError(f"只允许抓取微信文章链接: {url[:80]}")
+    return normalize_url(url)
+
+
 def _session(ua: str | None = None) -> requests.Session:
     s = requests.Session()
     s.headers.update(
@@ -221,7 +235,7 @@ def fetch_cover(url: str, ttl: int = 3600, timeout: int | None = None) -> str:
 
     if not url:
         return ""
-    u = normalize_url(url)
+    u = assert_mp_url(url)
     hit = _COVER_CACHE.get(u)
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
@@ -259,7 +273,7 @@ def fetch_article(url: str, retry: int = 2, use_cache: bool = True) -> Article:
 
     命中风控抛 RiskControlled(上层降级到 redian 摘要)。
     """
-    url = normalize_url(url)
+    url = assert_mp_url(url)
 
     if use_cache:
         from sources import cache

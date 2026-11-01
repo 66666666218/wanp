@@ -207,19 +207,26 @@ def _read_img_source(img_url: str) -> tuple[bytes, str, str]:
       直接 requests.get("C:\\...jpg") 必炸。原先只认 URL, 这类稿子只能人工补图。
     """
     if not img_url.startswith(("http://", "https://")):
-        p = Path(img_url)
-        if not p.is_file():
-            raise DraftError(f"正文图片既不是网址也不是本地文件: {img_url[:80]}")
+        from core.file_safety import UnsafePath, safe_file
+
+        try:
+            p = safe_file(img_url, settings.output_dir)
+        except UnsafePath as exc:
+            # 原文/外部内容里的本地路径不能随便读：防任意文件被上传到微信 CDN
+            raise DraftError(f"正文图片路径不在允许目录内: {img_url[:80]}") from exc
         ext = p.suffix.lower().lstrip(".") or "jpg"
         ct = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
               "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/jpeg")
         return p.read_bytes(), p.name, ct
-    d = requests.get(img_url, timeout=40, headers={
+    from core.net_safety import safe_get
+
+    d = safe_get(img_url, timeout=40, headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
         "Referer": "https://mp.weixin.qq.com/",
     })
     metrics.bump("image")
-    d.raise_for_status()
+    if d.status_code >= 400:
+        raise DraftError(f"下载正文图片失败: HTTP {d.status_code}")
     ct = d.headers.get("content-type", "image/jpeg").split(";")[0].strip()
     ext = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}.get(ct, "jpg")
     fname = img_url.rsplit("/", 1)[-1].split("?")[0] or f"img.{ext}"
@@ -278,12 +285,22 @@ def upload_thumb(token: str, img_url_or_path: str, reuse: bool = True,
     """
     a = _acct(account_id)
     if img_url_or_path.startswith("http"):
-        d = requests.get(img_url_or_path, timeout=40, headers={"User-Agent": "Mozilla/5.0"})
+        from core.net_safety import safe_get
+
+        d = safe_get(img_url_or_path, timeout=40,
+                     headers={"User-Agent": "Mozilla/5.0"})
         metrics.bump("image")
-        d.raise_for_status()
+        if d.status_code >= 400:
+            raise DraftError(f"下载封面失败: HTTP {d.status_code}")
         content, ct = d.content, d.headers.get("content-type", "image/jpeg").split(";")[0]
     else:
-        content = Path(img_url_or_path).read_bytes()
+        from core.file_safety import UnsafePath, safe_file
+
+        try:
+            p = safe_file(img_url_or_path, settings.output_dir)
+        except UnsafePath as exc:
+            raise DraftError(f"封面路径不在允许目录内: {img_url_or_path[:80]}") from exc
+        content = p.read_bytes()
         ct = "image/jpeg"
 
     key = hashlib.sha1(content).hexdigest()

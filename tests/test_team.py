@@ -21,7 +21,29 @@ def test_create_and_verify_password(team_db):
     with db.session() as c:
         stored = c.execute("SELECT password_hash FROM team_users WHERE id=?", (u.id,)).fetchone()[0]
     assert "password123" not in stored
-    assert stored.startswith("pbkdf2_sha256$")
+    assert stored.startswith("scrypt$")
+
+
+def test_legacy_pbkdf2_still_verifies_and_rehashes(team_db):
+    """老库 pbkdf2 记录必须能登录，并在登录后升级到 scrypt。"""
+    import hashlib
+    import secrets
+
+    u = team.create_user("legacy", "password123", role="operator")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", b"password123", salt, team.PBKDF2_ROUNDS)
+    legacy = f"pbkdf2_sha256${team.PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
+    with db.session() as c:
+        c.execute("UPDATE team_users SET password_hash=? WHERE id=?", (legacy, u.id))
+        c.commit()
+
+    assert team.verify_password("password123", legacy)
+    token, _ = team.login("legacy", "password123")
+    assert token
+    with db.session() as c:
+        stored = c.execute("SELECT password_hash FROM team_users WHERE id=?",
+                           (u.id,)).fetchone()[0]
+    assert stored.startswith("scrypt$")
 
 
 def test_duplicate_username_case_insensitive(team_db):

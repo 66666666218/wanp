@@ -142,6 +142,7 @@ class TeamBootstrapIn(BaseModel):
     username: str = Field(..., min_length=2, max_length=32)
     password: str = Field(..., min_length=8, max_length=200)
     display_name: str = ""
+    token: str = Field("", description="公网部署时的 BOOTSTRAP_TOKEN")
 
 
 class TeamUserIn(BaseModel):

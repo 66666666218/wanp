@@ -21,6 +21,9 @@ from core import db
 ROLES = ("admin", "operator", "viewer")
 ROLE_NAMES = {"admin": "管理员", "operator": "运营", "viewer": "只读"}
 PBKDF2_ROUNDS = 260_000
+SCRYPT_N = 2**14
+SCRYPT_R = 8
+SCRYPT_P = 1
 SESSION_DAYS = 30
 
 
@@ -67,22 +70,46 @@ def _row_user(row) -> User:
 
 
 def hash_password(password: str, salt: bytes | None = None) -> str:
+    """scrypt 哈希（内存硬，优于 PBKDF2）；老库的 pbkdf2 记录仍可校验。"""
     salt = salt or os.urandom(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ROUNDS)
-    return f"pbkdf2_sha256${PBKDF2_ROUNDS}${salt.hex()}${digest.hex()}"
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                            n=SCRYPT_N, r=SCRYPT_R, p=SCRYPT_P, dklen=32,
+                            maxmem=64 * 1024 * 1024)
+    return f"scrypt${SCRYPT_N}${SCRYPT_R}${SCRYPT_P}${salt.hex()}${digest.hex()}"
 
 
 def verify_password(password: str, stored: str) -> bool:
     try:
-        algo, rounds_s, salt_hex, digest_hex = stored.split("$", 3)
+        parts = stored.split("$")
+        algo = parts[0]
+    except (ValueError, AttributeError):
+        return False
+    if algo == "scrypt" and len(parts) == 6:
+        try:
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+            salt = bytes.fromhex(parts[4])
+            expected = bytes.fromhex(parts[5])
+            digest = hashlib.scrypt(password.encode("utf-8"), salt=salt,
+                                    n=n, r=r, p=p, dklen=len(expected),
+                                    maxmem=64 * 1024 * 1024)
+        except (ValueError, TypeError):
+            return False
+        return hmac.compare_digest(digest, expected)
+    # 兼容旧数据：pbkdf2_sha256$rounds$salt$hash
+    try:
         if algo != "pbkdf2_sha256":
             return False
-        rounds = int(rounds_s)
-        salt = bytes.fromhex(salt_hex)
-    except (ValueError, AttributeError):
+        rounds = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        digest_hex = parts[3]
+    except (ValueError, AttributeError, IndexError):
         return False
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, rounds)
     return hmac.compare_digest(digest.hex(), digest_hex)
+
+
+def needs_rehash(stored: str) -> bool:
+    return not (stored or "").startswith("scrypt$")
 
 
 def _token_hash(token: str) -> str:
@@ -235,9 +262,19 @@ def _password_hash(user_id: int) -> str:
 
 def login(username: str, password: str, ip: str = "", ua: str = "") -> tuple[str, User]:
     u = get_by_username(username)
-    if not u or not u.enabled or not verify_password(password, _password_hash(u.id)):
+    stored = _password_hash(u.id) if u else ""
+    if not u or not u.enabled or not verify_password(password, stored):
         audit(username or "-", "auth.login_failed", target=username, ip=ip)
         raise TeamError("用户名或密码错误")
+    # 老 pbkdf2 记录登录成功后自动升级到 scrypt（用户无感）
+    if needs_rehash(stored):
+        try:
+            with db.session() as c:
+                c.execute("UPDATE team_users SET password_hash=? WHERE id=?",
+                          (hash_password(password), u.id))
+                c.commit()
+        except Exception:  # noqa: BLE001 - 升级失败不阻塞登录
+            pass
     token = secrets.token_urlsafe(32)
     now = time.time()
     with db.session() as c:

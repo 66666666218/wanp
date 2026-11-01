@@ -461,7 +461,8 @@ def list_proxies() -> dict:
 
 
 @router.post("/mp/proxies")
-def add_proxy(body: MpProxyIn) -> dict:
+def add_proxy(body: MpProxyIn, request: Request) -> dict:
+    require_admin(request)
     try:
         url = proxy_pool.validate_url(body.url)
         pid = db.add_proxy(body.label or _mask_proxy(url), url,
@@ -472,14 +473,16 @@ def add_proxy(body: MpProxyIn) -> dict:
 
 
 @router.post("/mp/proxies/import")
-def import_proxies(body: MpProxyImportIn) -> dict:
+def import_proxies(body: MpProxyImportIn, request: Request) -> dict:
+    require_admin(request)
     result = proxy_pool.import_text(body.text, body.group)
     return {"ok": not result.errors or (result.created + result.updated) > 0,
             **result.as_dict()}
 
 
 @router.patch("/mp/proxies/{pid}")
-def update_proxy(pid: int, body: MpProxyMetaIn) -> dict:
+def update_proxy(pid: int, body: MpProxyMetaIn, request: Request) -> dict:
+    require_admin(request)
     if body.expires_on is not None and body.expires_on:
         try:
             from datetime import date
@@ -503,7 +506,8 @@ def delete_proxy(pid: int, request: Request) -> dict:
 
 
 @router.post("/mp/proxies/check")
-def check_proxies(body: MpProxyCheckIn) -> dict:
+def check_proxies(body: MpProxyCheckIn, request: Request) -> dict:
+    require_admin(request)
     import requests as rq
     rows = [r for r in db.list_proxies()
             if not body.ids or int(r["id"]) in body.ids]

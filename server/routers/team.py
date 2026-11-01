@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import hmac
 import time
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -19,6 +20,9 @@ router = APIRouter(tags=["team"])
 _FAILS: dict[tuple[str, str], list[float]] = {}
 _FAIL_WINDOW = 600
 _FAIL_LIMIT = 5
+#: 同一 IP 的总失败上限（防止换用户名轮询爆破）
+_IP_FAILS: dict[str, list[float]] = {}
+_IP_FAIL_LIMIT = 30
 _LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
 
 
@@ -48,6 +52,21 @@ def _note_fail(ip: str, username: str) -> None:
     _FAILS.setdefault((ip, (username or "").lower()), []).append(time.time())
 
 
+def _check_ip_fail_limit(ip: str) -> None:
+    now = time.time()
+    hits = [t for t in _IP_FAILS.get(ip, []) if now - t < _FAIL_WINDOW]
+    _IP_FAILS[ip] = hits
+    if len(hits) >= _IP_FAIL_LIMIT:
+        raise HTTPException(429, "该 IP 登录失败次数过多，请 10 分钟后再试")
+
+
+def _note_ip_fail(ip: str) -> None:
+    hits = _IP_FAILS.setdefault(ip, [])
+    hits.append(time.time())
+    if len(hits) > _IP_FAIL_LIMIT * 3:
+        del hits[:-_IP_FAIL_LIMIT]
+
+
 # ---------------------------------------------------------------- 登录态
 @router.get("/auth/status")
 def auth_status(request: Request) -> dict:
@@ -70,6 +89,7 @@ def auth_status(request: Request) -> dict:
 @router.post("/auth/login")
 def login(body: TeamLoginIn, request: Request) -> dict:
     ip = _ip(request)
+    _check_ip_fail_limit(ip)
     _check_fail_limit(ip, body.username)
     try:
         token, user = team.login(
@@ -80,6 +100,7 @@ def login(body: TeamLoginIn, request: Request) -> dict:
         )
     except team.TeamError as exc:
         _note_fail(ip, body.username)
+        _note_ip_fail(ip)
         raise HTTPException(401, str(exc)) from exc
     _FAILS.pop((ip, body.username.strip().lower()), None)
     return {"ok": True, "token": token, "user": user.as_dict()}
@@ -107,8 +128,14 @@ def _bearer(request: Request) -> str:
 # ---------------------------------------------------------------- 团队管理
 @router.post("/team/bootstrap")
 def bootstrap(body: TeamBootstrapIn, request: Request) -> dict:
-    """第一个管理员：只允许本机回环，且必须当前没有任何账号。"""
-    if _ip(request) not in _LOOPBACK:
+    """第一个管理员：本机回环，或公网部署时提供 BOOTSTRAP_TOKEN。"""
+    public = (settings.api_host or "").strip().lower() not in _LOOPBACK
+    if settings.bootstrap_token or public:
+        # ★ 反代后面 request.client.host 也可能是 127.0.0.1，不能再只信回环。
+        if not settings.bootstrap_token or not hmac.compare_digest(
+                body.token or "", settings.bootstrap_token):
+            raise HTTPException(403, "公网部署必须提供正确的 BOOTSTRAP_TOKEN")
+    elif _ip(request) not in _LOOPBACK:
         raise HTTPException(403, "首个管理员只能在运行软件的这台电脑上创建")
     if team.count_users() > 0:
         raise HTTPException(400, "团队已经初始化过了，请让管理员添加你")

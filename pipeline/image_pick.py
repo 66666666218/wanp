@@ -47,7 +47,9 @@ def _save_cache(d: dict) -> None:
 
 def download_image(url: str, timeout: int = 20) -> bytes | None:
     try:
-        r = requests.get(url, timeout=timeout, headers={
+        from core.net_safety import safe_get
+
+        r = safe_get(url, timeout=timeout, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                           "AppleWebKit/537.36 (KHTML, like Gecko) "
                           "Chrome/131.0.0.0 Safari/537.36",

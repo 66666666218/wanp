@@ -92,9 +92,11 @@ def test_fallback_cards_writes_a_file(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------ 传输: 官方路吃本地文件
-def test_read_img_source_accepts_local_file(tmp_path):
+def test_read_img_source_accepts_local_file(tmp_path, monkeypatch):
+    from config.settings import settings
     from publishers import wechat_draft
 
+    monkeypatch.setattr(settings, "output_dir", str(tmp_path))
     p = tmp_path / "a.png"
     p.write_bytes(b"\x89PNG\r\n")
     content, name, ct = wechat_draft._read_img_source(str(p))

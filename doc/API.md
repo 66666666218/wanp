@@ -15,6 +15,15 @@
 >
 > `/health`、`/docs`、`/auth/status`、`/auth/login`、`/team/bootstrap` 永远放行。
 >
+> **安全响应头（2026-11-01 起）**：所有 HTML 响应带 CSP（`script-src 'self'`，
+> 禁内联脚本）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、
+> `Referrer-Policy`、`Permissions-Policy`；HTTPS 下加 HSTS。
+> `GET /api/preview/...` 额外带 `Content-Security-Policy: sandbox; ...`，文章 HTML
+> 里的 `<script>` 不会执行（防存储型 XSS 偷登录令牌）。
+>
+> **公网部署**：`API_HOST` 非回环且没有 `API_TOKEN`/团队账号时后端拒绝启动；
+> 接口文档默认关闭（`API_DOCS_ENABLED=1` 才开）；首个管理员需 `BOOTSTRAP_TOKEN`。
+>
 > **错误格式**：业务错误统一返回 `{"detail": "人话错误原因"}`，HTTP 状态码 4xx/5xx。
 
 ## 端点总览
@@ -497,16 +506,18 @@
 }
 ```
 
-- 令牌 30 天有效，服务端只存 SHA-256；密码 PBKDF2-SHA256。
-- 连续 5 次失败锁定 10 分钟（按 IP + 用户名）。
+- 令牌 30 天有效，服务端只存 SHA-256；密码 **scrypt**（老 PBKDF2 记录登录后自动升级）。
+- 连续 5 次失败锁定 10 分钟（按 IP + 用户名）；同一 IP 累计 30 次失败也会锁定 10 分钟。
 
 ### POST `/team/bootstrap` — 创建首个管理员
 
 ```json
-{"username": "admin", "password": "至少8位", "display_name": "管理员"}
+{"username": "admin", "password": "至少8位", "display_name": "管理员", "token": "BOOTSTRAP_TOKEN"}
 ```
 
-响应同 `/auth/login`。仅在**没有任何团队账号**且请求来自本机回环时允许。
+响应同 `/auth/login`。仅在**没有任何团队账号**时允许：
+- 本机回环：可不带 `token`；
+- 对外监听 / 反代后面：必须带 `token`，且与服务端 `BOOTSTRAP_TOKEN` 完全一致。
 
 ### POST `/team/users` — 添加成员（admin）
 

@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import hmac
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -73,8 +74,48 @@ code{background:#f0f1f3;padding:2px 6px;border-radius:4px}p{color:#57606a}
 <p>构建完成后刷新本页即可。接口文档在 <a href="/api/docs">/api/docs</a>。</p>
 </body></html>"""
 
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "testclient"}
+
+#: 浏览器端安全头。预览页会在路由里覆盖成更严格的 sandbox CSP。
+_CSP = (
+    "default-src 'self'; script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: https: http:; media-src 'self' data: https: http:; "
+    "font-src 'self' data:; connect-src 'self'; "
+    "frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'"
+)
+
+
+def _is_local_host(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def _assert_safe_binding() -> None:
+    """对外监听时禁止“零鉴权”裸奔。
+
+    ★ 本机自用（127.0.0.1）没有 token 是设计允许的；
+      一旦 API_HOST=0.0.0.0 又没有 API_TOKEN/团队账号，等于把公众号后台
+      写权限公开到互联网。这里直接拒绝启动，避免部署时忘记配。
+    """
+    if _is_local_host(settings.api_host) or settings.allow_insecure_public:
+        return
+    try:
+        from core import team
+
+        has_users = team.count_users() > 0
+    except Exception:  # noqa: BLE001 - 库还没迁移时按无账号处理
+        has_users = False
+    if not settings.api_token and not has_users:
+        raise RuntimeError(
+            "拒绝启动：API_HOST 对外监听，但没有 API_TOKEN，也没有团队账号。"
+            "公网部署必须设置 API_TOKEN（或先创建管理员）；"
+            "确需无鉴权调试请显式设置 ALLOW_INSECURE_PUBLIC=1。"
+        )
+
 
 def create_app() -> FastAPI:
+    _assert_safe_binding()
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         # 桌面版通过 GZH_AUTO_RENEW=1 开启；CLI/测试默认关闭
@@ -84,17 +125,25 @@ def create_app() -> FastAPI:
         finally:
             renew_scheduler.stop()
 
+    docs_on = bool(settings.api_docs_enabled)
+    if docs_on and not _is_local_host(settings.api_host):
+        print("  ! 公网监听且 API_DOCS_ENABLED=1：接口文档对公网可见，"
+              "生产建议设 0", file=sys.stderr)
     app = FastAPI(
         title="gzhzdfw API",
         version=system.VERSION,
         description="公众号选题二创流水线 —— 只投草稿, 永不群发",
-        docs_url="/api/docs",
+        docs_url="/api/docs" if docs_on else None,
         redoc_url=None,
-        openapi_url="/api/openapi.json",
+        openapi_url="/api/openapi.json" if docs_on else None,
         lifespan=_lifespan,
     )
 
     origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+    # ★ credentials=True 时不能让 "*" 混进来（浏览器会直接拒绝，且语义上等于开放）。
+    if "*" in origins:
+        origins = [o for o in origins if o != "*"]
+        print("  ! CORS_ORIGINS 里的 * 已忽略：带凭证的跨域必须写具体来源", file=sys.stderr)
     if origins:
         app.add_middleware(
             CORSMiddleware,
@@ -126,7 +175,7 @@ def create_app() -> FastAPI:
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
 
-        if settings.api_token and token and token == settings.api_token:
+        if settings.api_token and token and hmac.compare_digest(token, settings.api_token):
             return await call_next(request)
 
         user = team.user_by_token(token) if token else None
@@ -142,6 +191,24 @@ def create_app() -> FastAPI:
                       if settings.api_token else "请先登录")
             return JSONResponse({"detail": detail}, status_code=401)
         return await call_next(request)
+
+    @app.middleware("http")
+    async def _security_headers(request: Request, call_next):
+        """统一安全头：防 MIME 嗅探、点击劫持、Referrer 泄露与内联脚本 XSS。"""
+        resp = await call_next(request)
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+        resp.headers.setdefault("Referrer-Policy", "same-origin")
+        resp.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if request.url.scheme == "https":
+            resp.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        ctype = (resp.headers.get("content-type") or "").lower()
+        if ctype.startswith("text/html"):
+            # 预览接口会设置自己的 sandbox CSP，setdefault 不会覆盖它
+            resp.headers.setdefault("Content-Security-Policy", _CSP)
+        return resp
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
                 tasks, jobs_router, mp, license_router, team, backup, alerts):
@@ -164,8 +231,13 @@ def _mount_frontend(app: FastAPI) -> None:
             return HTMLResponse(_NOT_BUILT)
         if full_path:
             target = (DIST / full_path).resolve()
-            # 防目录穿越: 只允许读 dist 里面的文件
-            if str(target).startswith(str(DIST.resolve())) and target.is_file():
+            # 防目录穿越: 只允许读 dist 里面的文件（用 relative_to 而不是
+            # startswith，避免 dist2/ 这类同前缀兄弟目录绕过）。
+            try:
+                target.relative_to(DIST.resolve())
+            except ValueError:
+                return FileResponse(DIST / "index.html")
+            if target.is_file():
                 return FileResponse(target)
         return FileResponse(DIST / "index.html")
 

@@ -6,7 +6,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse
 
+from config.settings import settings
 from core import accounts, db
+from core.file_safety import UnsafePath, safe_file
 from core.log import log as _log
 from pipeline import filters
 from server import jobs
@@ -342,12 +344,33 @@ def preview(aid: int, variant: int) -> HTMLResponse:
     row = db.get_task(aid, variant)
     if row is None or not row["html_path"]:
         raise HTTPException(404, detail="没有这一版的 HTML")
-    p = Path(row["html_path"])
+    try:
+        p = safe_file(row["html_path"], settings.output_dir)
+    except UnsafePath as exc:
+        raise HTTPException(403, detail="成稿文件路径非法") from exc
     pv = p.parent / f"{p.stem}_preview.html"
-    target = pv if pv.exists() else p
-    if not target.exists():
-        raise HTTPException(404, detail="文件不存在")
-    return HTMLResponse(target.read_text(encoding="utf-8"))
+    target = p
+    if pv.exists():
+        try:
+            target = safe_file(pv, settings.output_dir)
+        except UnsafePath:
+            target = p
+    html = target.read_text(encoding="utf-8")
+    # ★ 预览页是**第三方/LLM 生成的 HTML**：必须禁用脚本，否则同源 iframe
+    #   里的 <script> 能读 localStorage 里的登录令牌（存储型 XSS）。
+    #   sandbox 指令不给 allow-scripts；frame-ancestors 'self' 允许本站 iframe。
+    return HTMLResponse(html, headers={
+        "Content-Security-Policy": (
+            "sandbox; default-src 'none'; "
+            "img-src http: https: data:; "
+            "style-src 'unsafe-inline' http: https:; "
+            "font-src http: https: data:; media-src http: https:; "
+            "frame-ancestors 'self'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+    })
 
 
 @router.get("/files/{aid}/{variant}/{kind}")
@@ -357,9 +380,13 @@ def download(aid: int, variant: int, kind: str) -> FileResponse:
     row = db.get_task(aid, variant)
     if row is None:
         raise HTTPException(404, detail="找不到该版本")
-    p = Path(row["html_path"] if kind == "html" else row["md_path"])
-    if not p or not p.exists():
+    raw = row["html_path"] if kind == "html" else row["md_path"]
+    if not raw:
         raise HTTPException(404, detail="文件不存在")
+    try:
+        p = safe_file(raw, settings.output_dir)
+    except UnsafePath as exc:
+        raise HTTPException(403, detail="成稿文件路径非法") from exc
     return FileResponse(p, filename=p.name,
                         media_type="text/html; charset=utf-8" if kind == "html"
                         else "text/markdown; charset=utf-8")
