@@ -104,6 +104,9 @@ class Settings:
     #: 洗稿是否走 license_server 的 LLM 代理（发行版开 1，客户端不落上游 Key）
     llm_via_license_server: bool = field(
         default_factory=lambda: _get("LLM_VIA_LICENSE_SERVER", "0") == "1")
+    #: 选题打分是否走 license_server（客户端只发因子分数，服务端定权重/阈值）
+    decide_via_license_server: bool = field(
+        default_factory=lambda: _get("DECIDE_VIA_LICENSE_SERVER", "0") == "1")
 
     # ---- LLM(洗稿) ----
     llm_provider: str = field(default_factory=lambda: _get("LLM_PROVIDER", "deepseek"))

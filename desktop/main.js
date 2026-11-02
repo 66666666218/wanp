@@ -100,6 +100,7 @@ function startServer() {
     // 安装版强制云端卡密 + 走云端 LLM 代理；开发默认关闭，方便本机调试
     LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
     LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
+    DECIDE_VIA_LICENSE_SERVER: process.env.DECIDE_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
     LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",
     LICENSE_PRODUCT: process.env.LICENSE_PRODUCT || "gzhzdfw",
   };

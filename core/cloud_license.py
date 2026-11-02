@@ -356,6 +356,23 @@ def policy_check(title: str, content: str,
     return verdict, reasons, token
 
 
+def decide(payload: dict) -> dict:
+    """云端选题打分：客户端只发候选因子，服务端返回 score/action。"""
+    st = status(refresh=True)
+    if not st.valid:
+        raise CloudLicenseError(st.reason or "授权无效，无法做选题打分")
+    state = _load_state() or {}
+    card = str(state.get("card_key") or "")
+    mc = str(state.get("machine_code") or "")
+    body = {
+        "card_key": card,
+        "machine_code": mc,
+        "product": settings.license_product,
+        **payload,
+    }
+    return _post("/decide", body, timeout=30)
+
+
 def deactivate() -> None:
     with _lock:
         try:

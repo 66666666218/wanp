@@ -699,6 +699,48 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         if nt:
             seen_title.add(nt)
 
+    # 云端权威打分：客户端只上传因子分数，服务端用它的权重/阈值给 score/action。
+    # 本地 allocate 仍负责配额/类目/题材等运营约束，但分数与红线以服务端为准。
+    if settings.decide_via_license_server and out:
+        from core import cloud_license
+
+        payload = {
+            "account_id": int(acct or 0),
+            "candidates": [
+                {
+                    "article_id": int(d.cd.article_id),
+                    "title": d.cd.title,
+                    "blocks": list(d.blocks),
+                    "factors": [
+                        {"key": f.key, "score": f.score, "conf": f.conf}
+                        for f in d.factors
+                    ],
+                }
+                for d in out
+            ],
+        }
+        try:
+            cloud = cloud_license.decide(payload)
+        except cloud_license.CloudLicenseError as exc:
+            raise RuntimeError(f"云端选题打分失败: {exc}") from exc
+        weights = cloud.get("weights") or {}
+        by_id = {int(x.get("article_id") or 0): x
+                 for x in (cloud.get("items") or [])}
+        for d in out:
+            item = by_id.get(int(d.cd.article_id))
+            if not item:
+                continue
+            d.score = float(item.get("score") or 0)
+            d.action = str(item.get("action") or "skip")
+            for b in item.get("blocks") or []:
+                if b and b not in d.blocks:
+                    d.blocks.append(str(b))
+            for n in item.get("notes") or []:
+                d.notes.append(str(n))
+            for f in d.factors:
+                if f.key in weights:
+                    f.weight = float(weights[f.key])
+
     # 分档 + 配额(必须在定档之后才能规划版本数 —— 拦掉的稿不该占洗稿预算)
     # 同题材簇: 用 4-gram 把"同一题材换皮"聚起来。类目多样性只看大类,
     # 抓不到 2026-10-25 那种"一天 14/19 篇都是演唱会座位模拟器"。
