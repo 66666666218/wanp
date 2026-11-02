@@ -32,8 +32,9 @@ win:
         - x64
   icon: build/icon.ico
   # 本机未开启 Windows 开发者模式时，winCodeSign 包里的 dylib 符号链接
-  # 解压会被系统拒绝。跳过 rcedit/签名即可完成 NSIS 打包；
-  # 正式发行且需要写 exe 元数据/签名时，改回 true 并在有权限的机器上构建。
+  # 解压会被系统拒绝。跳过 rcedit/签名即可完成 NSIS 打包。
+  # 有正式代码签名证书时用 `build-server.ps1 -Sign`（会覆盖为 true），
+  # 并设置 CSC_LINK / CSC_KEY_PASSWORD。
   signAndEditExecutable: false
 
 nsis:

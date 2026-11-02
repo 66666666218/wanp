@@ -1,5 +1,5 @@
 ﻿# 构建 Windows 安装包：前端 → PyInstaller 后端 → Electron NSIS
-param([switch]$SkipInstaller)
+param([switch]$SkipInstaller, [switch]$Sign)
 # 用法（PowerShell，管理员非必需）：
 #   cd D:\code\gzhzdfw\desktop
 #   powershell -ExecutionPolicy Bypass -File .\build-server.ps1
@@ -115,9 +115,18 @@ Set-Location $PSScriptRoot
 if (!(Test-Path (Join-Path $PSScriptRoot "node_modules"))) {
   npm install
 }
+# 有代码签名证书时加 -Sign：设置 CSC_LINK / CSC_KEY_PASSWORD 环境变量即可。
+# 没证书时保持 signAndEditExecutable=false，否则 winCodeSign 的符号链接问题会挡构建。
+$builderArgs = @()
+if ($Sign) {
+  if (-not $env:CSC_LINK) {
+    Write-Warning "已指定 -Sign，但没有 CSC_LINK；electron-builder 将跳过签名。"
+  }
+  $builderArgs += "--config.win.signAndEditExecutable=true"
+}
 # ★ 不要再调 `npm run dist`：package.json 的 dist = build:server + electron-builder，
 #   而本脚本正是 build:server 的实现，会无限递归重建（2026-11-02 实测把产物删了）。
-npx electron-builder
+npx electron-builder @builderArgs
 
 Write-Host ""
 Write-Host "完成。安装包在 desktop\release\ 下。"
