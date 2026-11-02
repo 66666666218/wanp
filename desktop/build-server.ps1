@@ -62,7 +62,9 @@ Set-Location $PSScriptRoot
 if (!(Test-Path (Join-Path $PSScriptRoot "node_modules"))) {
   npm install
 }
-npm run dist
+# ★ 不要再调 `npm run dist`：package.json 的 dist = build:server + electron-builder，
+#   而本脚本正是 build:server 的实现，会无限递归重建（2026-11-02 实测把产物删了）。
+npx electron-builder
 
 Write-Host ""
 Write-Host "完成。安装包在 desktop\release\ 下。"
