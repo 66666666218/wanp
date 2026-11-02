@@ -1,5 +1,6 @@
 node_modules/
 release/
+release-*/
 dist-server/
 build/work/
 build/*.spec
