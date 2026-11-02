@@ -229,6 +229,16 @@ def rewrite(
     if settings.llm_via_license_server:
         from core import cloud_license
 
+        try:
+            verdict, reasons, decision_token = cloud_license.policy_check(
+                title, content, action="generate")
+        except cloud_license.CloudLicenseError as exc:
+            raise RewriteError(f"云端内容判定失败: {exc}") from exc
+        if verdict == "deny":
+            raise RewriteError("云端内容判定拒绝: " + "；".join(reasons))
+        if verdict == "hold" and reasons:
+            _log(f"    ! 云端判定需复核: {'；'.join(reasons)}")
+
         payload = {
             "mode": mode,
             "title": title,
@@ -247,7 +257,8 @@ def rewrite(
             "temperature": temperature,
         }
         try:
-            raw, model, tokens = cloud_license.generate_rewrite(payload)
+            raw, model, tokens = cloud_license.generate_rewrite(
+                payload, decision_token=decision_token)
         except cloud_license.CloudLicenseError as exc:
             raise RewriteError(f"云端生成失败: {exc}") from exc
     else:

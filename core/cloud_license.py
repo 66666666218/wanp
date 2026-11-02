@@ -277,7 +277,7 @@ def llm_credentials() -> tuple[str, str]:
     return _server(), f"{card}|{mc}"
 
 
-def generate_rewrite(payload: dict) -> tuple[str, str, int]:
+def generate_rewrite(payload: dict, decision_token: str = "") -> tuple[str, str, int]:
     """云端结构化洗稿：prompt 在服务端组装，客户端只发素材与参数。"""
     st = status(refresh=True)
     if not st.valid:
@@ -290,12 +290,70 @@ def generate_rewrite(payload: dict) -> tuple[str, str, int]:
         "machine_code": mc,
         "product": settings.license_product,
         "task": "rewrite",
+        "decision_token": decision_token,
         **payload,
     }
     data = _post("/llm/generate", body, timeout=220)
     return (str(data.get("content") or ""),
             str(data.get("model") or ""),
             int(data.get("tokens") or 0))
+
+
+def _content_sha(title: str, content: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(f"{title}\n{content}".encode()).hexdigest()
+
+
+def _policy_msg(action: str, card: str, mc: str, verdict: str,
+                content_sha: str, ts: str) -> str:
+    return f"policy|{action}|{card}|{mc}|{verdict}|{content_sha}|{ts}"
+
+
+def _parse_policy_token(token: str) -> tuple[dict | None, str]:
+    import base64
+    import json as _json
+
+    try:
+        b64, sig = (token or "").split(".", 1)
+        pad = "=" * (-len(b64) % 4)
+        data = _json.loads(base64.urlsafe_b64decode(b64 + pad))
+        return (data if isinstance(data, dict) else None), sig
+    except Exception:  # noqa: BLE001
+        return None, ""
+
+
+def policy_check(title: str, content: str,
+                 action: str = "generate") -> tuple[str, list[str], str]:
+    """云端权威判定：返回 (allow/hold/deny, reasons, decision_token)。"""
+    st = status(refresh=True)
+    if not st.valid:
+        raise CloudLicenseError(st.reason or "授权无效，无法做内容判定")
+    state = _load_state() or {}
+    card = str(state.get("card_key") or "")
+    mc = str(state.get("machine_code") or "")
+    body = {
+        "card_key": card,
+        "machine_code": mc,
+        "product": settings.license_product,
+        "action": action,
+        "title": title,
+        "content": content,
+    }
+    data = _post("/policy/check", body, timeout=20)
+    verdict = str(data.get("verdict") or "deny")
+    reasons = [str(x) for x in (data.get("reasons") or [])]
+    token = str(data.get("token") or "")
+    sha = str(data.get("content_sha") or "")
+    if token:
+        payload, sig = _parse_policy_token(token)
+        if (not payload or payload.get("verdict") != verdict
+                or not _verify(_policy_msg(action, card, mc, verdict,
+                                           sha, str(payload.get("ts") or "")), sig)):
+            raise CloudLicenseError("内容判定令牌签名无效")
+        if sha and sha != _content_sha(title, content):
+            raise CloudLicenseError("内容判定令牌与素材不匹配")
+    return verdict, reasons, token
 
 
 def deactivate() -> None:
