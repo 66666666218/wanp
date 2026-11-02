@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-02 17:40] BUILD: 2.1.2 上线——云端选题打分 `/decide`；门户 zip `gzhzdfw-2.1.2.zip`（307,936,734B，SHA256 `6fd44585...`），`/dl/gzhzdfw` 200；`/updates/latest.yml` 指向 2.1.2；2.1.1 可自动升级 (Files: doc/发布-2026-11-02.md)
+
 - [2026-11-02 17:32] FEAT: 云端选题打分——license-server 新增 `gzh_decide.py` + `/decide`（权威权重/阈值/红线），客户端只上传因子分数与本地拦截；2.1.2；全量 968 passed (Files: server/decide_rules.py, core/cloud_license.py, pipeline/decider.py, config/settings.py, desktop/main.js, desktop/package.json, frontend/package.json, server/routers/system.py, tests/test_decide_rules.py, doc/云端卡密接入-2026-11-02.md)
 
 - [2026-11-02 17:23] BUILD: 2.1.1 上线——门户 zip `gzhzdfw-2.1.1.zip`（307,935,411B，SHA256 `314073bf...`），`/dl/gzhzdfw` 200；`/updates/latest.yml` 指向 2.1.1；服务端 `POLICY_REQUIRE_TOKEN=1`，无 token 生成 403；2.1.1 客户端判定/生成实测通过 (Files: doc/发布-2026-11-02.md)
