@@ -18,6 +18,7 @@ const NAV = [
   { to: "/nurture", label: "养号稿", icon: "nurture", title: "原创养号稿（不带任何链接）" },
   { to: "/onboarding", label: "首次引导", icon: "onboard", title: "从代理到 permit=1" },
   { to: "/team", label: "团队与授权", icon: "team", title: "授权、成员与审计" },
+  { to: "/license", label: "云端卡密", icon: "team", title: "卡密激活、到期与心跳" },
   { to: "/backups", label: "备份恢复", icon: "backup", title: "数据库备份与恢复" },
   { to: "/settings", label: "设置自检", icon: "settings", title: "配置与连通性" },
 ];
@@ -65,7 +66,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const current = NAV.find((n) => (n.to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(n.to)));
   const isMp = loc.pathname.startsWith("/mp") || loc.pathname === "/onboarding";
   const isSystem = loc.pathname.startsWith("/team") || loc.pathname.startsWith("/backups")
-    || loc.pathname.startsWith("/alerts");
+    || loc.pathname.startsWith("/alerts") || loc.pathname.startsWith("/license");
 
   return (
     <div className="shell">

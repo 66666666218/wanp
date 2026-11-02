@@ -88,6 +88,23 @@ class Settings:
     redian_db: str = field(default_factory=lambda: str(REDIAN_DB))
     redian_user_id: int = field(default_factory=lambda: int(_get("REDIAN_USER_ID", "1")))
 
+    # ---- 云端卡密（复用已部署的 license_server） ----
+    license_server_url: str = field(
+        default_factory=lambda: _get("LICENSE_SERVER_URL", "https://wanp.tian1she.xyz"))
+    license_product: str = field(
+        default_factory=lambda: _get("LICENSE_PRODUCT", "gzhzdfw"))
+    #: 心跳间隔（分钟）；必须联网模式下失联超过宽限就锁
+    license_heartbeat_min: int = field(
+        default_factory=lambda: max(1, int(_get("LICENSE_HEARTBEAT_MIN", "10"))))
+    license_offline_grace_hours: float = field(
+        default_factory=lambda: max(0.0, float(_get("LICENSE_OFFLINE_GRACE_HOURS", "0"))))
+    #: 是否强制卡密（发行版开 1；开发默认 0，避免本机自用被卡）
+    license_enforce: bool = field(
+        default_factory=lambda: _get("LICENSE_ENFORCE", "0") == "1")
+    #: 洗稿是否走 license_server 的 LLM 代理（发行版开 1，客户端不落上游 Key）
+    llm_via_license_server: bool = field(
+        default_factory=lambda: _get("LLM_VIA_LICENSE_SERVER", "0") == "1")
+
     # ---- LLM(洗稿) ----
     llm_provider: str = field(default_factory=lambda: _get("LLM_PROVIDER", "deepseek"))
     llm_api_key: str = field(default_factory=lambda: _get("DEEPSEEK_API_KEY", ""))

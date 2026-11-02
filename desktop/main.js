@@ -97,6 +97,11 @@ function startServer() {
     // 安装版默认开启进程内自动续期；开发模式保持关闭，避免动开发库
     GZH_AUTO_RENEW: process.env.GZH_AUTO_RENEW || (isDev ? "0" : "1"),
     GZH_RENEW_INTERVAL_MIN: process.env.GZH_RENEW_INTERVAL_MIN || "60",
+    // 安装版强制云端卡密 + 走云端 LLM 代理；开发默认关闭，方便本机调试
+    LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
+    LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
+    LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",
+    LICENSE_PRODUCT: process.env.LICENSE_PRODUCT || "gzhzdfw",
   };
   const pw = path.join(process.resourcesPath || "", "ms-playwright");
   if (!isDev && fs.existsSync(pw)) env.PLAYWRIGHT_BROWSERS_PATH = pw;

@@ -17,6 +17,7 @@ import MpProxy from "./pages/MpProxy";
 import Onboarding from "./pages/Onboarding";
 import Team from "./pages/Team";
 import Backup from "./pages/Backup";
+import CloudLicense from "./pages/CloudLicense";
 
 export default function App() {
   return (
@@ -39,6 +40,7 @@ export default function App() {
                 <Route path="/tasks" element={<Tasks />} />
                 <Route path="/nurture" element={<Nurture />} />
                 <Route path="/team" element={<Team />} />
+                <Route path="/license" element={<CloudLicense />} />
                 <Route path="/backups" element={<Backup />} />
                 <Route path="/settings" element={<Settings />} />
                 <Route path="*" element={<Dashboard />} />

@@ -57,6 +57,7 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "mpexport": (),
     "mpkeepalive": (),
     "mprenew-report": (),
+    "cloud-license": (),
     "mprefresh-profile": (),
     "mpproxy": (),
     "mpidentity": (),

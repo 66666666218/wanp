@@ -7,6 +7,8 @@ import type {
   BackupItem,
   Candidate,
   CheckResult,
+  CloudLicenseResp,
+  CloudLicenseStatus,
   ConfigResponse,
   DecideApplyPayload,
   DecisionsResponse,
@@ -521,4 +523,19 @@ export const api = {
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   },
+};
+
+// 云端卡密（复用已部署的 license_server）
+export const cloudLicenseApi = {
+  status: () => request<CloudLicenseResp>("/cloud/license"),
+  activate: (card_key: string) =>
+    request<CloudLicenseResp>("/cloud/license/activate", {
+      method: "POST",
+      body: JSON.stringify({ card_key }),
+    }),
+  heartbeat: () =>
+    request<{ ok: boolean; status: CloudLicenseStatus }>("/cloud/license/heartbeat", {
+      method: "POST",
+    }),
+  deactivate: () => request<{ ok: boolean }>("/cloud/license", { method: "DELETE" }),
 };

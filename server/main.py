@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 
 from config.settings import settings
 from core.log import setup as log_setup
+from server import cloud_license_scheduler
 from server.renew_scheduler import scheduler as renew_scheduler
 from server.routers import (
     accounts,
@@ -45,6 +46,9 @@ from server.routers import (
 )
 from server.routers import (
     jobs as jobs_router,
+)
+from server.routers import (
+    cloud_license as cloud_license_router,
 )
 from server.routers import (
     license as license_router,
@@ -120,9 +124,11 @@ def create_app() -> FastAPI:
     async def _lifespan(_app: FastAPI):
         # 桌面版通过 GZH_AUTO_RENEW=1 开启；CLI/测试默认关闭
         renew_scheduler.start()
+        cloud_license_scheduler.scheduler.start()
         try:
             yield
         finally:
+            cloud_license_scheduler.scheduler.stop()
             renew_scheduler.stop()
 
     docs_on = bool(settings.api_docs_enabled)
@@ -153,6 +159,39 @@ def create_app() -> FastAPI:
             allow_headers=["*"],
         )
 
+    def _license_block(path: str, method: str):
+        """强制卡密模式下，拦住真正值钱的动作（生成/发布/扫码接入）。
+
+        客户端 gate 只是体验层；服务端 LLM 代理与 action_token 才是硬边界。
+        """
+        if not settings.license_enforce:
+            return None
+        if path.startswith(("/api/cloud/license", "/api/health",
+                            "/api/auth/", "/api/team/bootstrap")):
+            return None
+        sensitive = (
+            path.startswith("/api/rewrite")
+            or path.startswith("/api/decisions/apply")
+            or path.startswith("/api/mp/login")
+            or path.startswith("/api/mp/import")
+            or path.startswith("/api/mp/renew/switch")
+            or (path == "/api/nurture" and method not in ("GET", "HEAD"))
+            or (path.startswith("/api/tasks/")
+                and (path.endswith("/push") or path.endswith("/push-all")))
+        )
+        if not sensitive:
+            return None
+        try:
+            from core import cloud_license
+
+            st = cloud_license.status(refresh=False)
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"detail": f"卡密检查失败: {exc}"}, status_code=403)
+        if st.valid:
+            return None
+        return JSONResponse(
+            {"detail": f"卡密未激活或已失效：{st.reason}"}, status_code=403)
+
     @app.middleware("http")
     async def _guard(request: Request, call_next):
         """鉴权：API_TOKEN 或团队会话令牌，二者满足其一即可。
@@ -176,7 +215,8 @@ def create_app() -> FastAPI:
             token = auth[7:].strip()
 
         if settings.api_token and token and hmac.compare_digest(token, settings.api_token):
-            return await call_next(request)
+            blocked = _license_block(path, request.method)
+            return blocked or await call_next(request)
 
         user = team.user_by_token(token) if token else None
         if user:
@@ -184,13 +224,15 @@ def create_app() -> FastAPI:
             if user.role == "viewer" and request.method not in ("GET", "HEAD") \
                     and path != "/api/auth/logout":
                 return JSONResponse({"detail": "只读账号不能修改数据"}, status_code=403)
-            return await call_next(request)
+            blocked = _license_block(path, request.method)
+            return blocked or await call_next(request)
 
         if settings.api_token or team.count_users() > 0:
             detail = ("未授权：需要 Authorization: Bearer <API_TOKEN>"
                       if settings.api_token else "请先登录")
             return JSONResponse({"detail": detail}, status_code=401)
-        return await call_next(request)
+        blocked = _license_block(path, request.method)
+        return blocked or await call_next(request)
 
     @app.middleware("http")
     async def _security_headers(request: Request, call_next):
@@ -211,7 +253,8 @@ def create_app() -> FastAPI:
         return resp
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
-                tasks, jobs_router, mp, license_router, team, backup, alerts):
+                tasks, jobs_router, mp, license_router, cloud_license_router,
+                team, backup, alerts):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)

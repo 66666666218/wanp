@@ -1930,6 +1930,41 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_cloud_license(a: argparse.Namespace) -> int:
+    """云端卡密：状态 / 激活 / 心跳 / 解绑。"""
+    from core import cloud_license
+
+    action = getattr(a, "action", "status") or "status"
+    try:
+        if action == "activate":
+            if not getattr(a, "key", ""):
+                print("  ✗ 用法: python main.py cloud-license activate --key <卡密>")
+                return 1
+            st = cloud_license.activate(a.key)
+        elif action == "heartbeat":
+            st = cloud_license.heartbeat()
+        elif action == "deactivate":
+            cloud_license.deactivate()
+            print("  ✓ 已清除本机卡密缓存")
+            return 0
+        else:
+            st = cloud_license.status(refresh=True)
+    except cloud_license.CloudLicenseError as exc:
+        print(f"  ✗ {exc}")
+        return 1
+
+    print("== 云端卡密 ==")
+    print(f"  状态: {'有效' if st.valid else '无效'}"
+          + (f"（{st.reason}）" if st.reason else ""))
+    print(f"  产品: {st.product or '(未激活)'}  ·  卡密尾号: {st.card_tail or '-'}")
+    print(f"  机器码: {st.machine_code}")
+    if st.expires_at:
+        left = f"{st.days_left:g} 天" if st.days_left is not None else "?"
+        print(f"  到期: {st.expires_at}（剩余 {left}）")
+    print(f"  服务器: {cloud_license._server()}")
+    return 0 if st.valid else 1
+
+
 def cmd_mpls(a: argparse.Namespace) -> int:
     from publishers import mp_store, mp_session
     accts = mp_store.list_all()
@@ -3782,6 +3817,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--qr-visible", action="store_true",
                    help="扫码续期时弹真实浏览器窗口（多账号微信需要在窗口里点选目标号）")
     p.set_defaults(fn=cmd_mpkeepalive)
+
+    p = sub.add_parser("cloud-license",
+                       help="云端卡密: status/activate/heartbeat/deactivate")
+    p.add_argument("action", nargs="?", default="status",
+                   choices=["status", "activate", "heartbeat", "deactivate"])
+    p.add_argument("--key", default="", help="activate 时填卡密")
+    p.set_defaults(fn=cmd_cloud_license)
 
     p = sub.add_parser("mprenew-report",
                        help="续期流水复盘: 成功率/观测寿命/每个号下一步")

@@ -718,3 +718,22 @@ export interface RenewSchedulerStatus {
   }[];
   note: string;
 }
+
+export interface CloudLicenseStatus {
+  active: boolean;
+  valid: boolean;
+  product: string;
+  card_tail: string;
+  machine_code: string;
+  expires_at: string;
+  days_left: number | null;
+  reason: string;
+  last_check: number;
+}
+
+export interface CloudLicenseResp {
+  ok: boolean;
+  status: CloudLicenseStatus;
+  server: string;
+  product: string;
+}

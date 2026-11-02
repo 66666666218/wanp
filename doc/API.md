@@ -89,6 +89,10 @@
 | 授权状态 | GET | `/license` | 版本/机器码/额度 |
 | 激活授权 | POST | `/license/activate` | body: `{"key": "..."}` |
 | 注销授权 | DELETE | `/license` | 回到试用额度 |
+| 云端卡密状态 | GET | `/cloud/license` | 卡密/机器码/到期/签名校验 |
+| 激活云端卡密 | POST | `/cloud/license/activate` | body: `{"card_key": "..."}` |
+| 云端卡密心跳 | POST | `/cloud/license/heartbeat` | 续签并检测禁用/过期 |
+| 清除云端卡密 | DELETE | `/cloud/license` | 只清本机缓存 |
 | 登录状态 | GET | `/auth/status` | 公开；前端登录门用 |
 | 团队登录 | POST | `/auth/login` | 用户名密码换会话令牌 |
 | 退出登录 | POST | `/auth/logout` | 失效当前令牌 |
@@ -491,6 +495,38 @@
 
 - Ed25519 离线验签；`machine` 不为 `*` 时必须与本机机器码一致。
 - 授权只限制账号/团队席位；`LICENSE_ENFORCE=1` 才硬拦截，默认只提示。
+
+### 云端卡密 `/cloud/license`（复用 license_server）
+
+服务端在 `https://wanp.tian1she.xyz`（`/opt/license_server`），协议：
+
+| 接口 | 方法 | 说明 |
+|---|---|---|
+| `/activate` | POST | `{card_key, machine_code}` → `{expires_at, ts, sig}`，首绑机器 |
+| `/heartbeat` | POST | 同上；禁用/过期/换机返回 `ok=false` |
+| `/action_token` | POST | `{card_key, machine_code, action}` → 短时动作令牌 |
+| `/llm/chat/completions` | POST | `Authorization: Bearer <卡密>\|<机器码>`，OpenAI 兼容 |
+
+本地接口：
+
+```json
+GET /api/cloud/license
+{
+  "ok": true,
+  "status": {"active": true, "valid": true, "product": "gzhzdfw",
+             "card_tail": "6cc3", "machine_code": "UMD6Y-...",
+             "expires_at": "2026-11-03 09:42:29", "days_left": 1.0,
+             "reason": "", "last_check": 1793583868.1},
+  "server": "https://wanp.tian1she.xyz", "product": "gzhzdfw"
+}
+```
+
+- `POST /api/cloud/license/activate`：body `{"card_key": "20位十六进制"}`；
+- `POST /api/cloud/license/heartbeat`：续签并检测禁用；
+- `DELETE /api/cloud/license`：只清本机缓存，不释放服务端绑定；
+- `LICENSE_ENFORCE=1` 时，未激活/失效会拦 `/rewrite`、`/decisions/apply`、
+  `/tasks/*/push`、`/mp/login`、`/mp/import`、`/mp/renew/switch`、`POST /nurture`；
+- `LLM_VIA_LICENSE_SERVER=1` 时洗稿走 `/llm/chat/completions`，客户端不再需要上游 Key。
 
 ### POST `/auth/login` — 团队登录
 

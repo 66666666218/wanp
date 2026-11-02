@@ -82,7 +82,9 @@ def test_enforce_account_slot(license_home, monkeypatch):
     _, pem = license_home
     key = licensing.issue(pem, edition="personal", max_accounts=1)
     licensing.activate(key)
-    monkeypatch.setenv("LICENSE_ENFORCE", "1")
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "license_enforce", True)
     licensing.check_account_slot(0)
     with pytest.raises(licensing.LicenseError):
         licensing.check_account_slot(1)

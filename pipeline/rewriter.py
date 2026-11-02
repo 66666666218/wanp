@@ -68,12 +68,23 @@ def _extract_json(text: str) -> dict:
 
 def call_llm(system: str, user: str, temperature: float | None = None) -> tuple[str, str, int]:
     """返回 (content, model, total_tokens)"""
-    if not settings.llm_api_key:
-        raise RewriteError(
-            "未配置 LLM API Key。请在 D:\\code\\gzhzdfw\\.env 中设置 DEEPSEEK_API_KEY"
-        )
-    base = settings.llm_base_url.rstrip("/")
-    url = f"{base}/chat/completions"
+    if settings.llm_via_license_server:
+        from core import cloud_license
+
+        try:
+            base, api_key = cloud_license.llm_credentials()
+        except cloud_license.CloudLicenseError as exc:
+            raise RewriteError(f"云端 AI 未授权: {exc}") from exc
+        url = f"{base}/llm/chat/completions"
+    else:
+        if not settings.llm_api_key:
+            raise RewriteError(
+                "未配置 LLM API Key。请在 .env 设置 DEEPSEEK_API_KEY，"
+                "或开启 LLM_VIA_LICENSE_SERVER=1 走云端代理"
+            )
+        base = settings.llm_base_url.rstrip("/")
+        url = f"{base}/chat/completions"
+        api_key = settings.llm_api_key
     payload = {
         "model": settings.llm_model,
         "messages": [
@@ -84,7 +95,7 @@ def call_llm(system: str, user: str, temperature: float | None = None) -> tuple[
         "stream": False,
     }
     headers = {
-        "Authorization": f"Bearer {settings.llm_api_key}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
     # 退避重试: 429(限流)/5xx(服务端抖动)/网络异常都可能偶发, 一次失败就丢一篇稿太脆

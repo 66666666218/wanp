@@ -20,7 +20,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from config.settings import HOME
+from config.settings import HOME, settings
 
 #: 发行方公钥（Ed25519 raw, urlsafe-base64）。私钥在 D:\code\gzhzdfw-secrets\license_private.pem
 DEFAULT_PUBKEY = "ztzgPg-voIc7foov2851POU0iGo6zb3rpusPh8f97CM="
@@ -200,7 +200,7 @@ def read_key() -> str:
 def status() -> LicenseStatus:
     st = LicenseStatus(
         machine=machine_code(),
-        enforced=os.getenv("LICENSE_ENFORCE", "0") == "1",
+        enforced=settings.license_enforce,
     )
     key = read_key()
     if not key:

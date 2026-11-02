@@ -163,12 +163,35 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 私钥默认在 `D:\code\gzhzdfw-secrets\license_private.pem`，**永不入库**；
 公钥内嵌在 `core/licensing.py`，换密钥对需同步更新。
 
+### 云端卡密（复用已部署的 license_server）
+
+线上卡密服务在 `https://wanp.tian1she.xyz`（`/opt/license_server`），协议：
+
+- `POST /activate`：`{card_key, machine_code}` → `{expires_at, ts, sig}`，首绑机器；
+- `POST /heartbeat`：心跳续签；被禁用/过期/换机返回 `ok=false`；
+- `POST /action_token`：发布等高价值动作前拿短时令牌；
+- `POST /llm/chat/completions`：`Authorization: Bearer <卡密>|<机器码>`，真实 LLM Key 只在服务器。
+
+桌面端：
+
+```bash
+python main.py cloud-license status
+python main.py cloud-license activate --key <20位卡密>
+python main.py cloud-license heartbeat
+```
+
+- 卡密用本机 `MP_ENC_KEY` 加密后存 `cloud_license.json`，不存明文；
+- 服务端 Ed25519 签名，客户端内嵌公钥验签；改缓存/指向假服务器都伪造不出；
+- 安装版默认 `LICENSE_ENFORCE=1` + `LLM_VIA_LICENSE_SERVER=1`：
+  未激活/过期时生成、发布、扫码接入都会被拦，洗稿直接走云端代理；
+- 管理后台在 `https://wanp.tian1she.xyz/adminweb`（发卡/禁用/重置机器）。
+
 ### 团队版
 
 - 页面上创建首个管理员 → 之后所有 `/api/*` 需要登录；
 - 角色：`admin` 全部 / `operator` 业务写 / `viewer` 只读（非 GET 403）；
   恢复/删除备份、激活/注销授权、删除 mp 账号/代理仅 `admin`；
-- 密码 PBKDF2-SHA256（260k 轮），令牌 30 天且只存 SHA-256；
+- 密码 scrypt（老 PBKDF2 记录登录后自动升级），令牌 30 天且只存 SHA-256；
 - 审计记录登录、授权、备份、成员变更等动作；
 - 首个管理员只能从本机回环创建，防止公网抢注。
 

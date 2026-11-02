@@ -18,4 +18,5 @@ logs/mp/**
 
 # 离线授权与本机备份（可能含账号登录态密文）
 license.key
+cloud_license.json
 backups/
