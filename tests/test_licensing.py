@@ -85,6 +85,7 @@ def test_enforce_account_slot(license_home, monkeypatch):
     from config.settings import settings
 
     monkeypatch.setattr(settings, "license_enforce", True)
+    monkeypatch.setattr(licensing, "_cloud_card_valid", lambda: False)
     licensing.check_account_slot(0)
     with pytest.raises(licensing.LicenseError):
         licensing.check_account_slot(1)
@@ -103,3 +104,12 @@ def test_deactivate(license_home):
     st = licensing.status()
     assert not st.activated
     assert st.edition == "trial"
+
+
+def test_cloud_card_disables_offline_enforcement(license_home, monkeypatch):
+    """有有效云端卡密时，不再用离线试用额度硬拦。"""
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "license_enforce", True)
+    monkeypatch.setattr(licensing, "_cloud_card_valid", lambda: True)
+    assert licensing.status().enforced is False

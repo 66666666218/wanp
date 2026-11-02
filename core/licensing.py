@@ -197,10 +197,22 @@ def read_key() -> str:
         return ""
 
 
+def _cloud_card_valid() -> bool:
+    """有效云端卡密时，不再按离线试用额度硬拦（两套授权解耦）。"""
+    if not settings.license_enforce:
+        return False
+    try:
+        from core import cloud_license
+
+        return bool(cloud_license.status(refresh=False).valid)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def status() -> LicenseStatus:
     st = LicenseStatus(
         machine=machine_code(),
-        enforced=settings.license_enforce,
+        enforced=settings.license_enforce and not _cloud_card_valid(),
     )
     key = read_key()
     if not key:
