@@ -133,20 +133,26 @@ server/            FastAPI + uvicorn, 全部接口在 /api/*
 ```powershell
 cd desktop
 npm install
+pip install cython            # 构建机需要 Cython + VS Build Tools 2022 (MSVC)
 powershell -ExecutionPolicy Bypass -File .\build-server.ps1
+# 有代码签名证书时：
+#   $env:CSC_LINK="C:\path\codesign.pfx"; $env:CSC_KEY_PASSWORD="..."
+#   powershell -ExecutionPolicy Bypass -File .\build-server.ps1 -Sign
 ```
 
-产物：`desktop/release/gzhzdfw-2.0.0-setup.exe`。
+产物：`desktop/release/gzhzdfw-<version>-setup.exe`。
 
+- 构建先把核心模块 Cython 编译到 `build/cython-src`，PyInstaller 只从该 staging
+  打包，安装包里不再有这些模块的 `.py/.pyc`；
 - Electron 外壳启动并守护本地 FastAPI；端口被占时自动顺延；
 - 安装后数据在 `%APPDATA%\gzhzdfw-desktop\`（`data/`、`outputs/`、`.env`、`logs/desktop.log`）；
 - 托盘：打开界面 / 重启后端 / 打开数据目录 / 打开日志 / 开机自启 / 退出；
 - 只带 `.env.example`，**不打包开发机的 `.env`**；
-- 首次构建时 PyInstaller onefile 已内置 `web/dist` 与 Playwright 浏览器（仅当前版本需要的 revision）。
+- PyInstaller onefile 已内置 `web/dist` 与 Playwright 浏览器（仅当前版本需要的 revision）；
+- 构建生成 `desktop/build/integrity.json`（后端 exe SHA256），安装版启动前校验。
 
 > 本机未开 Windows 开发者模式时，electron-builder 解压 `winCodeSign` 里的 dylib 符号链接会被拒绝，
-> 因此 `electron-builder.yml` 设了 `win.signAndEditExecutable: false`。需要签名/写 exe 元数据时，
-> 在开启开发者模式或有管理员权限的机器上改回 `true`。
+> 因此默认 `signAndEditExecutable: false`。有证书时用 `-Sign` 构建（会自动覆盖为 true）。
 
 ### 离线授权
 
