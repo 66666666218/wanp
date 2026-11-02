@@ -9,6 +9,8 @@ __pycache__/
 frontend/node_modules/
 # 构建产物由后端托管, 随时可重建; 想随仓库一起分发就注释掉这行
 web/dist/
+# Cython 编译 staging（含 .pyd/.c，体积大且随时可重建）
+build/
 logs/_*.log
 # 运行日志里可能出现 token/cookie 片段, 一律不进仓库
 logs/*.log

@@ -289,6 +289,7 @@ def push_draft(
     prefer: str | None = None,
     source: str = "",
     force: bool = False,
+    article_id: int = 0,
 ) -> DraftResult:
     """投放草稿箱。**只建草稿, 绝不群发。**
 
@@ -319,6 +320,22 @@ def push_draft(
                 f"这篇已经投过账号 id={tid} 了, 重复建会在同一个号里出现两份一样的草稿。\n"
                 f"  确需再建一份: 传 force=True（CLI 用 --force）"
             )
+
+    # 发布闸门：安装版必须先从云端拿到绑定本机/内容/文章的授权令牌。
+    # ★ 这一步在真正建草稿之前，卡密被禁用/过期/换机/内容改过都会在这里被拒；
+    #   开发环境 LICENSE_ENFORCE=0，不联网。
+    try:
+        from config.settings import settings
+        from core import cloud_license
+
+        if settings.license_enforce and not dry_run:
+            cloud_license.publish_authorize(
+                title, html, account_id=int(_target_id(account_id) or 0),
+                article_id=int(article_id or 0))
+    except DraftError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise DraftError(f"云端发布授权失败: {exc}") from exc
 
     official = _official_account(account_id)
     if official and prefer != ROUTE_COOKIE:

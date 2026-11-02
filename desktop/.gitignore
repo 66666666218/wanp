@@ -4,4 +4,5 @@ release-*/
 dist-server/
 build/work/
 build/*.spec
+build/integrity.json
 ms-playwright/

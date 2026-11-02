@@ -396,3 +396,27 @@ def test_cookie_route_keeps_explicit_cover(monkeypatch, with_cookie, cookie_push
                         lambda *a, **k: pytest.fail("有封面时不该走兜底"))
     dispatch.push_draft("标题X", "<p>正文X</p>", cover="https://orig/cover.jpg")
     assert cookie_push["cover_url"] == "https://orig/cover.jpg"
+
+
+def test_push_requires_cloud_authorization(monkeypatch, with_cookie):
+    from core import cloud_license
+
+    monkeypatch.setattr(settings, "license_enforce", True)
+    monkeypatch.setattr(
+        cloud_license, "publish_authorize",
+        lambda *a, **k: (_ for _ in ()).throw(
+            cloud_license.CloudLicenseError("卡密已过期")))
+    with pytest.raises(DraftError, match="云端发布授权失败"):
+        dispatch.push_draft("标题", "<p>正文</p>")
+
+
+def test_push_passes_cloud_authorization(monkeypatch, with_cookie, cookie_push):
+    from core import cloud_license
+
+    called = {}
+    monkeypatch.setattr(settings, "license_enforce", True)
+    monkeypatch.setattr(cloud_license, "publish_authorize",
+                        lambda *a, **k: called.update(a=a, k=k) or "tok")
+    res = dispatch.push_draft("标题", "<p>正文</p>", article_id=42)
+    assert res.media_id == "mid_cookie_1"
+    assert called["k"]["article_id"] == 42

@@ -654,3 +654,28 @@ GET /api/cloud/license
 4. **防重复投**：按 `rewrite_tasks.pushed_accounts` 判断；`push-all` 也会跳过已投号。
 5. **重任务异步**：`/rewrite`、`/decisions/apply`、`/nurture`、`/tasks/push-all` 返回 `job_id`，
    轮询 `/jobs/{id}` 获取进度。
+
+---
+
+## 云端授权接口（license-server，非本地 /api）
+
+> 基址：`https://wanp.tian1she.xyz`。以下接口由卡密服务端提供，客户端
+> 通过 `core/cloud_license.py` 调用；本地 FastAPI 不转发。
+
+| 接口名称 | 方法 | 路径 | 请求参数 | 响应示例 |
+|---|---|---|---|---|
+| 激活 | POST | `/activate` | `{card_key, machine_code, product}` | `{expires_at, ts, sig}` |
+| 心跳 | POST | `/heartbeat` | `{card_key, machine_code}` | `{ok, expires_at, ts, sig}` |
+| 动作令牌 | POST | `/action_token` | `{card_key, machine_code, action, product, client_version}` | `{ok, ts, sig}` |
+| 内容判定 | POST | `/policy/check` | `{card_key, machine_code, product, action, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
+| 选题打分 | POST | `/decide` | `{card_key, machine_code, product, account_id, client_version, candidates:[{article_id,title,blocks,factors,raw}]}` | `{items, weights, pass_line, hold_line}` |
+| 发布授权 | POST | `/publish/authorize` | `{card_key, machine_code, product, action, article_id, account_id, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
+| 云端生成 | POST | `/llm/generate` | `{card_key, machine_code, product, decision_token, title, content, ...}` | `{content, model, tokens}` |
+
+**发布授权签名消息**：`publish|action|card|machine|article_id|content_sha|verdict|ts|nonce`。
+客户端用内嵌 Ed25519 公钥验签，并校验 `content_sha` 与本地标题+正文一致。
+
+**最低版本**：服务端设置 `MIN_CLIENT_VERSION` 后，上述云端接口对旧客户端返回
+`426`；客户端版本号唯一来源为 `core/version.py`。
+
+**错误格式**：`{"detail": "人话原因"}`；`403` 表示卡密/机器码/内容红线拒绝。

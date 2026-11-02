@@ -24,6 +24,7 @@ from pathlib import Path
 import requests
 
 from config.settings import HOME, settings
+from core.version import VERSION as CLIENT_VERSION
 
 #: license_server 的 Ed25519 公钥（raw, urlsafe-base64，无 padding）
 CLOUD_PUBKEY = "xIW_IZcEKCfcLMUtpVUGRivD34KyfNHijmZgnzvBjSE"
@@ -258,7 +259,8 @@ def action_token(action: str = "publish") -> str:
     card = str(state.get("card_key") or "")
     mc = str(state.get("machine_code") or "")
     data = _post("/action_token",
-                 {"card_key": card, "machine_code": mc, "action": action})
+                 {"card_key": card, "machine_code": mc, "action": action,
+                  "client_version": CLIENT_VERSION})
     ts = str(data.get("ts") or "")
     sig = str(data.get("sig") or "")
     if not _verify(f"action|{action}|{card}|{mc}|{ts}", sig):
@@ -291,6 +293,7 @@ def generate_rewrite(payload: dict, decision_token: str = "") -> tuple[str, str,
         "product": settings.license_product,
         "task": "rewrite",
         "decision_token": decision_token,
+        "client_version": CLIENT_VERSION,
         **payload,
     }
     data = _post("/llm/generate", body, timeout=220)
@@ -339,6 +342,7 @@ def policy_check(title: str, content: str,
         "action": action,
         "title": title,
         "content": content,
+        "client_version": CLIENT_VERSION,
     }
     data = _post("/policy/check", body, timeout=20)
     verdict = str(data.get("verdict") or "deny")
@@ -368,9 +372,67 @@ def decide(payload: dict) -> dict:
         "card_key": card,
         "machine_code": mc,
         "product": settings.license_product,
+        "client_version": CLIENT_VERSION,
         **payload,
     }
     return _post("/decide", body, timeout=30)
+
+
+def _publish_msg(action: str, card: str, mc: str, article_id: int,
+                 content_sha: str, verdict: str, ts: str, nonce: str) -> str:
+    return (f"publish|{action}|{card}|{mc}|{int(article_id)}|"
+            f"{content_sha}|{verdict}|{ts}|{nonce}")
+
+
+def publish_authorize(title: str, content: str, *,
+                      account_id: int = 0, article_id: int = 0,
+                      action: str = "publish") -> str:
+    """发布前向云端换取一次性授权令牌。
+
+    令牌绑定卡密/机器码/文章 id/内容 SHA/判定结果/时间戳/nonce。客户端在
+    `publishers.dispatch.push_draft` 里强制校验；没有令牌或内容被改过都拒绝投放。
+    仅安装版（LICENSE_ENFORCE=1）启用，开发/测试环境直接跳过。
+    """
+    if not getattr(settings, "license_enforce", False):
+        return ""
+    st = status(refresh=True)
+    if not st.valid:
+        raise CloudLicenseError(st.reason or "授权无效，无法发布")
+    state = _load_state() or {}
+    card = str(state.get("card_key") or "")
+    mc = str(state.get("machine_code") or "")
+    sha = _content_sha(title, content)
+    body = {
+        "card_key": card,
+        "machine_code": mc,
+        "product": settings.license_product,
+        "action": action,
+        "article_id": int(article_id or 0),
+        "account_id": int(account_id or 0),
+        "title": title,
+        "content": content,
+        "client_version": CLIENT_VERSION,
+    }
+    data = _post("/publish/authorize", body, timeout=30)
+    verdict = str(data.get("verdict") or "deny")
+    reasons = [str(x) for x in (data.get("reasons") or [])]
+    if verdict == "deny":
+        raise CloudLicenseError("云端拒绝发布: " + "；".join(reasons or ["内容命中红线"]))
+    token = str(data.get("token") or "")
+    if not token:
+        raise CloudLicenseError("云端未返回发布授权令牌")
+    payload, sig = _parse_policy_token(token)
+    if not payload or payload.get("verdict") != verdict:
+        raise CloudLicenseError("发布授权令牌格式异常")
+    if int(payload.get("article_id") or 0) != int(article_id or 0):
+        raise CloudLicenseError("发布授权令牌与文章不匹配")
+    if str(payload.get("content_sha") or "") != sha:
+        raise CloudLicenseError("发布授权令牌与内容不匹配")
+    msg = _publish_msg(action, card, mc, int(article_id or 0), sha, verdict,
+                       str(payload.get("ts") or ""), str(payload.get("nonce") or ""))
+    if not _verify(msg, sig):
+        raise CloudLicenseError("发布授权令牌签名无效")
+    return token
 
 
 def deactivate() -> None:

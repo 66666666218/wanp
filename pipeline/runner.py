@@ -933,6 +933,7 @@ def process(
                     my_links=[u for u in sw.placeholders.values() if u],
                     account_id=account_id,
                     source=str(d / f"{slug}.html"),
+                    article_id=int(cd.article_id or 0),
                 )
                 t.draft_media_id = res.media_id
                 t.status = "drafted"

@@ -171,6 +171,9 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 - `POST /activate`：`{card_key, machine_code}` → `{expires_at, ts, sig}`，首绑机器；
 - `POST /heartbeat`：心跳续签；被禁用/过期/换机返回 `ok=false`；
 - `POST /action_token`：发布等高价值动作前拿短时令牌；
+- `POST /policy/check`：内容红线判定，返回签名 `decision_token`；
+- `POST /decide`：服务端权威选题打分（2.1.3 起接收原始字段并重算因子）；
+- `POST /publish/authorize`：发布前换取绑定文章/内容 SHA 的签名令牌；
 - `POST /llm/chat/completions`：`Authorization: Bearer <卡密>|<机器码>`，真实 LLM Key 只在服务器。
 
 桌面端：
@@ -185,6 +188,8 @@ python main.py cloud-license heartbeat
 - 服务端 Ed25519 签名，客户端内嵌公钥验签；改缓存/指向假服务器都伪造不出；
 - 安装版默认 `LICENSE_ENFORCE=1` + `LLM_VIA_LICENSE_SERVER=1`：
   未激活/过期时生成、发布、扫码接入都会被拦，洗稿直接走云端代理；
+- 2.1.3 起 `publishers/dispatch.push_draft` 在真正建草稿前强制校验
+  `/publish/authorize` 令牌；核心打分/洗稿模块用 Cython 编译为 `.pyd`；
 - 管理后台在 `https://wanp.tian1she.xyz/adminweb`（发卡/禁用/重置机器）。
 
 ### 团队版

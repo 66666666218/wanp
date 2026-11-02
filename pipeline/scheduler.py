@@ -196,6 +196,7 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
             my_links=db.my_links_of(best),
             account_id=target,
             source=best["html_path"],
+            article_id=int(article_id or 0),
         )
         db.pick(article_id, best["variant_no"], account_id=target)
         with db.session() as c:

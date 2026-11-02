@@ -1,0 +1,247 @@
+"""服务端因子提取（只依赖标准库）。
+
+2.1.3 起 `/decide` 不再信任客户端上传的因子分数：客户端只发候选的**原始字段**
+（标题/正文/引用数/阅读数/盘链/时间/本号历史标题），由服务端重新计算
+supply/bench/money/fresh/fit/risk 六项。
+
+demand/memory/heat 依赖客户端本地的 redian 数据与记忆库，云端没有这些数据，
+只能接收客户端提炼后的信号（score/conf/note），并在结果里标明来源。这是
+"特征上云"的边界：能重算的必须重算，不能重算的至少不参与权重/阈值决策。
+"""
+from __future__ import annotations
+
+import math
+import time
+from datetime import datetime
+
+READ_REF = 9000.0
+
+HIGH_VALUE = ("课程", "教程", "网课", "训练营", "全套", "合集", "真题", "模拟卷",
+              "模板", "素材", "插件", "源码", "软件", "工具", "字体", "笔刷",
+              "预设", "lut", "资料", "讲义", "笔记", "岗位表", "报名表", "课件",
+              "电子书", "pdf", "epub", "kindle", "有声书", "字帖", "题库")
+LOW_VALUE = ("壁纸", "头像", "表情包", "背景图", "图片", "高清图", "朋友圈背景")
+
+CATEGORIES = [
+    ("考试资料", ("真题", "考试", "公务员", "考研", "教资", "四六级", "岗位表", "资格证",
+                  "事业单位", "面试题", "模拟卷", "题库", "国考", "省考", "选调")),
+    ("设计制图", ("ps", "ai教程", "cdr", "3d", "建模", "渲染", "cad", "图纸", "procreate",
+                  "blender", "c4d", "笔刷", "lut", "预设", "调色")),
+    ("课程教程", ("课程", "教程", "网课", "训练营", "讲解", "从入门到", "入门到精通",
+                  "系统课", "系列课", "大模型", "python", "java", "剪辑课")),
+    ("软件工具", ("软件", "插件", "工具", "破解", "安装包", "绿色版", "客户端", "脚本",
+                  "小程序", "app", "导航站", "去水印", "下载器")),
+    ("模板素材", ("模板", "素材", "字体", "简历", "合同", "ppt", "表格", "excel",
+                  "word", "海报", "排版", "文案库", "图标", "计划表", "清单",
+                  "打卡表", "日程表", "手账")),
+    ("电子书", ("电子书", "pdf", "epub", "书籍", "txt", "小说", "全集", "书单", "kindle")),
+    ("影视音乐", ("电影", "剧集", "动漫", "电视剧", "音乐", "无损", "专辑", "纪录片",
+                  "综艺", "字幕")),
+    ("壁纸头像", ("壁纸", "头像", "背景图", "表情包", "图片", "高清图", "朋友圈背景")),
+]
+CAT_OTHER = "其它"
+
+LABELS = {
+    "demand": "需求强度", "supply": "供给热度", "bench": "对标验证",
+    "money": "变现力", "fresh": "时效", "fit": "账号匹配",
+    "memory": "数据记忆", "risk": "风险", "heat": "热度窗口",
+}
+
+
+def _f(v, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _score(v) -> float:
+    return max(0.0, min(100.0, _f(v)))
+
+
+def _conf(v, default: float = 1.0) -> float:
+    return max(0.0, min(1.0, _f(v, default)))
+
+
+def _ts(s: str) -> float | None:
+    s = (s or "").strip().replace("/", "-")
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[:len(fmt) + 2].strip(), fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def category(title: str) -> str:
+    t = (title or "").lower()
+    if not t:
+        return CAT_OTHER
+    best, best_s = CAT_OTHER, 0
+    for name, kws in CATEGORIES:
+        s = sum(len(k) for k in kws if k in t)
+        if s > best_s:
+            best, best_s = name, s
+    return best
+
+
+def _factor(key: str, score: float, note: str, conf: float = 1.0) -> dict:
+    return {"key": key, "label": LABELS[key], "score": round(_score(score), 1),
+            "conf": round(_conf(conf), 2), "note": note}
+
+
+def supply(raw: dict) -> dict:
+    n = max(int(_f(raw.get("res_repost"))), int(_f(raw.get("repost"))))
+    if n <= 0:
+        return _factor("supply", 0, "无其他文章引用该资源(孤例, 未经市场验证)")
+    if n == 1:
+        return _factor("supply", 8, "只有本篇引用 → 孤例, 尚未形成复发现象")
+    s = min(100.0, 100 * math.log1p(n) / math.log1p(20))
+    parts = []
+    if int(_f(raw.get("res_repost"))) > 1:
+        parts.append(f"同盘链 {int(_f(raw.get('res_repost')))} 篇")
+    if int(_f(raw.get("repost"))) > 1:
+        parts.append(f"同标题 {int(_f(raw.get('repost')))} 个号")
+    return _factor("supply", s, " + ".join(parts) + " → 已被反复验证")
+
+
+def bench(raw: dict) -> dict:
+    read = int(_f(raw.get("read_num")))
+    if read > 0:
+        s = 25 + 75 * math.log1p(read) / math.log1p(READ_REF)
+        return _factor("bench", min(100.0, s), f"原文阅读 {read}", 1.0)
+    peer = int(_f(raw.get("peer_read")))
+    if peer > 0:
+        s = 25 + 75 * math.log1p(peer) / math.log1p(READ_REF)
+        return _factor("bench", min(100.0, s), f"同题/同资源最高阅读 {peer}", 0.6)
+    n = max(int(_f(raw.get("res_repost"))), int(_f(raw.get("repost"))))
+    if n >= 8:
+        return _factor("bench", 55, f"无阅读数; 但同资源被 {n} 篇引用 → 覆盖面强", 0.5)
+    if n >= 3:
+        return _factor("bench", 50, f"无阅读数; 同资源 {n} 篇引用 → 覆盖面一般", 0.4)
+    return _factor("bench", 45,
+                   "无阅读数(近期候选 100% 缺失) → 无法对标，本因子已按低置信度降权",
+                   0.3)
+
+
+def money(raw: dict) -> dict:
+    urls = raw.get("my_pan_urls") or []
+    if not urls:
+        return _factor("money", 0, "无我方网盘链接 → 发出去等于替别人引流")
+    s = 58.0 + min(24.0, (len(urls) - 1) * 12)
+    t = str(raw.get("title") or "").lower()
+    if any(k in t for k in HIGH_VALUE):
+        s += 18
+        note = "高价值资源(课程/模板/软件), 转存意愿强"
+    elif any(k in t for k in LOW_VALUE):
+        s += 5
+        note = "图集类资源, 量大但单用户价值低"
+    else:
+        note = "一般资源"
+    dem = (raw.get("signals") or {}).get("demand") or {}
+    if dem.get("paid"):
+        s += 8
+        note += f"; 闲鱼有人在卖 ¥{_f(dem.get('price_p50')):.2f}(已验证有人付费)"
+    return _factor("money", min(100.0, s),
+                   f"我方 {len(urls)} 条盘链 / {note}")
+
+
+def fresh(raw: dict) -> dict:
+    t = _ts(str(raw.get("publish_at") or "")) or _ts(str(raw.get("created_at") or ""))
+    if not t:
+        return _factor("fresh", 50, "无发布时间, 按中性计")
+    d = max(0.0, (time.time() - t) / 86400)
+    if d <= 1:
+        s = 100.0
+    elif d <= 3:
+        s = 92.0
+    elif d <= 7:
+        s = 82.0
+    elif d <= 14:
+        s = 68.0
+    elif d <= 30:
+        s = 52.0
+    elif d <= 60:
+        s = 34.0
+    else:
+        s = 18.0
+    return _factor("fresh", s, f"原文发布于 {d:.0f} 天前")
+
+
+def fit(raw: dict) -> dict:
+    cat = category(str(raw.get("title") or ""))
+    hist = [str(x) for x in (raw.get("history_titles") or []) if str(x).strip()]
+    if cat == CAT_OTHER:
+        return _factor("fit", 50, "标题无法归类到具体类目 → 按中性计")
+    if len(hist) < 5:
+        return _factor("fit", 50, f"本号历史仅 {len(hist)} 篇, 样本不足 → 按中性计")
+    cats: dict[str, int] = {}
+    for t in hist:
+        c = category(t)
+        if c != CAT_OTHER:
+            cats[c] = cats.get(c, 0) + 1
+    if not cats:
+        return _factor("fit", 50, "本号历史也无明确类目 → 按中性计")
+    if cat in cats:
+        return _factor("fit", 100, f"「{cat}」是本号已发类目({cats[cat]} 篇), 受众画像一致")
+    top, n = max(cats.items(), key=lambda kv: kv[1])
+    return _factor("fit", 55, f"「{cat}」是新类目(本号以「{top}」为主 {n} 篇), 会拉低垂直度")
+
+
+def risk(raw: dict, policy_eval=None) -> tuple[dict, list[str]]:
+    """返回 (risk 因子, 硬红线)。policy_eval(title, content)->(verdict, reasons)。"""
+    title = str(raw.get("title") or "")
+    content = str(raw.get("content") or "")[:2000]
+    hard: list[str] = []
+    if policy_eval:
+        verdict, reasons = policy_eval(title, content)
+        if verdict == "deny":
+            hard = [str(x) for x in reasons if str(x).strip()]
+            return _factor("risk", 0, "、".join(hard) or "内容命中红线"), hard
+        if verdict == "hold":
+            return (_factor("risk", 62, "、".join(str(x) for x in reasons) or
+                            "广告法极限词(发布前需人工确认)"), hard)
+    s = 100.0
+    notes: list[str] = []
+    if len(content) < 200:
+        s -= 8
+        notes.append("无正文缓存, 完全依赖实时抓取")
+    return _factor("risk", s, "、".join(notes) or "无合规风险"), hard
+
+
+def _signal(raw: dict, key: str) -> dict | None:
+    """客户端本地数据信号（demand/memory/heat）；云端无法重算，只能校验范围。"""
+    sig = (raw.get("signals") or {}).get(key)
+    if not isinstance(sig, dict):
+        return None
+    if key == "heat" and not sig.get("score"):
+        return None
+    return _factor(key, sig.get("score"), str(sig.get("note") or ""),
+                   sig.get("conf", 1.0))
+
+
+def factors_from_raw(raw: dict, policy_eval=None) -> tuple[list[dict], list[str]]:
+    """从原始字段重算因子，返回 (factors, hard_blocks)。"""
+    out: list[dict] = []
+    for key in ("demand",):
+        f = _signal(raw, key)
+        out.append(f or _factor(key, 0, "无本地需求信号", 0))
+    out.append(supply(raw))
+    out.append(bench(raw))
+    out.append(money(raw))
+    out.append(fresh(raw))
+    out.append(fit(raw))
+    f = _signal(raw, "memory")
+    out.append(f or _factor("memory", 50, "无本地记忆信号", 0))
+    rk, hard = risk(raw, policy_eval)
+    out.append(rk)
+    h = _signal(raw, "heat")
+    if h:
+        out.append(h)
+    return out, hard

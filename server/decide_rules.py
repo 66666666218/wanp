@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import os
 
+try:  # 仓库内
+    from server import factor_rules as _fr
+except ImportError:  # 部署到 license_server 时的扁平文件名
+    import gzh_factors as _fr
+
 # 与 pipeline/decider.py 的 W_* 一致；服务端是权威，改这里才生效
 WEIGHTS: dict[str, float] = {
     "demand": 0.26,
@@ -55,15 +60,34 @@ def combined_score(factors: list[dict]) -> float:
     return round(num / den, 1) if den else 0.0
 
 
-def evaluate_candidate(cand: dict, policy_block=None) -> dict:
-    """返回 {article_id, score, action, blocks, notes}。"""
+def evaluate_candidate(cand: dict, policy_block=None, policy_eval=None) -> dict:
+    """返回 {article_id, score, action, blocks, notes, factors}。
+
+    2.1.3：候选带 `raw` 原始字段时，服务端重算 supply/bench/money/fresh/fit/risk，
+    不再使用客户端上传的同名因子分数；demand/memory/heat 依赖本地数据，只能
+    接收客户端信号（会在 note 里标注）。老客户端没有 raw 时回退旧行为。
+    """
     blocks = [str(x) for x in (cand.get("blocks") or []) if str(x).strip()]
     title = str(cand.get("title") or "")
     if policy_block:
         reason = policy_block(title)
         if reason:
             blocks.append(reason)
-    score = combined_score(cand.get("factors") or [])
+    raw = cand.get("raw")
+    factors = cand.get("factors") or []
+    if isinstance(raw, dict) and str(raw.get("title") or title).strip():
+        factors, hard = _fr.factors_from_raw(raw, policy_eval)
+        for b in hard:
+            if b not in blocks:
+                blocks.append(b)
+    out_factors = []
+    for f in factors:
+        key = str(f.get("key") or "")
+        w = WEIGHTS.get(key)
+        if not w:
+            continue
+        out_factors.append({**f, "key": key, "weight": w})
+    score = combined_score(out_factors)
     if blocks:
         action = "skip"
     elif score >= PASS_LINE:
@@ -78,4 +102,5 @@ def evaluate_candidate(cand: dict, policy_block=None) -> dict:
         "action": action,
         "blocks": blocks,
         "notes": [f"服务端打分 {score:.1f}（过线 {PASS_LINE:g} / 存着 {HOLD_LINE:g}）"],
+        "factors": out_factors,
     }

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import hashlib
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -61,6 +63,21 @@ def _fake_post(sk, expires: str):
         if url.endswith("/llm/generate"):
             return _Resp(200, {"content": '{"title":"T","digest":"D","sections":[]}',
                                "model": "m", "tokens": 7})
+        if url.endswith("/publish/authorize"):
+            title = (json or {}).get("title", "")
+            content = (json or {}).get("content", "")
+            aid = int((json or {}).get("article_id") or 0)
+            sha = hashlib.sha256((title + "\n" + content).encode()).hexdigest()
+            verdict = "allow"
+            nonce = "n" * 24
+            msg = f"publish|publish|{card}|{mc}|{aid}|{sha}|{verdict}|{TS}|{nonce}"
+            payload = {"v": 1, "action": "publish", "article_id": aid,
+                       "content_sha": sha, "verdict": verdict,
+                       "ts": TS, "nonce": nonce}
+            raw = __import__("json").dumps(payload, separators=(",", ":")).encode()
+            token = base64.urlsafe_b64encode(raw).decode().rstrip("=") + "." + _sign(sk, msg)
+            return _Resp(200, {"ok": True, "verdict": verdict, "reasons": [],
+                               "token": token, "content_sha": sha, "ts": TS})
         return _Resp(404, {"detail": "not found"})
 
     return post
@@ -140,3 +157,36 @@ def test_generate_rewrite_uses_structured_endpoint(cloud, monkeypatch):
     assert sent["body"]["card_key"] == CARD
     assert sent["body"]["machine_code"] == "MC-TEST"
     assert sent["body"]["product"] == "gzhzdfw"
+
+
+def test_publish_authorize_signs_and_binds_content(cloud, monkeypatch):
+    expires = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    sent = {}
+
+    def post(url, json=None, timeout=0):  # noqa: A002
+        sent.update({"url": url, "body": json or {}})
+        return _fake_post(cloud, expires)(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(cloud_license.requests, "post", post)
+    monkeypatch.setattr(settings, "license_enforce", True)
+    cloud_license.activate(CARD)
+    token = cloud_license.publish_authorize("标题", "<p>正文</p>", article_id=9, account_id=2)
+    assert token and sent["url"].endswith("/publish/authorize")
+    assert sent["body"]["article_id"] == 9
+    assert sent["body"]["client_version"]
+
+
+def test_publish_authorize_deny_raises(cloud, monkeypatch):
+    expires = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    monkeypatch.setattr(cloud_license.requests, "post", _fake_post(cloud, expires))
+    monkeypatch.setattr(settings, "license_enforce", True)
+    cloud_license.activate(CARD)
+    monkeypatch.setattr(cloud_license, "_post", lambda *a, **k: {
+        "ok": False, "verdict": "deny", "reasons": ["内容红线"], "token": ""})
+    with pytest.raises(cloud_license.CloudLicenseError):
+        cloud_license.publish_authorize("标题", "<p>正文</p>")
+
+
+def test_publish_authorize_skips_in_dev(cloud, monkeypatch):
+    monkeypatch.setattr(settings, "license_enforce", False)
+    assert cloud_license.publish_authorize("标题", "<p>正文</p>") == ""

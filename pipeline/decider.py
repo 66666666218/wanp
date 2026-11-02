@@ -704,6 +704,12 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
     if settings.decide_via_license_server and out:
         from core import cloud_license
 
+        def _sig(dec, key):
+            for f in dec.factors:
+                if f.key == key:
+                    return {"score": f.score, "conf": f.conf, "note": f.note}
+            return None
+
         payload = {
             "account_id": int(acct or 0),
             "candidates": [
@@ -711,6 +717,29 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                     "article_id": int(d.cd.article_id),
                     "title": d.cd.title,
                     "blocks": list(d.blocks),
+                    # 2.1.3：原始字段上云，服务端重算 supply/bench/money/fresh/fit/risk；
+                    # demand/memory/heat 依赖本地 redian/记忆库，只能带上提炼后的信号。
+                    "raw": {
+                        "title": d.cd.title,
+                        "content": (d.cd.content or "")[:2000],
+                        "res_repost": int(getattr(d.cd, "res_repost", 0) or 0),
+                        "repost": int(getattr(d.cd, "repost", 0) or 0),
+                        "read_num": int(getattr(d.cd, "read_num", 0) or 0),
+                        "peer_read": int(getattr(d.cd, "peer_read", 0) or 0),
+                        "my_pan_urls": list(d.cd.my_pan_urls or []),
+                        "publish_at": str(getattr(d.cd, "publish_at", "") or ""),
+                        "created_at": str(getattr(d.cd, "created_at", "") or ""),
+                        "history_titles": list(hist)[:120],
+                        "signals": {
+                            **({"demand": {
+                                **_sig(d, "demand"),
+                                "paid": bool(getattr(d.dem, "paid", False)),
+                                "price_p50": float(getattr(d.dem, "price_p50", 0) or 0),
+                            }} if _sig(d, "demand") else {}),
+                            **({"memory": _sig(d, "memory")} if _sig(d, "memory") else {}),
+                            **({"heat": _sig(d, "heat")} if _sig(d, "heat") else {}),
+                        },
+                    },
                     "factors": [
                         {"key": f.key, "score": f.score, "conf": f.conf}
                         for f in d.factors
@@ -737,6 +766,17 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                     d.blocks.append(str(b))
             for n in item.get("notes") or []:
                 d.notes.append(str(n))
+            # 服务端重算后的因子覆盖本地值，避免界面显示与最终 score 对不上。
+            known = {f.key for f in d.factors}
+            for sf in item.get("factors") or []:
+                key = str(sf.get("key") or "")
+                if key not in known:
+                    continue
+                for f in d.factors:
+                    if f.key == key:
+                        f.score = float(sf.get("score") or 0)
+                        f.note = str(sf.get("note") or f.note)
+                        f.conf = float(sf.get("conf", f.conf))
             for f in d.factors:
                 if f.key in weights:
                     f.weight = float(weights[f.key])

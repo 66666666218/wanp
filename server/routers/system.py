@@ -8,11 +8,10 @@ from fastapi import APIRouter, Query
 from config.settings import settings
 from core import accounts, db
 from core.log import cost_estimate
+from core.version import VERSION
 from sources import redian_source
 
 router = APIRouter(tags=["system"])
-
-VERSION = "2.1.2"
 
 
 @router.get("/health")

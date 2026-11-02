@@ -1,6 +1,6 @@
 {
   "name": "gzhzdfw-desktop",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "private": true,
   "description": "公众号二创工作台 · 桌面端（账号续期 + 内容生产 + 草稿投放）",
   "main": "main.js",

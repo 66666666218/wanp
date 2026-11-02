@@ -1,5 +1,11 @@
 # 变更日志
 
+- [2026-11-02 18:25] BUILD: 2.1.3 上线——安装包 `gzhzdfw-2.1.3-setup.exe`（311,150,375B，SHA256 `985316b0...`），门户 zip `gzhzdfw-2.1.3.zip`（311,151,402B，SHA256 `58f8bbcd...`）；`/dl/gzhzdfw` 200；`/updates/latest.yml` 指向 2.1.3；服务端 `MIN_CLIENT_VERSION=2.1.3` 已生效（2.1.2/无版本号请求返回 426）；全量 978 passed (Files: doc/发布-2026-11-02.md)
+
+- [2026-11-02 18:10] SECURITY: 2.1.3 发布前云端授权 + 因子提取上云——license-server 新增 `/publish/authorize`（绑定卡密/机器/文章/内容 SHA/时间戳/nonce 的 Ed25519 令牌），`publishers.dispatch.push_draft` 在所有投放入口强制校验；`/decide` 改收原始字段并由服务端 `gzh_factors.py` 重算 supply/bench/money/fresh/fit/risk；新增 `MIN_CLIENT_VERSION` 版本闸；客户端 `core/version.py` 统一版本号 (Files: core/cloud_license.py, core/version.py, pipeline/decider.py, publishers/dispatch.py, pipeline/scheduler.py, pipeline/runner.py, server/routers/tasks.py, server/factor_rules.py, server/decide_rules.py, tests/test_factor_rules.py, tests/test_cloud_license.py, doc/云端卡密接入-2026-11-02.md, doc/API.md)
+
+- [2026-11-02 18:10] BUILD: Cython 机器码编译接入安装包——新增 `tools/cython_build.py`，把 decider/filters/compliance/heat/rewriter/prompts.rewrite/cloud_license 编译为 `.pyd`；PyInstaller 改从 `build/cython-src` 打包并补 hidden-import；构建生成后端 exe SHA256 完整性清单，Electron 启动前校验；`asar: true`；版本 2.1.3 (Files: tools/cython_build.py, desktop/build-server.ps1, desktop/main.js, desktop/electron-builder.yml, desktop/package.json, frontend/package.json, server/routers/system.py, .gitignore)
+
 - [2026-11-02 17:40] BUILD: 2.1.2 上线——云端选题打分 `/decide`；门户 zip `gzhzdfw-2.1.2.zip`（307,936,734B，SHA256 `6fd44585...`），`/dl/gzhzdfw` 200；`/updates/latest.yml` 指向 2.1.2；2.1.1 可自动升级 (Files: doc/发布-2026-11-02.md)
 
 - [2026-11-02 17:32] FEAT: 云端选题打分——license-server 新增 `gzh_decide.py` + `/decide`（权威权重/阈值/红线），客户端只上传因子分数与本地拦截；2.1.2；全量 968 passed (Files: server/decide_rules.py, core/cloud_license.py, pipeline/decider.py, config/settings.py, desktop/main.js, desktop/package.json, frontend/package.json, server/routers/system.py, tests/test_decide_rules.py, doc/云端卡密接入-2026-11-02.md)

@@ -217,6 +217,7 @@ def _push_one(row, variant: int, account_id: int | None = None) -> dict:
             my_links=db.my_links_of(r),
             account_id=target,
             source=r["html_path"],
+            article_id=int(r["article_id"] or 0),
         )
     except Exception as e:  # noqa: BLE001
         with db.session() as c:

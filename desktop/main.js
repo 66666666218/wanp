@@ -6,6 +6,7 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
+const crypto = require("crypto");
 
 app.setName("gzhzdfw-desktop");
 
@@ -86,8 +87,38 @@ function serverSpec() {
   };
 }
 
+function verifyServerIntegrity(exe) {
+  // 安装版启动前校验后端 exe 的 SHA256（构建时写入 build/integrity.json）。
+  // 这不是绝对防破解（主程序仍可被 patch），但能挡住"只替换 server.exe"
+  // 这种最常见的二次打包方式，且不影响自动更新（新包 hash 随包更新）。
+  try {
+    const metaPath = path.join(__dirname, "build", "integrity.json");
+    const meta = JSON.parse(
+      fs.readFileSync(metaPath, "utf8").replace(/^﻿/, ""));
+    const want = String(meta.server_sha256 || "").toLowerCase();
+    if (!want) throw new Error("完整性清单缺少 server_sha256");
+    const got = crypto.createHash("sha256").update(fs.readFileSync(exe)).digest("hex");
+    if (got !== want) {
+      log(`后端完整性校验失败: want=${want} got=${got}`);
+      dialog.showErrorBox("程序完整性校验失败",
+        "后端文件被修改或损坏，已停止启动。\n请从官网重新下载安装包。");
+      quitting = true;
+      app.quit();
+      return false;
+    }
+    return true;
+  } catch (e) {
+    log("完整性校验异常: " + e);
+    dialog.showErrorBox("程序完整性校验失败", String(e));
+    quitting = true;
+    app.quit();
+    return false;
+  }
+}
+
 function startServer() {
   const { cmd, args, cwd } = serverSpec();
+  if (!isDev && !verifyServerIntegrity(cmd)) return;
   const env = {
     ...process.env,
     GZH_HOME: dataHome(),

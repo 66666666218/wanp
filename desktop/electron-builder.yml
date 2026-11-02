@@ -11,6 +11,9 @@ files:
   - preload.js
   - package.json
   - build/icon.png
+  - build/integrity.json
+
+asar: true
 
 extraResources:
   - from: dist-server/gzhzdfw-server.exe
