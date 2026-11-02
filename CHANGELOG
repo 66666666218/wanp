@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-02 17:10] BUILD: 2.1.0 安装包上线——门户 zip `gzhzdfw-2.1.0.zip`（307,930,821B，SHA256 `8d44c183...`），`/dl/gzhzdfw` 200；`/updates/latest.yml` + setup 已上线并验证；服务端结构化生成 `/llm/generate` 同步 (Files: doc/发布-2026-11-02.md, doc/云端卡密接入-2026-11-02.md)
+
 - [2026-11-02 17:07] FEAT: 提示词上云 + 2.1.0 自动更新——license-server 新增 `/llm/generate`，服务端用 `gzh_prompts.py` 组装 prompt；客户端云端模式只发结构化参数；新版本 2.1.0，默认更新源 `https://wanp.tian1she.xyz/updates`，生成 `latest.yml`；新增构建开关与云端洗稿测试；全量 957 passed (Files: core/cloud_license.py, pipeline/rewriter.py, server/routers/system.py, desktop/main.js, desktop/electron-builder.yml, desktop/build-server.ps1, desktop/package.json, frontend/package.json, tests/test_cloud_license.py, tests/test_rewriter_cloud.py, doc/云端卡密接入-2026-11-02.md)
 
 - [2026-11-02 10:05] FIX: 桌面构建脚本无限递归——`build-server.ps1` 末尾又调 `npm run dist`（dist = build:server + electron-builder），导致反复重建并删除 `dist-server` 产物；改为直接 `npx electron-builder` (Files: desktop/build-server.ps1)
