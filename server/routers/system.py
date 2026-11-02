@@ -12,7 +12,7 @@ from sources import redian_source
 
 router = APIRouter(tags=["system"])
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 
 @router.get("/health")

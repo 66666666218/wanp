@@ -224,16 +224,43 @@ def rewrite(
 
     # 长度目标只对 expand 生效(改写模式的目标长度另算, 见 prompts/rewrite.py);
     # 用配置传进去, 别再写死在提示词里 —— 那样每次想调都得改代码。
-    user = build_user_prompt(mode, title, content, placeholders, image_count,
-                             style=style, min_images=min_images, bench_note=bench_note,
-                             len_range=(settings.expand_min_chars,
-                                        settings.expand_max_chars),
-                             skeleton_brief=brief, origin=origin,
-                             no_source=no_source, ref_note=ref_note)
-    if extra_instruction:
-        user += f"\n\n【本次附加要求】{extra_instruction}"
+    # 云端模式：prompt 由 license-server 组装，客户端只发素材/参数；
+    # 本地模式：仍用本仓库的 prompts/rewrite.py（开发/离线调试）。
+    if settings.llm_via_license_server:
+        from core import cloud_license
 
-    raw, model, tokens = call_llm(SYSTEM, user, temperature=temperature)
+        payload = {
+            "mode": mode,
+            "title": title,
+            "content": content,
+            "placeholders": placeholders,
+            "image_count": image_count,
+            "style": style,
+            "min_images": min_images,
+            "bench_note": bench_note,
+            "len_range": [settings.expand_min_chars, settings.expand_max_chars],
+            "skeleton_brief": brief,
+            "origin": origin,
+            "no_source": no_source,
+            "ref_note": ref_note,
+            "extra_instruction": extra_instruction,
+            "temperature": temperature,
+        }
+        try:
+            raw, model, tokens = cloud_license.generate_rewrite(payload)
+        except cloud_license.CloudLicenseError as exc:
+            raise RewriteError(f"云端生成失败: {exc}") from exc
+    else:
+        user = build_user_prompt(mode, title, content, placeholders, image_count,
+                                 style=style, min_images=min_images, bench_note=bench_note,
+                                 len_range=(settings.expand_min_chars,
+                                            settings.expand_max_chars),
+                                 skeleton_brief=brief, origin=origin,
+                                 no_source=no_source, ref_note=ref_note)
+        if extra_instruction:
+            user += f"\n\n【本次附加要求】{extra_instruction}"
+
+        raw, model, tokens = call_llm(SYSTEM, user, temperature=temperature)
     tokens += skel_tokens          # 压缩调用也花 token, 不能漏记
     data = _extract_json(raw)
 

@@ -1,4 +1,5 @@
 ﻿# 构建 Windows 安装包：前端 → PyInstaller 后端 → Electron NSIS
+param([switch]$SkipInstaller)
 # 用法（PowerShell，管理员非必需）：
 #   cd D:\code\gzhzdfw\desktop
 #   powershell -ExecutionPolicy Bypass -File .\build-server.ps1
@@ -55,6 +56,11 @@ for b in json.loads(p.read_text(encoding="utf-8"))["browsers"]:
 } else {
   Write-Warning "未找到 $pw；请先运行: python -m playwright install chromium"
   Write-Warning "否则安装包里的扫码登录/续期会因缺少 Chromium 失败。"
+}
+
+if ($SkipInstaller) {
+  Write-Host "跳过 electron-builder（只构建前端+后端）"
+  exit 0
 }
 
 Write-Host "[4/4] electron-builder 生成安装包..."

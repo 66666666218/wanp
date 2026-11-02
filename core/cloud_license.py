@@ -277,6 +277,27 @@ def llm_credentials() -> tuple[str, str]:
     return _server(), f"{card}|{mc}"
 
 
+def generate_rewrite(payload: dict) -> tuple[str, str, int]:
+    """云端结构化洗稿：prompt 在服务端组装，客户端只发素材与参数。"""
+    st = status(refresh=True)
+    if not st.valid:
+        raise CloudLicenseError(st.reason or "授权无效，无法调用云端 AI")
+    state = _load_state() or {}
+    card = str(state.get("card_key") or "")
+    mc = str(state.get("machine_code") or "")
+    body = {
+        "card_key": card,
+        "machine_code": mc,
+        "product": settings.license_product,
+        "task": "rewrite",
+        **payload,
+    }
+    data = _post("/llm/generate", body, timeout=220)
+    return (str(data.get("content") or ""),
+            str(data.get("model") or ""),
+            int(data.get("tokens") or 0))
+
+
 def deactivate() -> None:
     with _lock:
         try:

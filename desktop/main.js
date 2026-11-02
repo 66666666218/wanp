@@ -291,8 +291,7 @@ function createTray() {
 
 function setupUpdater() {
   if (!app.isPackaged) return;
-  const url = process.env.GZHZDFW_UPDATE_URL;
-  if (!url) return;
+  const url = process.env.GZHZDFW_UPDATE_URL || "https://wanp.tian1she.xyz/updates";
   try {
     const { autoUpdater } = require("electron-updater");
     autoUpdater.setFeedURL({ provider: "generic", url });

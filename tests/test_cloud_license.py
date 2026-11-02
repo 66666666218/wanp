@@ -58,6 +58,9 @@ def _fake_post(sk, expires: str):
             action = (json or {}).get("action", "publish")
             return _Resp(200, {"ok": True, "ts": TS,
                                "sig": _sign(sk, f"action|{action}|{card}|{mc}|{TS}")})
+        if url.endswith("/llm/generate"):
+            return _Resp(200, {"content": '{"title":"T","digest":"D","sections":[]}',
+                               "model": "m", "tokens": 7})
         return _Resp(404, {"detail": "not found"})
 
     return post
@@ -118,3 +121,22 @@ def test_machine_mismatch_is_invalid(cloud, monkeypatch):
     monkeypatch.setattr(cloud_license, "_machine_code", lambda: "OTHER")
     st = cloud_license.status()
     assert st.valid is False and "机器码" in st.reason
+
+
+def test_generate_rewrite_uses_structured_endpoint(cloud, monkeypatch):
+    expires = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    sent = {}
+
+    def post(url, json=None, timeout=0):  # noqa: A002
+        sent.update({"url": url, "body": json or {}})
+        return _fake_post(cloud, expires)(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(cloud_license.requests, "post", post)
+    cloud_license.activate(CARD)
+    content, model, tokens = cloud_license.generate_rewrite(
+        {"mode": "expand", "title": "t", "content": "c"})
+    assert content.startswith("{") and model == "m" and tokens == 7
+    assert sent["url"].endswith("/llm/generate")
+    assert sent["body"]["card_key"] == CARD
+    assert sent["body"]["machine_code"] == "MC-TEST"
+    assert sent["body"]["product"] == "gzhzdfw"

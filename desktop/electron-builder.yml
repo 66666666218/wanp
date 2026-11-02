@@ -42,3 +42,8 @@ nsis:
   shortcutName: 公众号二创工作台
 
 artifactName: gzhzdfw-${version}-setup.${ext}
+
+# 自动更新 feed（generic：/updates/latest.yml + 安装包）
+publish:
+  provider: generic
+  url: https://wanp.tian1she.xyz/updates
