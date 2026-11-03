@@ -68,15 +68,20 @@ def upload(redian: Path, memory: Path, host: str, key: str,
            remote_dir: str) -> None:
     if not key:
         raise SystemExit("--upload 需要 --key（SSH 私钥路径）")
+    if not host:
+        raise SystemExit("--upload 需要 --host（如 root@1.2.3.4）")
     for local in (redian, memory):
         cmd = ["scp", "-i", key, "-o", "StrictHostKeyChecking=no",
-               str(local), f"{host}:{remote_dir}/{local.name}"]
+               str(local), f"{host}:{remote_dir}/{local.name}.new"]
         print("+", " ".join(cmd))
         subprocess.run(cmd, check=True)
-    chmod = (f"chmod 600 {remote_dir}/redian.db {remote_dir}/memory.db && "
-             "systemctl restart license-server && sleep 2 && "
-             "systemctl is-active license-server")
-    cmd = ["ssh", "-i", key, "-o", "StrictHostKeyChecking=no", host, chmod]
+    # 先传 .new 再原子替换，避免上传一半时线上查询读到残缺 SQLite。
+    commit = (f"mv {remote_dir}/redian.db.new {remote_dir}/redian.db && "
+              f"mv {remote_dir}/memory.db.new {remote_dir}/memory.db && "
+              f"chmod 600 {remote_dir}/redian.db {remote_dir}/memory.db && "
+              "systemctl restart license-server && sleep 2 && "
+              "systemctl is-active license-server")
+    cmd = ["ssh", "-i", key, "-o", "StrictHostKeyChecking=no", host, commit]
     print("+", " ".join(cmd))
     subprocess.run(cmd, check=True)
 

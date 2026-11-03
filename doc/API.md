@@ -670,6 +670,7 @@ GET /api/cloud/license
 | 内容判定 | POST | `/policy/check` | `{card_key, machine_code, product, action, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
 | 选题打分 | POST | `/decide` | `{card_key, machine_code, product, account_id, client_version, candidates:[{article_id,title,blocks,factors,raw}]}`（2.1.4 的 `raw` 含 `res_key/pan_urls`） | `{items, weights, pass_line, hold_line}` |
 | 数据健康 | GET | `/data/health` | 无 | `{redian:{exists,rows,age_hours,size},memory:{...}}` |
+| 候选池 | POST | `/data/candidates` | `{card_key,machine_code,product,account_id,days,limit,keyword,min_read,exclude_ids,client_version}` | `{items:[{article_id,title,content,pan_urls,my_pan_urls,res_key,score,...}],data_age_hours,count}` |
 | 数据重载 | POST | `/data/reload` | Header `X-Admin-Key` | `{ok:true}` |
 | 发布授权 | POST | `/publish/authorize` | `{card_key, machine_code, product, action, article_id, account_id, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
 | 云端生成 | POST | `/llm/generate` | `{card_key, machine_code, product, decision_token, title, content, ...}` | `{content, model, tokens}` |

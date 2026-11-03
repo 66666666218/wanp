@@ -452,6 +452,38 @@ def list_candidates(
     dedupe_title: bool = False,
 ) -> list[Candidate]:
     """拉取候选文章并按"值得洗"程度打分排序。"""
+    # 发行版默认走云端候选池：用户电脑不需要 redian 库。
+    # 云端失败直接抛错，不偷偷退回本地旧数据 —— 否则会拿过期/空库出低质量稿。
+    if getattr(settings, "cloud_candidates", False):
+        from core import cloud_license
+
+        items = cloud_license.candidates(
+            days=min(int(days or 7), 30), limit=min(int(limit or 30), 50),
+            keyword=keyword, min_read=min_read, exclude_ids=exclude_ids)
+        if items is not None:
+            return [Candidate(
+                article_id=int(x.get("article_id") or 0),
+                title=str(x.get("title") or ""),
+                url=str(x.get("url") or ""),
+                author=str(x.get("author") or ""),
+                content=str(x.get("content") or ""),
+                publish_at=str(x.get("publish_at") or ""),
+                pan_urls=list(x.get("pan_urls") or []),
+                my_pan_urls=list(x.get("my_pan_urls") or []),
+                read_num=int(x.get("read_num") or 0),
+                trend_flag=str(x.get("trend_flag") or ""),
+                quality=int(x.get("quality") or 0),
+                score=float(x.get("score") or 0),
+                benchmark_id=int(x.get("benchmark_id") or 0),
+                pushed_at=str(x.get("pushed_at") or ""),
+                created_at=str(x.get("created_at") or ""),
+                repost=int(x.get("repost") or 0),
+                res_key=str(x.get("res_key") or ""),
+                res_repost=int(x.get("res_repost") or 0),
+                peer_read=int(x.get("peer_read") or 0),
+                origin=str(x.get("origin") or "redian"),
+            ) for x in items]
+
     exclude_ids = exclude_ids or set()
     sql = """
         SELECT id, title, url, author, content, publish_at, pan_urls, my_pan_urls,

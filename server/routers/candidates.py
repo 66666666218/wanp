@@ -1,7 +1,7 @@
 """候选路由: 从 redian 取选题列表"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 
 from core import db
 from sources import redian_source
@@ -36,10 +36,14 @@ def candidates(
     limit: int = Query(40, ge=1, le=200),
 ) -> dict:
     done = db.processed_ids()
-    cds = redian_source.list_candidates(
-        days=days, only_swapped=only_swapped, keyword=keyword,
-        limit=limit, exclude_ids=done,
-    )
+    try:
+        cds = redian_source.list_candidates(
+            days=days, only_swapped=only_swapped, keyword=keyword,
+            limit=limit, exclude_ids=done,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # 云端候选失败必须让用户看见，不能悄悄回退到空库/旧库
+        raise HTTPException(503, detail=f"候选获取失败: {str(exc)[:300]}") from exc
     return {
         "items": [_row(c) for c in cds],
         "total": len(cds),

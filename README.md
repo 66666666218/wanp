@@ -178,6 +178,7 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 - `POST /heartbeat`：心跳续签；被禁用/过期/换机返回 `ok=false`；
 - `POST /action_token`：发布等高价值动作前拿短时令牌；
 - `POST /policy/check`：内容红线判定，返回签名 `decision_token`；
+- `POST /data/candidates`：云端候选池（2.1.5 起安装版默认走云端，不再依赖本地 redian）；
 - `POST /decide`：服务端权威选题打分（2.1.4 起 demand/heat/memory 直接查云端
   redian/memory 快照，客户端只发标题、资源 key 与原始字段）；
 - `GET /data/health`：云端数据快照新鲜度；
@@ -198,6 +199,8 @@ python main.py cloud-license heartbeat
   未激活/过期时生成、发布、扫码接入都会被拦，洗稿直接走云端代理；
 - 2.1.3 起 `publishers/dispatch.push_draft` 在真正建草稿前强制校验
   `/publish/authorize` 令牌；核心打分/洗稿模块用 Cython 编译为 `.pyd`；
+- 2.1.5 起安装版默认 `CLOUD_CANDIDATES=1`，候选池从云端取；云端不可用直接报错，
+  不会用本地空库/旧库出低质量稿；
 - 管理后台在 `https://wanp.tian1she.xyz/adminweb`（发卡/禁用/重置机器）。
 
 ### 团队版

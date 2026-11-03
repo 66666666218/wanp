@@ -71,3 +71,11 @@ def health() -> dict:
             out[key]["rows"] = None
             out[key]["error"] = f"{type(exc).__name__}: {exc}"
     return out
+
+
+def data_age_hours() -> float | None:
+    try:
+        return (time.time() - redian_path().stat().st_mtime) / 3600
+    except OSError:
+        return None
+

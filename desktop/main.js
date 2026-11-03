@@ -132,6 +132,7 @@ function startServer() {
     LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
     LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
     DECIDE_VIA_LICENSE_SERVER: process.env.DECIDE_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
+    CLOUD_CANDIDATES: process.env.CLOUD_CANDIDATES || (isDev ? "0" : "1"),
     LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",
     LICENSE_PRODUCT: process.env.LICENSE_PRODUCT || "gzhzdfw",
   };

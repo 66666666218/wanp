@@ -63,6 +63,10 @@ def _fake_post(sk, expires: str):
         if url.endswith("/llm/generate"):
             return _Resp(200, {"content": '{"title":"T","digest":"D","sections":[]}',
                                "model": "m", "tokens": 7})
+        if url.endswith("/data/candidates"):
+            return _Resp(200, {"items": [{"article_id": 7, "title": "候选",
+                                         "content": "正文", "res_key": "abc"}],
+                               "count": 1})
         if url.endswith("/publish/authorize"):
             title = (json or {}).get("title", "")
             content = (json or {}).get("content", "")
@@ -190,3 +194,27 @@ def test_publish_authorize_deny_raises(cloud, monkeypatch):
 def test_publish_authorize_skips_in_dev(cloud, monkeypatch):
     monkeypatch.setattr(settings, "license_enforce", False)
     assert cloud_license.publish_authorize("标题", "<p>正文</p>") == ""
+
+
+def test_cloud_candidates_returns_items(cloud, monkeypatch):
+    expires = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    sent = {}
+
+    def post(url, json=None, timeout=0):  # noqa: A002
+        sent.update({"url": url, "body": json or {}})
+        return _fake_post(cloud, expires)(url, json=json, timeout=timeout)
+
+    monkeypatch.setattr(cloud_license.requests, "post", post)
+    monkeypatch.setattr(settings, "cloud_candidates", True)
+    monkeypatch.setattr(settings, "license_enforce", True)
+    cloud_license.activate(CARD)
+    items = cloud_license.candidates(days=7, limit=30, exclude_ids={1, 2})
+    assert items and items[0]["article_id"] == 7
+    assert sent["url"].endswith("/data/candidates")
+    assert sent["body"]["exclude_ids"] == [1, 2]
+    assert sent["body"]["client_version"]
+
+
+def test_cloud_candidates_disabled_returns_none(cloud, monkeypatch):
+    monkeypatch.setattr(settings, "cloud_candidates", False)
+    assert cloud_license.candidates() is None

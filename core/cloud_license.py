@@ -378,6 +378,42 @@ def decide(payload: dict) -> dict:
     return _post("/decide", body, timeout=30)
 
 
+def candidates(days: int = 7, limit: int = 30, keyword: str = "",
+               min_read: int = 0, exclude_ids: set[int] | None = None,
+               account_id: int = 0) -> list[dict] | None:
+    """云端候选池。
+
+    返回 None 表示当前没开云端候选（开发/本地模式），调用方走本地 redian；
+    已开启时网络/授权/数据新鲜度失败一律抛错，**不做本地降级**。
+    """
+    if not getattr(settings, "cloud_candidates", False):
+        return None
+    st = status(refresh=True)
+    if not st.valid:
+        raise CloudLicenseError(st.reason or "授权无效，无法获取候选")
+    state = _load_state() or {}
+    card = str(state.get("card_key") or "")
+    mc = str(state.get("machine_code") or "")
+    body = {
+        "card_key": card,
+        "machine_code": mc,
+        "product": settings.license_product,
+        "account_id": int(account_id or 0),
+        "days": int(days or 7),
+        "limit": int(limit or 30),
+        "keyword": keyword or "",
+        "min_read": int(min_read or 0),
+        "exclude_ids": sorted({int(x) for x in (exclude_ids or set())
+                               if str(x).lstrip("-").isdigit()})[:500],
+        "client_version": CLIENT_VERSION,
+    }
+    data = _post("/data/candidates", body, timeout=60)
+    items = data.get("items")
+    if not isinstance(items, list):
+        raise CloudLicenseError("云端候选返回格式异常")
+    return [x for x in items if isinstance(x, dict)]
+
+
 def _publish_msg(action: str, card: str, mc: str, article_id: int,
                  content_sha: str, verdict: str, ts: str, nonce: str) -> str:
     return (f"publish|{action}|{card}|{mc}|{int(article_id)}|"

@@ -770,17 +770,23 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                     d.blocks.append(str(b))
             for n in item.get("notes") or []:
                 d.notes.append(str(n))
-            # 服务端重算后的因子覆盖本地值，避免界面显示与最终 score 对不上。
-            known = {f.key for f in d.factors}
+            # 服务端重算后的因子覆盖本地值；本地没有的（例如无本地 redian 时的
+            # heat）也要补进列表，否则界面显示与最终 score 对不上。
             for sf in item.get("factors") or []:
                 key = str(sf.get("key") or "")
-                if key not in known:
+                if key not in weights:
                     continue
-                for f in d.factors:
-                    if f.key == key:
-                        f.score = float(sf.get("score") or 0)
-                        f.note = str(sf.get("note") or f.note)
-                        f.conf = float(sf.get("conf", f.conf))
+                target = next((f for f in d.factors if f.key == key), None)
+                if target is None:
+                    d.factors.append(Factor(
+                        key, str(sf.get("label") or key),
+                        float(sf.get("score") or 0), float(weights[key]),
+                        str(sf.get("note") or ""),
+                        float(sf.get("conf", 1.0))))
+                else:
+                    target.score = float(sf.get("score") or 0)
+                    target.note = str(sf.get("note") or target.note)
+                    target.conf = float(sf.get("conf", target.conf))
             for f in d.factors:
                 if f.key in weights:
                     f.weight = float(weights[f.key])
