@@ -1,5 +1,9 @@
 # 变更日志
 
+- [2026-11-03 10:20] BUILD: 2.1.4 上线——安装包 `gzhzdfw-2.1.4-setup.exe`（311,150,076B，SHA256 `ede79094...`），门户 zip `gzhzdfw-2.1.4.zip`（311,151,092B，SHA256 `28c51f94...`）；`/updates/latest.yml` 指向 2.1.4；`MIN_CLIENT_VERSION=2.1.4`（2.1.3 返回 426）；云端数据快照 `/data/health` 正常；全量 983 passed (Files: doc/发布-2026-11-02.md)
+
+- [2026-11-03 10:10] FEAT: 数据库与全量打分上云——服务端部署 redian/memory 只读快照与 `gzh_cloud` 模块，`/decide` 的 demand/heat/memory 改由云端数据库计算；新增 `/data/health`、`/data/reload`；`/decide` 单次上限 200、每卡每日默认 20000（`DECIDE_DAILY_LIMIT`）；新增 `tools/sync_cloud_data.py`（SQLite backup 一致快照 + 行数校验 + scp）；客户端 2.1.4 上传 `res_key/pan_urls/demand_xianyu` (Files: server/cloud_data/, server/factor_rules.py, pipeline/decider.py, tools/sync_cloud_data.py, core/version.py, desktop/package.json, frontend/package.json, doc/API.md, doc/云端卡密接入-2026-11-02.md, doc/发布-2026-11-02.md)
+
 - [2026-11-02 18:35] DOCS: 补充 2.1.3 构建依赖（Cython/VS Build Tools）、`-Sign` 代码签名用法、安装版启动与最低版本实测结果 (Files: README.md, doc/发布-2026-11-02.md)
 
 - [2026-11-02 18:30] CHORE: 构建脚本支持代码签名——`build-server.ps1 -Sign` 覆盖 `signAndEditExecutable=true`，配合 `CSC_LINK`/`CSC_KEY_PASSWORD`；无证书时行为不变；文档说明签名待证书 (Files: desktop/build-server.ps1, desktop/electron-builder.yml, doc/云端卡密接入-2026-11-02.md)

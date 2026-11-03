@@ -178,7 +178,9 @@ python tools/make_license.py --to "工作室" --edition team --expires 2027-12-3
 - `POST /heartbeat`：心跳续签；被禁用/过期/换机返回 `ok=false`；
 - `POST /action_token`：发布等高价值动作前拿短时令牌；
 - `POST /policy/check`：内容红线判定，返回签名 `decision_token`；
-- `POST /decide`：服务端权威选题打分（2.1.3 起接收原始字段并重算因子）；
+- `POST /decide`：服务端权威选题打分（2.1.4 起 demand/heat/memory 直接查云端
+  redian/memory 快照，客户端只发标题、资源 key 与原始字段）；
+- `GET /data/health`：云端数据快照新鲜度；
 - `POST /publish/authorize`：发布前换取绑定文章/内容 SHA 的签名令牌；
 - `POST /llm/chat/completions`：`Authorization: Bearer <卡密>|<机器码>`，真实 LLM Key 只在服务器。
 

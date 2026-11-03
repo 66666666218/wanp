@@ -11,8 +11,18 @@ demand/memory/heat 依赖客户端本地的 redian 数据与记忆库，云端�
 from __future__ import annotations
 
 import math
+import os
 import time
 from datetime import datetime
+
+try:  # 仓库内
+    from server import cloud_data as _cd
+except ImportError:  # 部署到 license_server 时
+    try:
+        import gzh_cloud as _cd
+    except ImportError:  # 没有数据快照也不影响确定性因子
+        _cd = None
+
 
 READ_REF = 9000.0
 
@@ -130,7 +140,7 @@ def bench(raw: dict) -> dict:
                    0.3)
 
 
-def money(raw: dict) -> dict:
+def money(raw: dict, dem: dict | None = None) -> dict:
     urls = raw.get("my_pan_urls") or []
     if not urls:
         return _factor("money", 0, "无我方网盘链接 → 发出去等于替别人引流")
@@ -144,7 +154,8 @@ def money(raw: dict) -> dict:
         note = "图集类资源, 量大但单用户价值低"
     else:
         note = "一般资源"
-    dem = (raw.get("signals") or {}).get("demand") or {}
+    if dem is None:
+        dem = (raw.get("signals") or {}).get("demand") or {}
     if dem.get("paid"):
         s += 8
         note += f"; 闲鱼有人在卖 ¥{_f(dem.get('price_p50')):.2f}(已验证有人付费)"
@@ -215,6 +226,67 @@ def risk(raw: dict, policy_eval=None) -> tuple[dict, list[str]]:
     return _factor("risk", s, "、".join(notes) or "无合规风险"), hard
 
 
+def _cloud_demand(raw: dict) -> dict | None:
+    if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
+        return None
+    try:
+        days = int(os.environ.get("DEMAND_DAYS", "14"))
+        d = _cd.demand_score(str(raw.get("title") or ""), days=days,
+                             xianyu=raw.get("demand_xianyu"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not d.get("corpus_size"):
+        return None
+    top = "、".join(f"{e['term']}×{e['count']}" for e in d.get("evidences", [])[:3])
+    if d["level"] == "none":
+        note = "云端需求侧无信号(redian 池未命中特征词)"
+    else:
+        note = f"云端需求 {d['level']} 命中 {top}"
+        if d.get("paid_n"):
+            note += (f" / 闲鱼 {d['paid_n']} 条在卖, "
+                     f"中位 ¥{float(d.get('price_p50') or 0):.2f}")
+    return _factor("demand", d["score"], note)
+
+
+def _cloud_memory(raw: dict) -> dict | None:
+    if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
+        return None
+    try:
+        sc, note, conf = _cd.memory_score(
+            str(raw.get("title") or ""),
+            [str(x) for x in (raw.get("my_pan_urls") or [])],
+            str(raw.get("res_key") or ""))
+    except Exception:  # noqa: BLE001
+        return None
+    if not conf:
+        return None
+    return _factor("memory", sc, f"云端记忆: {note}", conf)
+
+
+def _cloud_heat(raw: dict, dem: dict | None) -> dict | None:
+    if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
+        return None
+    key = str(raw.get("res_key") or "")
+    if not key:
+        return None
+    xy_on = raw.get("demand_xianyu")
+    if xy_on is None:
+        xy_on = os.environ.get("DEMAND_XIANYU", "1").lower() not in (
+            "0", "false", "no")
+    xianyu = int((dem or {}).get("paid_n") or 0) if xy_on else 0
+    # 需求源关闭时传 0.5 中性，避免把"没这个信号"当成"没人要"。
+    neutral = None if xy_on else 0.5
+    try:
+        h = _cd.heat_measure(key, xianyu=xianyu, demand_n=neutral)
+    except Exception:  # noqa: BLE001
+        return None
+    if not h:
+        return None
+    if not h.conf:
+        return None
+    return _factor("heat", h.score, h.note, h.conf)
+
+
 def _signal(raw: dict, key: str) -> dict | None:
     """客户端本地数据信号（demand/memory/heat）；云端无法重算，只能校验范围。"""
     sig = (raw.get("signals") or {}).get(key)
@@ -227,21 +299,31 @@ def _signal(raw: dict, key: str) -> dict | None:
 
 
 def factors_from_raw(raw: dict, policy_eval=None) -> tuple[list[dict], list[str]]:
-    """从原始字段重算因子，返回 (factors, hard_blocks)。"""
+    """从原始字段重算因子，返回 (factors, hard_blocks)。
+
+    2.1.4 起优先用云端 redian/memory 快照计算 demand/memory/heat；快照不可用时
+    才回退到客户端 `signals`，保证云端数据故障不会让整轮决策失败。
+    """
     out: list[dict] = []
-    for key in ("demand",):
-        f = _signal(raw, key)
-        out.append(f or _factor(key, 0, "无本地需求信号", 0))
+    dem = _cloud_demand(raw)
+    if dem is None:
+        dem_sig = _signal(raw, "demand")
+        dem = dem_sig or _factor("demand", 0, "无本地需求信号", 0)
+    out.append(dem)
+
     out.append(supply(raw))
     out.append(bench(raw))
-    out.append(money(raw))
+    out.append(money(raw, dem))
     out.append(fresh(raw))
     out.append(fit(raw))
-    f = _signal(raw, "memory")
-    out.append(f or _factor("memory", 50, "无本地记忆信号", 0))
+
+    mem = _cloud_memory(raw) or _signal(raw, "memory")
+    out.append(mem or _factor("memory", 50, "无本地记忆信号", 0))
+
     rk, hard = risk(raw, policy_eval)
     out.append(rk)
-    h = _signal(raw, "heat")
-    if h:
-        out.append(h)
+
+    heat = _cloud_heat(raw, dem) or _signal(raw, "heat")
+    if heat:
+        out.append(heat)
     return out, hard
