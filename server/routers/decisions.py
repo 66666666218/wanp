@@ -81,6 +81,8 @@ def decisions(days: int = Query(7, ge=1, le=90),
             # 建议发的稿子在类目上怎么分布 —— 一行就能看出"今天是不是全是招聘公告"
             "cat_dist": decider.cat_distribution(ds),
             "noted": sum(1 for d in ds if d.notes),
+            # 云端候选 429/503 等原因：页面必须显式提示, 不能只显示"没有候选"
+            "candidate_error": decider.last_candidate_error(),
         },
         "quota": {"used": used, "cap": cap, "drafted": db.drafted_today(acct),
                   "full": used >= cap,

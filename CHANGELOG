@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-04 17:19] FIX: 云端迁移功能核查后的三处修复——① 候选配额改按实际返回条数计、默认 200→5000（旧逻辑按请求 limit 扣，决策页刷新 4 次即耗尽）；② 云端 `paid_n` 传入 money/heat，恢复闲鱼付费 +8 与热度需求强度；③ 决策页通过 `summary.candidate_error` 显示 429/503，不再静默显示空候选。新增 `tools/sync_cloud_task.ps1` 每日同步计划任务。全量测试通过 (Files: server/factor_rules.py, pipeline/decider.py, server/routers/decisions.py, frontend/src/types.ts, frontend/src/pages/Decide.tsx, tests/test_cloud_data.py, tests/test_decider.py, tools/sync_cloud_task.ps1, doc/API.md, doc/云端卡密接入-2026-11-02.md, CHANGELOG)
+
 - [2026-11-03 16:45] BUILD: 2.1.5 上线——安装包 `gzhzdfw-2.1.5-setup.exe`（311,157,656B，SHA256 `fe0be26f...`），门户 zip `gzhzdfw-2.1.5.zip`（311,158,682B，SHA256 `97172951...`）；`/updates/latest.yml` 指向 2.1.5；`MIN_CLIENT_VERSION=2.1.5`（2.1.4 返回 426）；实测安装版启动、`/api/candidates` 未激活时 503 不降级；全量 988 passed (Files: doc/发布-2026-11-02.md)
 
 - [2026-11-03 11:15] DOCS: 新增爆款差距分析——redian 资源爆款 42 篇 vs 我方 266 条快照，比较标题长度/日期版本/入口词/渠道/账号；给出标题、选题、账号分配、复盘规则，并同步到洗稿提示词 (Files: doc/爆款差距分析-2026-11-03.md, prompts/rewrite.py)

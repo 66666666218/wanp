@@ -115,3 +115,24 @@ def test_cloud_demand_respects_xianyu_switch(cloud_dbs):
     d = demand.demand_score("蓝色鲸鱼刺绣打字机素材包", days=14, xianyu=False)
     assert d["corpus_size"] == 0
     assert d["score"] == 0
+
+
+def test_cloud_paid_evidence_reaches_money_and_heat(cloud_dbs):
+    """云端 paid_n 必须传给 money/heat，不能被 demand 因子吃掉。"""
+    raw = {
+        "title": "蓝色鲸鱼刺绣打字机素材包",
+        "content": "正文" * 200,
+        "res_repost": 3, "repost": 2, "read_num": 0, "peer_read": 1200,
+        "my_pan_urls": ["https://pan.baidu.com/s/mine"],
+        "pan_urls": ["https://pan.baidu.com/s/target"],
+        "res_key": "target",
+        "publish_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "history_titles": [],
+        "demand_xianyu": True,
+        "signals": {},
+    }
+    factors, _ = factor_rules.factors_from_raw(raw, lambda t, c: ("allow", []))
+    by = {f["key"]: f for f in factors}
+    assert "闲鱼有人在卖" in by["money"]["note"]
+    assert by["money"]["score"] == 84.0
+    assert "闲鱼 1 条" in by["heat"]["note"]

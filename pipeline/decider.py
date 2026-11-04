@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -553,6 +554,16 @@ def cooldown_sets(days: int, account_id: int | None = None) -> tuple[set[str], s
 
 
 # ---------------------------------------------------------------- 主流程
+#: 最近一次 evaluate 拉候选失败的原因（空串 = 正常）。
+#: Web 决策页必须能看见云端 429/503，否则用户只会看到“没有候选”而不知道原因。
+#: 用线程本地变量：FastAPI 的同步路由跑在线程池里，并发请求不能互相串错误。
+_TLS = threading.local()
+
+
+def last_candidate_error() -> str:
+    return str(getattr(_TLS, "candidate_error", "") or "")
+
+
 def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
              include_processed: bool = False, quota: int | None = None,
              account_id: int = 0) -> list[Decision]:
@@ -563,6 +574,7 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                 多账号下这是必须的: 否则 A 号发过的资源 B 号永远排不上,
                 配额也会被 A 号吃掉。
     """
+    _TLS.candidate_error = ""
     pool = pool or settings.decide_pool
     # 跨账号还是按号算进度, 由 PER_ACCOUNT_PROGRESS 决定(None = 全局视角)
     acct = int(account_id) if settings.per_account_progress else None
@@ -581,6 +593,7 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                               exclude_ids=done, dedupe_title=True)
     except Exception as e:  # noqa: BLE001
         # redian 库不存在/被锁时不能让看板 500, 决策页要还能打开告诉人原因
+        _TLS.candidate_error = str(e)
         _log(f"取候选失败: {e}")
     # 第二数据源: 其它项目(举报监控/爬虫/资源监控)攒的文章也能进选题池。
     # ★ 单个外部源出错不能拖垮整个决策 —— 它的价值是"多一份料", 不是"命脉"。

@@ -123,6 +123,23 @@ def test_f_bench_uses_peer_read_when_own_missing():
     assert "同题/同资源最高阅读 1863" in note
 
 
+# ---------------------------------------------------------------- 候选失败
+def test_evaluate_records_candidate_error(tmp_path, monkeypatch):
+    """云端候选 429/503 必须被记下来, 供决策页提示, 而不是只显示“没有候选”。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    from pipeline import decider as D
+
+    def _boom(**kw):
+        raise RuntimeError("今日候选额度已用完(429)")
+
+    monkeypatch.setattr(D, "list_candidates", _boom)
+    from sources import extra
+
+    monkeypatch.setattr(extra, "list_candidates", lambda **kw: [])
+    assert D.evaluate(days=7) == []
+    assert "429" in D.last_candidate_error()
+
+
 # ---------------------------------------------------------------- 审计流水
 def test_record_only_writes_changed_decisions(tmp_path, monkeypatch):
     """结论没变时不再每小时写一行; 变成 publish 必须记。"""

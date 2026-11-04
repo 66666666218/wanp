@@ -130,6 +130,8 @@ export interface DecisionsResponse {
     cat_dist: string;
     /** 带提醒的条数 */
     noted: number;
+    /** 候选拉取失败原因（云端 429/503 等）；空串 = 正常 */
+    candidate_error: string;
   };
   quota: { used: number; cap: number; drafted: number; full: boolean };
   thresholds: {

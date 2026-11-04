@@ -174,6 +174,13 @@ export default function Decide() {
       </div>
 
       {error && <Notice kind="err">{error}</Notice>}
+      {data?.summary.candidate_error && (
+        <Notice kind="err">
+          候选获取失败：{data.summary.candidate_error}
+          <br />
+          云端不可用时不会回退到本地旧数据；请检查授权与网络，或稍后重试。
+        </Notice>
+      )}
       {msg && <Notice kind="ok">{msg}</Notice>}
 
       {quotaFull && (

@@ -156,7 +156,8 @@ def money(raw: dict, dem: dict | None = None) -> dict:
         note = "一般资源"
     if dem is None:
         dem = (raw.get("signals") or {}).get("demand") or {}
-    if dem.get("paid"):
+    # 云端需求结果用 paid_n，客户端本地信号用 paid —— 两种来源都要认。
+    if dem.get("paid") or int(_f(dem.get("paid_n"))) > 0:
         s += 8
         note += f"; 闲鱼有人在卖 ¥{_f(dem.get('price_p50')):.2f}(已验证有人付费)"
     return _factor("money", min(100.0, s),
@@ -226,7 +227,12 @@ def risk(raw: dict, policy_eval=None) -> tuple[dict, list[str]]:
     return _factor("risk", s, "、".join(notes) or "无合规风险"), hard
 
 
-def _cloud_demand(raw: dict) -> dict | None:
+def _cloud_demand(raw: dict) -> tuple[dict, dict] | None:
+    """返回 (demand 因子, 原始需求结果)。
+
+    ★ 必须把原始 dict 一起带出来：heat 要用 paid_n、money 要用 paid/price_p50。
+      只返回因子会把这两个字段丢掉，而且丢得无声 —— 评分照样跑，证据却没了。
+    """
     if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
         return None
     try:
@@ -245,7 +251,7 @@ def _cloud_demand(raw: dict) -> dict | None:
         if d.get("paid_n"):
             note += (f" / 闲鱼 {d['paid_n']} 条在卖, "
                      f"中位 ¥{float(d.get('price_p50') or 0):.2f}")
-    return _factor("demand", d["score"], note)
+    return _factor("demand", d["score"], note), d
 
 
 def _cloud_memory(raw: dict) -> dict | None:
@@ -263,7 +269,8 @@ def _cloud_memory(raw: dict) -> dict | None:
     return _factor("memory", sc, f"云端记忆: {note}", conf)
 
 
-def _cloud_heat(raw: dict, dem: dict | None) -> dict | None:
+def _cloud_heat(raw: dict, dem_raw: dict | None) -> dict | None:
+    """dem_raw 是 `_cloud_demand` 的原始结果（含 paid_n），不是 demand 因子。"""
     if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
         return None
     key = str(raw.get("res_key") or "")
@@ -273,7 +280,7 @@ def _cloud_heat(raw: dict, dem: dict | None) -> dict | None:
     if xy_on is None:
         xy_on = os.environ.get("DEMAND_XIANYU", "1").lower() not in (
             "0", "false", "no")
-    xianyu = int((dem or {}).get("paid_n") or 0) if xy_on else 0
+    xianyu = int((dem_raw or {}).get("paid_n") or 0) if xy_on else 0
     # 需求源关闭时传 0.5 中性，避免把"没这个信号"当成"没人要"。
     neutral = None if xy_on else 0.5
     try:
@@ -305,15 +312,17 @@ def factors_from_raw(raw: dict, policy_eval=None) -> tuple[list[dict], list[str]
     才回退到客户端 `signals`，保证云端数据故障不会让整轮决策失败。
     """
     out: list[dict] = []
-    dem = _cloud_demand(raw)
-    if dem is None:
-        dem_sig = _signal(raw, "demand")
-        dem = dem_sig or _factor("demand", 0, "无本地需求信号", 0)
+    cloud_dem = _cloud_demand(raw)
+    dem_raw = cloud_dem[1] if cloud_dem else None
+    dem = cloud_dem[0] if cloud_dem else (
+        _signal(raw, "demand") or _factor("demand", 0, "无本地需求信号", 0))
     out.append(dem)
 
     out.append(supply(raw))
     out.append(bench(raw))
-    out.append(money(raw, dem))
+    # ★ money/heat 要的是**原始需求结果**（paid_n/price_p50），不是 demand 因子。
+    #   传因子进去时这两个字段不存在，闲鱼付费证据会被静默丢掉。
+    out.append(money(raw, dem_raw))
     out.append(fresh(raw))
     out.append(fit(raw))
 
@@ -323,7 +332,7 @@ def factors_from_raw(raw: dict, policy_eval=None) -> tuple[list[dict], list[str]
     rk, hard = risk(raw, policy_eval)
     out.append(rk)
 
-    heat = _cloud_heat(raw, dem) or _signal(raw, "heat")
+    heat = _cloud_heat(raw, dem_raw) or _signal(raw, "heat")
     if heat:
         out.append(heat)
     return out, hard

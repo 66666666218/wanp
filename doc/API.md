@@ -675,6 +675,10 @@ GET /api/cloud/license
 | 发布授权 | POST | `/publish/authorize` | `{card_key, machine_code, product, action, article_id, account_id, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
 | 云端生成 | POST | `/llm/generate` | `{card_key, machine_code, product, decision_token, title, content, ...}` | `{content, model, tokens}` |
 
+**候选池配额**：每卡每日按**实际返回条数**计（默认 5000，`CANDIDATE_DAILY_LIMIT`
+可调；0 = 不限制），单次最多 50 条、`days` 1~30。旧实现按请求的 `limit` 扣额度，
+决策页刷新 4 次就会耗尽 200 的日额度，2026-11-04 已修正。
+
 **发布授权签名消息**：`publish|action|card|machine|article_id|content_sha|verdict|ts|nonce`。
 客户端用内嵌 Ed25519 公钥验签，并校验 `content_sha` 与本地标题+正文一致。
 
