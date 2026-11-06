@@ -666,7 +666,7 @@ GET /api/cloud/license
 |---|---|---|---|---|
 | 激活 | POST | `/activate` | `{card_key, machine_code, product}` | `{expires_at, ts, sig}` |
 | 心跳 | POST | `/heartbeat` | `{card_key, machine_code}` | `{ok, expires_at, ts, sig}` |
-| 动作令牌 | POST | `/action_token` | `{card_key, machine_code, action, product, client_version}` | `{ok, ts, sig}` |
+| 动作令牌 | POST | `/action_token` | `{card_key, machine_code, action, product, client_version}` | `{ok, ts, sig, expires_at, hb_sig}`（`hb_sig` 供客户端替代每日心跳，2026-11-04） |
 | 内容判定 | POST | `/policy/check` | `{card_key, machine_code, product, action, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
 | 选题打分 | POST | `/decide` | `{card_key, machine_code, product, account_id, client_version, candidates:[{article_id,title,blocks,factors,raw}]}`（2.1.4 的 `raw` 含 `res_key/pan_urls`） | `{items, weights, pass_line, hold_line}` |
 | 数据健康 | GET | `/data/health` | 无 | `{redian:{exists,rows,age_hours,size},memory:{...}}` |
@@ -678,6 +678,10 @@ GET /api/cloud/license
 **候选池配额**：每卡每日按**实际返回条数**计（默认 5000，`CANDIDATE_DAILY_LIMIT`
 可调；0 = 不限制），单次最多 50 条、`days` 1~30。旧实现按请求的 `limit` 扣额度，
 决策页刷新 4 次就会耗尽 200 的日额度，2026-11-04 已修正。
+
+**生成令牌的 action**：`/llm/generate` 的 `decision_token` 必须由
+`/policy/check` 以 `action="generate"` 申请；用 `action="publish"` 申请的令牌
+签名消息不同，服务端会返回 403「内容判定令牌缺失或无效」。
 
 **发布授权签名消息**：`publish|action|card|machine|article_id|content_sha|verdict|ts|nonce`。
 客户端用内嵌 Ed25519 公钥验签，并校验 `content_sha` 与本地标题+正文一致。
