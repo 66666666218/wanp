@@ -5,6 +5,11 @@ import { useFetch } from "../hooks/useFetch";
 import { Card, Notice, Tag } from "../components/ui";
 import type { CloudLicenseResp } from "../types";
 
+// ★ 购买联系方式(面向最终用户展示)。换联系方式改这一行即可。
+const CONTACT = "QQ 2391957313";
+// 档位与 doc/充值系统设计-2026-11-09.md 保持一致;人工发卡模式下仅作展示
+const PLANS = "月卡 ¥19.9 · 季卡 ¥49.9 · 年卡 ¥169";
+
 export default function CloudLicense() {
   const { status: auth } = useAuth();
   const isAdmin = !auth?.user || auth.user.role === "admin";
@@ -135,11 +140,12 @@ export default function CloudLicense() {
         {!isAdmin && <Notice kind="warn">只有管理员可以激活或清除卡密</Notice>}
       </Card>
 
-      <Card title="怎么用" sub="购买/续费与换机重置在卡密网站">
+      <Card title="购买 / 续费" sub={PLANS}>
         <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.9 }}>
-          <li>卡密在 <code>{data.server}</code> 购买/发放，首次激活绑定本机机器码。</li>
-          <li>生成稿件与云端 AI 由服务端校验卡密；卡密被禁用后立即停止。</li>
-          <li>换电脑找管理员在卡密后台重置，不要反复尝试激活。</li>
+          <li>购买方式：联系作者（<b>{CONTACT}</b>）转账，收到 <b>20 位卡密</b>后在上方输入激活。</li>
+          <li>续费：到期前联系作者购买新卡，激活后到期时间<b>自动顺延</b>，剩余天数不浪费。</li>
+          <li>卡密与机器码绑定，首次激活即锁定本机；生成稿件与云端 AI 由服务端实时校验，卡密被禁用立即停止。</li>
+          <li>换电脑找管理员重置绑定，不要反复尝试激活。</li>
           <li>必须联网：心跳失败且超过宽限期会锁定生成/发布。</li>
         </ul>
       </Card>

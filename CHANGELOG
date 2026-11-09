@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-09 13:40] DOCS: 阶段2模式决策——放弃在线支付,改为人工发卡(用户 QQ 联系作者转账, 作者在 /adminweb 生成卡密发放)。设计文档改写: 服务端唯一必改项只剩 /activate 续费顺延(max(当前到期,now)+新卡天数), 支付层设计留档为远景; 客户端「云端卡密」页「怎么用」卡片改为「购买 / 续费」——展示三档价格(月¥19.9/季¥49.9/年¥169) + 联系方式(文件顶部 CONTACT 常量, 换号改一行) + 激活/顺延流程; 前端已构建 (Files: doc/充值系统设计-2026-11-09.md, frontend/src/pages/CloudLicense.tsx, CHANGELOG)
+
 - [2026-11-09 13:05] DOCS: 定价决策与充值系统设计定稿——月卡¥19.9/季卡¥49.9/年卡¥169(月90篇用量下LLM成本占比<8%, 毛利率90%+; 否决了"成本+10%"字面定价, 篇价仅¥0.019无法覆盖固定成本)。设计文档含: 复用 /opt/wanpeng 易支付对接(payment_crypto RSA)、license-server 新增 orders 表与 /plans /pay/order /pay/notify /pay/order/{no} 四端点、验签+金额校验+订单幂等安全要点、客户端购买→拉起支付→轮询自动激活流程、续费顺延策略、实施顺序 (Files: doc/充值系统设计-2026-11-09.md, CHANGELOG)
 
 - [2026-11-09 12:30] FEAT: 2.1.6 混合收费模式一期——出稿引擎可切换(云端代理/自配 DeepSeek Key)。新增 `core/envfile.py`(通用 .env upsert, 键唯一语义, 吸取 MP_ENC_KEY 重复追加事故教训); 新增 `server/routers/llm.py`(GET/POST `/api/llm/engine` + POST `/api/llm/test`, 写 .env 热生效无需重启, Key 只回掩码不回显明文, 测试 Key 不落盘); 挂载路由进 `server/main.py`; `desktop/main.js` 新增 readDotEnv——安装版尊重 .env 显式写的 LLM_VIA_LICENSE_SERVER, 授权/候选池/打分仍强制走云端(收费核心不动); 设置页新增「出稿引擎」卡片(模式单选/Key 配置/测试连接/保存)。成本核算(真实库 847 条成功任务): 篇均 3,200 tokens ≈ ¥0.013-0.016, 满负荷 18 篇/天月成本 ¥7-8, 卡密定价可完全覆盖。全量测试 995 passed, 前端已构建至 web/dist (Files: core/envfile.py, tests/test_envfile.py, server/routers/llm.py, server/main.py, desktop/main.js, frontend/src/types.ts, frontend/src/api.ts, frontend/src/pages/Settings.tsx, core/version.py, desktop/package.json, frontend/package.json, doc/API.md, CHANGELOG)
