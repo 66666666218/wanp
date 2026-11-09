@@ -15,6 +15,8 @@ import type {
   Job,
   JobsResponse,
   LicenseStatus,
+  LlmEngineInfo,
+  LlmTestResult,
   MpAccountsResponse,
   MpHealth,
   MpIdentityResponse,
@@ -538,4 +540,19 @@ export const cloudLicenseApi = {
       method: "POST",
     }),
   deactivate: () => request<{ ok: boolean }>("/cloud/license", { method: "DELETE" }),
+};
+
+// 出稿引擎(混合收费模式: 云端代理 / 自配 DeepSeek Key)
+export const llmApi = {
+  engine: () => request<LlmEngineInfo>("/llm/engine"),
+  setEngine: (mode: "cloud" | "self", api_key = "", base_url = "", model = "") =>
+    request<{ ok: boolean; mode: string; changed_keys: string[]; note: string }>(
+      "/llm/engine",
+      { method: "POST", body: JSON.stringify({ mode, api_key, base_url, model }) },
+    ),
+  test: (api_key = "", base_url = "", model = "") =>
+    request<LlmTestResult>("/llm/test", {
+      method: "POST",
+      body: JSON.stringify({ api_key, base_url, model }),
+    }),
 };

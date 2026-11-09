@@ -297,6 +297,26 @@ export interface JobsResponse {
   running: Job | null;
 }
 
+// 出稿引擎(混合收费模式: cloud=云端代理 / self=自配 Key)
+export interface LlmEngineInfo {
+  mode: "cloud" | "self";
+  provider: string;
+  model: string;
+  base_url: string;
+  api_key_set: boolean;
+  api_key_masked: string;
+  cost_per_article: string;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  latency_ms?: number;
+  model?: string;
+  reply?: string;
+  status?: number;
+  error?: string;
+}
+
 export interface ConfigResponse {
   llm: {
     provider: string;

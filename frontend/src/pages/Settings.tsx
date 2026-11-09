@@ -1,10 +1,10 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { api, getToken, setToken } from "../api";
+import { api, getToken, llmApi, setToken } from "../api";
 import { useFetch } from "../hooks/useFetch";
 import { useAccount } from "../hooks/useAccount";
 import { Card, Loading, Notice, Tag } from "../components/ui";
-import type { CheckResult, ProbeResponse } from "../types";
+import type { CheckResult, LlmTestResult, ProbeResponse } from "../types";
 
 function KV({ k, v, tag }: { k: string; v: ReactNode; tag?: ReactNode }) {
   return (
@@ -379,6 +379,158 @@ function IpCard() {
   );
 }
 
+/** 出稿引擎: 云端代理(默认, 开箱即用) / 自配 DeepSeek Key(直连, 省云端额度)。
+ *  无论哪种引擎, 授权与云端候选池/打分都不受影响 —— 切换只接管 LLM 出稿。 */
+function LlmEngineCard() {
+  const { data: eng, reload } = useFetch(() => llmApi.engine(), []);
+  const [mode, setMode] = useState<"cloud" | "self" | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [model, setModel] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+  const [testRes, setTestRes] = useState<LlmTestResult | null>(null);
+
+  const effective = mode ?? eng?.mode ?? "cloud";
+  const input = {
+    background: "var(--bg, #fff)",
+    border: "1px solid var(--line, #ddd)",
+    borderRadius: 6,
+    padding: "6px 10px",
+    fontSize: 13,
+    width: "100%",
+    boxSizing: "border-box",
+  } as const;
+
+  const pick = (m: "cloud" | "self") => {
+    setMode(m);
+    setMsg("");
+    setErr("");
+    setTestRes(null);
+    if (eng) {
+      setBaseUrl(m === "self" && eng.mode !== "self" ? "" : baseUrl);
+      setModel(m === "self" && eng.mode !== "self" ? "" : model);
+    }
+  };
+
+  const runTest = async () => {
+    setTesting(true);
+    setErr("");
+    setTestRes(null);
+    try {
+      setTestRes(await llmApi.test(apiKey, baseUrl, model));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setErr("");
+    setMsg("");
+    try {
+      const res = await llmApi.setEngine(effective, apiKey, baseUrl, model);
+      if (!res.ok) {
+        setErr(res.note || "保存失败");
+        return;
+      }
+      setMsg(res.note);
+      setApiKey("");
+      setTestRes(null);
+      await reload();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      title="出稿引擎"
+      extra={eng ? (
+        <Tag kind={eng.mode === "cloud" ? "ok" : "warn"}>
+          {eng.mode === "cloud" ? "云端代理" : "自配 Key"}
+        </Tag>
+      ) : null}
+    >
+      <table>
+        <tbody>
+          <KV k="当前引擎" v={eng
+            ? (eng.mode === "cloud"
+              ? "云端代理（开箱即用，成本已含在卡密里）"
+              : `自配 Key · ${eng.model} · ${eng.api_key_masked || "Key 未配"}`)
+            : "读取中…"}
+            tag={eng?.api_key_set || eng?.mode === "cloud"
+              ? <Tag kind="ok">就绪</Tag>
+              : <Tag kind="err">Key 未配</Tag>} />
+          <KV k="篇均成本" v={eng ? `约 ${eng.cost_per_article} / 篇（DeepSeek 直连口径）` : "—"} />
+        </tbody>
+      </table>
+      <div style={{ margin: "12px 0 8px", display: "flex", gap: 18, fontSize: 13 }}>
+        <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+          <input type="radio" checked={effective === "cloud"} onChange={() => pick("cloud")} />
+          云端代理（默认）
+        </label>
+        <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+          <input type="radio" checked={effective === "self"} onChange={() => pick("self")} />
+          自配 DeepSeek Key
+        </label>
+      </div>
+      {effective === "self" && (
+        <div style={{ display: "grid", gap: 8, maxWidth: 560 }}>
+          <input
+            type="password"
+            placeholder="DeepSeek API Key（sk-…；已配时留空表示不修改）"
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            style={input}
+          />
+          <input
+            placeholder={`接口地址（留空 = ${eng?.base_url || "https://api.deepseek.com"}）`}
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            style={input}
+          />
+          <input
+            placeholder={`模型（留空 = ${eng?.model || "deepseek-chat"}）`}
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            style={input}
+          />
+          <div style={{ display: "flex", gap: 10, alignItems: "center", fontSize: 13 }}>
+            <button onClick={runTest} disabled={testing} style={{ padding: "6px 14px" }}>
+              {testing ? "测试中…" : "测试连接"}
+            </button>
+            {testRes && (
+              <Tag kind={testRes.ok ? "ok" : "err"}>
+                {testRes.ok
+                  ? `连通 · ${testRes.latency_ms}ms · ${testRes.model}`
+                  : (testRes.error || "失败")}
+              </Tag>
+            )}
+          </div>
+        </div>
+      )}
+      <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", fontSize: 13 }}>
+        <button onClick={save} disabled={busy} style={{ padding: "6px 18px" }}>
+          {busy ? "保存中…" : "保存"}
+        </button>
+        {msg && <Tag kind="ok">{msg}</Tag>}
+        {err && <Tag kind="err">{err}</Tag>}
+      </div>
+      <p style={{ fontSize: 12, color: "var(--faint)", margin: "10px 0 0" }}>
+        自配 Key 直连 DeepSeek，出稿消耗你自己的账户余额，不再占用云端额度；
+        选题候选池、打分与授权仍走云端，不受影响。Key 保存在本机 .env，不上传。
+      </p>
+    </Card>
+  );
+}
+
 export default function Settings() {
   const { currentId } = useAccount();
   const { data: cfg, error, loading, reload } = useFetch(
@@ -459,6 +611,8 @@ export default function Settings() {
       <AccountCard />
 
       <IpCard />
+
+      <LlmEngineCard />
 
       <Card title="洗稿与决策">
         <table>

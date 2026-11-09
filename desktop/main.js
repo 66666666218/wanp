@@ -87,6 +87,20 @@ function serverSpec() {
   };
 }
 
+// 读用户 .env 的显式配置(仅用于"放行"少数键; 授权/候选/打分仍强制走云端)。
+// 混合收费模式: 设置页可把出稿引擎切到"自配 Key"(LLM_VIA_LICENSE_SERVER=0
+// 写进 .env), Electron 必须尊重它, 不能再用默认值 1 覆盖。
+function readDotEnv(p) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(p, "utf8").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+      if (m) out[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
+    }
+  } catch (_) { /* 无 .env 或读不了 → 全部走默认 */ }
+  return out;
+}
+
 function verifyServerIntegrity(exe) {
   // 安装版启动前校验后端 exe 的 SHA256（构建时写入 build/integrity.json）。
   // 这不是绝对防破解（主程序仍可被 patch），但能挡住"只替换 server.exe"
@@ -130,7 +144,11 @@ function startServer() {
     GZH_RENEW_INTERVAL_MIN: process.env.GZH_RENEW_INTERVAL_MIN || "60",
     // 安装版强制云端卡密 + 走云端 LLM 代理；开发默认关闭，方便本机调试
     LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
-    LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
+    // 出稿引擎: 设置页切到"自配 Key"时会在 .env 写 LLM_VIA_LICENSE_SERVER=0,
+    // 用户显式选择优先于发行默认。授权(上一行)/候选池/打分不受影响。
+    LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER
+      || readDotEnv(path.join(dataHome(), ".env")).LLM_VIA_LICENSE_SERVER
+      || (isDev ? "0" : "1"),
     DECIDE_VIA_LICENSE_SERVER: process.env.DECIDE_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
     CLOUD_CANDIDATES: process.env.CLOUD_CANDIDATES || (isDev ? "0" : "1"),
     LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",

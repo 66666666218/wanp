@@ -93,6 +93,9 @@
 | 激活云端卡密 | POST | `/cloud/license/activate` | body: `{"card_key": "..."}` |
 | 云端卡密心跳 | POST | `/cloud/license/heartbeat` | 续签并检测禁用/过期 |
 | 清除云端卡密 | DELETE | `/cloud/license` | 只清本机缓存 |
+| 出稿引擎状态 | GET | `/llm/engine` | 当前引擎（云端代理/自配Key）与 Key 掩码 |
+| 切换出稿引擎 | POST | `/llm/engine` | body: `{"mode": "cloud"\|"self", ...}`，写 .env 并热生效 |
+| 出稿引擎测试 | POST | `/llm/test` | 最小补全验证连通性，Key 不落盘 |
 | 登录状态 | GET | `/auth/status` | 公开；前端登录门用 |
 | 团队登录 | POST | `/auth/login` | 用户名密码换会话令牌 |
 | 退出登录 | POST | `/auth/logout` | 失效当前令牌 |
@@ -527,6 +530,31 @@ GET /api/cloud/license
 - `LICENSE_ENFORCE=1` 时，未激活/失效会拦 `/rewrite`、`/decisions/apply`、
   `/tasks/*/push`、`/mp/login`、`/mp/import`、`/mp/renew/switch`、`POST /nurture`；
 - `LLM_VIA_LICENSE_SERVER=1` 时洗稿走 `/llm/chat/completions`，客户端不再需要上游 Key。
+
+### 出稿引擎 `/llm/engine`（2026-11-09 新增，混合收费模式）
+
+两种引擎，切换只接管 **LLM 出稿环节**；授权（卡密）、云端候选池、云端打分不受影响：
+
+- `cloud`（发行版默认）：洗稿走 license-server 代理，prompt 服务端组装，客户端不落上游 Key；
+- `self`：用户自配 DeepSeek Key 直连，走本地 `prompts/rewrite.py`（与服务端同源），篇均成本约 ¥0.015 由用户承担。
+
+```json
+GET /api/llm/engine
+{"mode": "cloud", "provider": "deepseek", "model": "deepseek-chat",
+ "base_url": "https://api.deepseek.com", "api_key_set": true,
+ "api_key_masked": "sk-e****fe29", "cost_per_article": "≈¥0.006"}
+```
+
+- `POST /api/llm/engine`：body `{"mode": "cloud"|"self", "api_key": "", "base_url": "", "model": ""}`；
+  `self` 时 `api_key` 必填（除非此前已配过）；写入 `GZH_HOME/.env`
+  （`LLM_VIA_LICENSE_SERVER` / `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL`，
+  经 `core/envfile.upsert_env` 保持键唯一）并热更新运行时 settings，**立即生效无需重启**；
+  `cloud` 模式只写开关，已存 Key 保留；
+- `POST /api/llm/test`：body 同上可选，发一个 8-token 最小补全验证连通（401/402/429 有友好提示）；
+  传入的 Key 只用于本次测试，**不落盘**；
+- 桌面安装版：Electron 启动时尊重 `.env` 里显式写的 `LLM_VIA_LICENSE_SERVER`
+  （`desktop/main.js readDotEnv`），其余强制项（`LICENSE_ENFORCE` / `DECIDE_VIA_LICENSE_SERVER` /
+  `CLOUD_CANDIDATES`）不变。
 
 ### POST `/auth/login` — 团队登录
 
