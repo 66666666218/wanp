@@ -18,6 +18,9 @@ import type {
   LlmEngineInfo,
   LlmTestResult,
   MpAccountsResponse,
+  PayOrderResp,
+  PayPlansResp,
+  PayStatusResp,
   MpHealth,
   MpIdentityResponse,
   MpIsolationResponse,
@@ -540,6 +543,15 @@ export const cloudLicenseApi = {
       method: "POST",
     }),
   deactivate: () => request<{ ok: boolean }>("/cloud/license", { method: "DELETE" }),
+  // 自助购买(易支付自动发卡; 后端透传 license-server)
+  payPlans: () => request<PayPlansResp>("/cloud/pay/plans"),
+  payOrder: (plan: string, pay_type: "alipay" | "wxpay") =>
+    request<PayOrderResp>("/cloud/pay/order", {
+      method: "POST",
+      body: JSON.stringify({ plan, pay_type }),
+    }),
+  payStatus: (orderNo: string) =>
+    request<PayStatusResp>(`/cloud/pay/order/${orderNo}`),
 };
 
 // 出稿引擎(混合收费模式: 云端代理 / 自配 DeepSeek Key)

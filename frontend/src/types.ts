@@ -297,6 +297,36 @@ export interface JobsResponse {
   running: Job | null;
 }
 
+// 自助购买(易支付自动发卡)
+export interface PayPlan {
+  plan: string;
+  name: string;
+  money: string;
+  days: number;
+}
+
+export interface PayPlansResp {
+  enabled: boolean;
+  product: string;
+  contact: string;
+  plans: PayPlan[];
+}
+
+export interface PayOrderResp {
+  order_no: string;
+  pay_url: string;
+  money: string;
+  name: string;
+}
+
+export interface PayStatusResp {
+  order_no: string;
+  status: "pending" | "paid" | "expired";
+  plan: string;
+  money: string;
+  card_key?: string;
+}
+
 // 出稿引擎(混合收费模式: cloud=云端代理 / self=自配 Key)
 export interface LlmEngineInfo {
   mode: "cloud" | "self";

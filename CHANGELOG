@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-09 14:10] FEAT: 2.1.7 自助购买上线(易支付自动发卡)+ 服务端续费顺延。服务端(/opt/license_server/app.py, 备份 bak23-renew-20261109): ① /activate 续费顺延——同机器码已有同产品有效卡时新卡到期=max(旧卡到期,now)+天数, reset 冻结的 fixed 卡不参与(2026-11-02 防刷周期防线不破坏), 端到端双卡测试 PASS; ② 支付层——orders 表 + /plans /pay/order /pay/notify /pay/order/{no} /pay/return, dulupay 易支付 MD5 协议, 回调验签+金额校验+原子幂等占位+锁外发卡(避免 _lock 不可重入死锁)+发卡失败回退重试, 商户参数读 .pay_config(600, 实时生效)。客户端: /cloud/pay/* 三个透传端点(前端不直连云端避免跨域, machine_code 本地注入), 卡密页「购买 / 续费」在线下单——三档按钮+支付宝/微信选择+拉起收银台+3s 轮询+paid 自动激活, 未配置支付时回落联系作者文案。待办: dulupay 商户后台拿 PID/KEY 填入服务器 .pay_config 即全通。全量测试 995 passed (Files: server/routers/cloud_license.py, frontend/src/pages/CloudLicense.tsx, frontend/src/api.ts, frontend/src/types.ts, core/version.py, desktop/package.json, frontend/package.json, doc/API.md, CHANGELOG; 服务器侧 app.py)
+
 - [2026-11-09 13:40] DOCS: 阶段2模式决策——放弃在线支付,改为人工发卡(用户 QQ 联系作者转账, 作者在 /adminweb 生成卡密发放)。设计文档改写: 服务端唯一必改项只剩 /activate 续费顺延(max(当前到期,now)+新卡天数), 支付层设计留档为远景; 客户端「云端卡密」页「怎么用」卡片改为「购买 / 续费」——展示三档价格(月¥19.9/季¥49.9/年¥169) + 联系方式(文件顶部 CONTACT 常量, 换号改一行) + 激活/顺延流程; 前端已构建 (Files: doc/充值系统设计-2026-11-09.md, frontend/src/pages/CloudLicense.tsx, CHANGELOG)
 
 - [2026-11-09 13:05] DOCS: 定价决策与充值系统设计定稿——月卡¥19.9/季卡¥49.9/年卡¥169(月90篇用量下LLM成本占比<8%, 毛利率90%+; 否决了"成本+10%"字面定价, 篇价仅¥0.019无法覆盖固定成本)。设计文档含: 复用 /opt/wanpeng 易支付对接(payment_crypto RSA)、license-server 新增 orders 表与 /plans /pay/order /pay/notify /pay/order/{no} 四端点、验签+金额校验+订单幂等安全要点、客户端购买→拉起支付→轮询自动激活流程、续费顺延策略、实施顺序 (Files: doc/充值系统设计-2026-11-09.md, CHANGELOG)

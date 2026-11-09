@@ -96,6 +96,9 @@
 | 出稿引擎状态 | GET | `/llm/engine` | 当前引擎（云端代理/自配Key）与 Key 掩码 |
 | 切换出稿引擎 | POST | `/llm/engine` | body: `{"mode": "cloud"\|"self", ...}`，写 .env 并热生效 |
 | 出稿引擎测试 | POST | `/llm/test` | 最小补全验证连通性，Key 不落盘 |
+| 购买套餐列表 | GET | `/cloud/pay/plans` | 三档价格与支付通道状态（公开） |
+| 创建购买订单 | POST | `/cloud/pay/order` | body: `{"plan": "monthly", "pay_type": "alipay"}`，返回收银台 URL |
+| 轮询订单状态 | GET | `/cloud/pay/order/{no}` | paid 时返回卡密并自动激活（公开，订单号含随机） |
 | 登录状态 | GET | `/auth/status` | 公开；前端登录门用 |
 | 团队登录 | POST | `/auth/login` | 用户名密码换会话令牌 |
 | 退出登录 | POST | `/auth/logout` | 失效当前令牌 |
@@ -555,6 +558,29 @@ GET /api/llm/engine
 - 桌面安装版：Electron 启动时尊重 `.env` 里显式写的 `LLM_VIA_LICENSE_SERVER`
   （`desktop/main.js readDotEnv`），其余强制项（`LICENSE_ENFORCE` / `DECIDE_VIA_LICENSE_SERVER` /
   `CLOUD_CANDIDATES`）不变。
+
+### 自助购买 `/cloud/pay/*`（2026-11-09 新增，易支付自动发卡）
+
+本地后端透传 `license-server`（`https://wanp.tian1she.xyz`）的支付接口，前端不直连云端（避免跨域、
+机器码由本地注入）。license-server 侧协议：
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/plans` | GET | 套餐三档（月 ¥19.9/30天、季 ¥49.9/90天、年 ¥169/365天），`enabled` 标识支付通道是否已配置 |
+| `/pay/order` | POST | `{plan, pay_type, machine_code}` → `{order_no, pay_url}`（submit.php 收银台跳转） |
+| `/pay/notify` | GET/POST | 易支付异步回调：MD5 验签 → 金额校验 → 幂等占位（原子 UPDATE pending→paid）→ 锁外发卡 → 回填 |
+| `/pay/order/{no}` | GET | 轮询：`pending/paid/expired`，paid 才回 `card_key`；订单 2h 未付惰性过期 |
+| `/pay/return` | GET | 支付完成浏览器落点（纯提示页） |
+
+客户端流程：`payOrder` → `window.open(pay_url)`（Electron 转系统浏览器）→ 3s 轮询 →
+paid 后自动调用现有 `/cloud/license/activate` → 到期时间**续费顺延**
+（服务端 `/activate`：同机器码已有同产品有效卡时，新卡到期 = max(旧卡到期, now) + 天数；
+reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受影响）。
+
+支付商户参数在服务器 `/opt/license_server/.pay_config`（600）：
+`EPAY_PID` / `EPAY_KEY` / `EPAY_GATEWAY`（dulupay 独付），实时读取无需重启。
+`/pay/notify` 安全：MD5 验签、回调金额与订单金额比对（防改单）、订单号幂等（防重复发卡）、
+发卡失败自动回退订单状态由平台重试。
 
 ### POST `/auth/login` — 团队登录
 
