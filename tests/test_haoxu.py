@@ -117,3 +117,15 @@ def test_renew_owner_roundtrip(tmp_path, monkeypatch):
     got.renew_owner = "self"
     mp_store.save(got)
     assert mp_store.get(aid).renew_owner == "self"
+
+
+def test_sync_targets_skip_self_owned():
+    """手动 --sync 不能覆盖已由本项目接管续期的号(2026-11-10 实际事故)。"""
+    hx = MPAccount(name="号H", bizuin="1", renew_owner="haoxu")
+    us = MPAccount(name="号S", bizuin="2", renew_owner="self")
+    legacy = MPAccount(name="号L", bizuin="3")
+    assert haoxu.owned_by_us(hx) is False
+    assert haoxu.owned_by_us(us) is True
+    assert haoxu.owned_by_us(legacy) is True
+    assert [a.bizuin for a in haoxu.sync_targets([hx, us, legacy])] == ["1"]
+

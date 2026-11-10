@@ -2161,6 +2161,11 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
                 print(f"  id={a.account} 不存在")
                 return 1
             accts = [one]
+        skipped_self = [x for x in accts if haoxu.owned_by_us(x)]
+        for x in skipped_self:
+            print(f"  = {x.label}: 本项目接管续期(renew_owner=self)，跳过同步"
+                  "（号续副本比本地 switch 会话旧，覆盖会顶掉会话）")
+        accts = haoxu.sync_targets(accts)
         synced = miss = 0
         for acct in accts:
             h = haoxu.find_for(acct, items)
@@ -2181,6 +2186,7 @@ def cmd_mpimport_haoxu(a: argparse.Namespace) -> int:
             print(f"    已同步 · {mp_renew.describe_permit(acct)}")
             synced += 1
         print(f"\n同步 {synced} 个，未匹配 {miss} 个"
+              + (f"，本项目接管跳过 {len(skipped_self)} 个" if skipped_self else "")
               + ("（dry-run，未写库）" if a.dry_run else ""))
         print("  号续负责续期；本项目 mpkeepalive 会跳过这些号，避免两边 switch 互相顶号。")
         print("  如需本项目接管：mpimport-haoxu --account N --renew，并在号续里关掉该号续期。")

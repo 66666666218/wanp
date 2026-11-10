@@ -79,6 +79,22 @@ def db_path() -> Path:
     return Path(appdata) / "haoxu" / "haoxu.db"
 
 
+def owned_by_us(acct) -> bool:
+    """该号是否已由本项目接管续期（renew_owner=self，或老数据未标注）。"""
+    return getattr(acct, "renew_owner", "self") != "haoxu"
+
+
+def sync_targets(accts):
+    """手动 `--sync` 的目标：只同步仍由号续负责续期的号。
+
+    2026-11-10 实测事故：`mpimport-haoxu --sync` 原先遍历全部启用号，
+    把已切换到本项目续期（renew_owner=self）的 16 号用号续的旧 cookie
+    覆盖，还顺手把 renew_owner 改回 haoxu —— 刚做成功的 switch 被抹掉。
+    号续的副本天然比本地 switch 出来的 slave 会话旧，覆盖只会帮倒忙。
+    """
+    return [a for a in accts if not owned_by_us(a)]
+
+
 def parse_cookie(text: str) -> dict[str, str]:
     """把号续存的 `k=v; k=v` 解析成 dict。"""
     out: dict[str, str] = {}
