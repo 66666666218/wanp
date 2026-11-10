@@ -119,6 +119,19 @@ def test_renew_owner_roundtrip(tmp_path, monkeypatch):
     assert mp_store.get(aid).renew_owner == "self"
 
 
+def test_list_excludes_deleted_and_disabled(tmp_path, monkeypatch):
+    """号续里删掉的号永不再返回；include_disabled 只放行停用号。"""
+    p = tmp_path / "haoxu.db"
+    _make_db(p, [
+        ("a", "在用", "gh_a", "bizuin=1; slave_sid=a", "", "", 1, 1, 0, 0, 0),
+        ("b", "停用", "gh_b", "bizuin=2; slave_sid=b", "", "", 1, 0, 0, 0, 0),
+        ("c", "已删", "gh_c", "bizuin=3; slave_sid=c", "", "", 1, 1, 0, 0, 1),
+    ])
+    monkeypatch.setenv("HAOXU_DB", str(p))
+    assert [x.name for x in haoxu.list_accounts()] == ["在用"]
+    assert [x.name for x in haoxu.list_accounts(include_disabled=True)] == ["在用", "停用"]
+
+
 def test_sync_targets_skip_self_owned():
     """手动 --sync 不能覆盖已由本项目接管续期的号(2026-11-10 实际事故)。"""
     hx = MPAccount(name="号H", bizuin="1", renew_owner="haoxu")

@@ -163,7 +163,11 @@ def available() -> bool:
 
 
 def list_accounts(include_disabled: bool = False) -> list[HaoxuAccount]:
-    """读号续账号表。库不存在/被锁/表结构变了都返回空，不抛异常。"""
+    """读号续账号表。库不存在/被锁/表结构变了都返回空，不抛异常。
+
+    `is_deleted=1` 的号（号续里已删除）**永不返回**；`include_disabled`
+    只决定是否带上号续里停用的号（status=0）。
+    """
     p = db_path()
     if not p.is_file():
         return []
@@ -172,9 +176,9 @@ def list_accounts(include_disabled: bool = False) -> list[HaoxuAccount]:
         c.row_factory = sqlite3.Row
         sql = ("SELECT id, name, wxid, cookie, token, fingerprint, switch_on, "
                "status, login_time, last_renew_time, ip_proxy, fingerprint_profile, "
-               "is_deleted FROM accounts")
+               "is_deleted FROM accounts WHERE COALESCE(is_deleted, 0) = 0")
         if not include_disabled:
-            sql += " WHERE COALESCE(is_deleted, 0) = 0"
+            sql += " AND COALESCE(status, 0) = 1"
         rows = c.execute(sql).fetchall()
         c.close()
     except Exception:  # noqa: BLE001 - 号续没装/正在写/表结构变了都不影响本项目
