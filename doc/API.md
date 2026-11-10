@@ -62,6 +62,7 @@
 | 任务列表 | GET | `/jobs` | 后台任务状态 |
 | 任务详情 | GET | `/jobs/{job_id}` | 进度与结果 |
 | mp 账号列表 | GET | `/mp/accounts` | 登录态、身份、最近续期 |
+| 进后台发帖登录态 | GET | `/mp/accounts/{aid}/web-session` | 仅本机；返回 cookie/token 给 Electron 主进程 |
 | 启用/停用 mp 账号 | POST | `/mp/accounts/{aid}/enable` | body: `{"enabled": true, "note": ""}` |
 | 账号标签 | POST | `/mp/accounts/{aid}/tags` | body: `{"tags": "项目A,重点"}` |
 | 批量账号操作 | POST | `/mp/accounts/bulk` | 启停 / 加标签 / 去标签 |
@@ -357,6 +358,29 @@
   "count": 1
 }
 ```
+
+### GET `/mp/accounts/{aid}/web-session` — 桌面端「进后台发帖」登录态（2026-11-10 新增）
+
+仅允许**本机 127.0.0.1 / ::1** 调用（其它来源 403）。返回解码后的 cookie 与 token，
+由 Electron 主进程读取后注入独立 session 打开 `mp.weixin.qq.com` 后台，
+**不经过前端页面**，避免登录态暴露给渲染层。
+
+```json
+{
+  "account_id": 16,
+  "label": "岁月感怀Ly03",
+  "token": "53291067",
+  "cookies": {"slave_sid": "<...>", "slave_user": "gh_xxx", "bizuin": "<...>"},
+  "ua": "Mozilla/5.0 ... Chrome/142.0.0.0 Safari/537.36",
+  "proxy": "socks5h://user:pass@host:port",
+  "home_url": "https://mp.weixin.qq.com/cgi-bin/home?t=home/index&lang=zh_CN&token=...",
+  "editor_url": "https://mp.weixin.qq.com/cgi-bin/appmsg?t=media_appmsg_edit_v2..."
+}
+```
+
+- 账号无 cookie → 409；账号不存在 → 404。
+- 桌面端入口：账号页每行的「进后台发帖」→ IPC `open-mp-editor` → 主进程用
+  `session.fromPartition("persist:mp-<id>")` 注入 cookie/UA/代理后打开后台窗口。
 
 ### POST `/mp/accounts/{aid}/tags` — 账号标签
 

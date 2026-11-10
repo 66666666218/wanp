@@ -328,8 +328,23 @@ export default function MpAccounts() {
     });
   };
 
-  const runScheduler = async () => {
-    setBusy("scheduler");
+  // 桌面端：用该号登录态打开公众号后台，手动写稿/发帖
+  const openEditor = async (a: MpAccount) => {
+    const d = window.desktop;
+    if (!d?.openMpEditor) {
+      setMsg({ kind: "warn", text: "「进后台发帖」需要在桌面客户端中使用" });
+      return;
+    }
+    setMsg(null);
+    try {
+      const r = await d.openMpEditor(a.id);
+      if (!r.ok) setMsg({ kind: "err", text: r.error || "打开公众号后台失败" });
+    } catch (e) {
+      setMsg({ kind: "err", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+
+  const runScheduler = async () => {    setBusy("scheduler");
     setMsg(null);
     try {
       const r = await api.mpSchedulerRun();
@@ -523,6 +538,9 @@ export default function MpAccounts() {
                     <td className="sub" style={{ maxWidth: 220 }}>{a.next_action || "-"}</td>
                     <td>
                       <div className="row tight">
+                        <button className="btn ghost sm" onClick={() => openEditor(a)}>
+                          进后台发帖
+                        </button>
                         <button className="btn ghost sm" disabled={busy === `switch-${a.id}`}
                           onClick={() => switchOne(a)}>
                           {busy === `switch-${a.id}` ? "…" : "续期"}

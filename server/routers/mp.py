@@ -182,6 +182,37 @@ def list_accounts(days: int = Query(14, ge=1, le=90),
     return {"items": items, "count": len(items)}
 
 
+@router.get("/mp/accounts/{aid}/web-session")
+def web_session(aid: int, request: Request) -> dict:
+    """桌面端「进入公众号后台手动发帖」用的登录态。
+
+    ★ 只允许本机调用：返回的是解码后的 cookie/token（等同账号控制权），
+      由 Electron 主进程读取后注入独立会话，**不经前端页面**。
+    """
+    ip = (request.client.host if request.client else "") or ""
+    if ip not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "仅限本机调用")
+    a = mp_store.get(aid)
+    if a is None:
+        raise HTTPException(404, "账号不存在")
+    if not a.cookies:
+        raise HTTPException(409, "该号没有登录 cookie，请先扫码或导入")
+    tok = a.token or ""
+    q = f"&token={tok}" if tok else ""
+    return {
+        "account_id": int(a.id or 0),
+        "label": a.label,
+        "token": tok,
+        "cookies": dict(a.cookies),
+        "ua": a.ua or "",
+        "proxy": a.proxy or "",
+        "home_url": "https://mp.weixin.qq.com/cgi-bin/home?t=home/index&lang=zh_CN" + q,
+        "editor_url": ("https://mp.weixin.qq.com/cgi-bin/appmsg"
+                       "?t=media/appmsg_edit_v2&action=edit&isNew=1&type=77"
+                       "&lang=zh_CN" + q),
+    }
+
+
 @router.get("/mp/tags")
 def list_tags() -> dict:
     tags: dict[str, int] = {}

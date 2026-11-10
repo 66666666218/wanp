@@ -1,6 +1,6 @@
 // 公众号二创工作台 · Electron 外壳
 // 职责：启动/守护本地 FastAPI 后端，加载 web/dist，托盘/自启/更新。
-const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, dialog } = require("electron");
+const { app, BrowserWindow, Tray, Menu, nativeImage, shell, ipcMain, dialog, session } = require("electron");
 const { spawn } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -226,6 +226,144 @@ function openExternalSafe(u) {
   } catch (_) { /* ignore */ }
 }
 
+// ---------------------------------------------------------------- 公众号后台窗口
+// 「进后台发帖」：主进程从本地后端取解码后的 cookie，注入独立 partition，
+// 打开 mp.weixin.qq.com。cookie 只经过主进程，不暴露给渲染层。
+const MP_WINDOWS = new Map();       // accountId -> BrowserWindow
+const PROXY_AUTH = new Map();       // host:port -> { username, password }
+
+function parseProxyUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  try {
+    const u = new URL(text);
+    const scheme = u.protocol.replace(":", "").toLowerCase().replace("socks5h", "socks5");
+    if (!["socks5", "socks4", "http", "https"].includes(scheme)) return null;
+    return {
+      scheme,
+      host: u.hostname,
+      port: u.port || (scheme.startsWith("socks") ? "1080" : "8080"),
+      username: decodeURIComponent(u.username || ""),
+      password: decodeURIComponent(u.password || ""),
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+function fetchWebSession(accountId) {
+  const apiToken = process.env.API_TOKEN
+    || readDotEnv(path.join(dataHome(), ".env")).API_TOKEN || "";
+  const headers = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      `http://127.0.0.1:${port}/api/mp/accounts/${accountId}/web-session`,
+      { headers },
+      (res) => {
+        let data = "";
+        res.on("data", (c) => { data += c; });
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            return reject(new Error(`获取登录态失败 HTTP ${res.statusCode}: ${data.slice(0, 200)}`));
+          }
+          try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+        });
+      });
+    req.on("error", reject);
+    req.setTimeout(15000, () => req.destroy(new Error("获取登录态超时")));
+  });
+}
+
+async function openMpEditor(accountId) {
+  const id = Number(accountId);
+  if (!Number.isFinite(id) || id <= 0) throw new Error("账号 id 无效");
+  const s = await fetchWebSession(id);
+
+  const ses = session.fromPartition(`persist:mp-${id}`);
+  if (s.ua) ses.setUserAgent(s.ua);
+  const proxy = parseProxyUrl(s.proxy);
+  if (proxy) {
+    PROXY_AUTH.set(`${proxy.host}:${proxy.port}`, {
+      username: proxy.username, password: proxy.password,
+    });
+    await ses.setProxy({
+      proxyRules: `${proxy.scheme}://${proxy.host}:${proxy.port}`,
+      proxyBypassRules: "<-loopback>",
+    });
+  } else {
+    await ses.setProxy({ mode: "direct" });
+  }
+
+  // 先清掉该号上次残留的 cookie，避免旧会话顶掉新凭证
+  try { await ses.clearStorageData({ storages: ["cookies"] }); } catch (_) { /* ignore */ }
+  await Promise.all(Object.entries(s.cookies || {}).map(([name, value]) =>
+    ses.cookies.set({
+      url: "https://mp.weixin.qq.com/",
+      name, value,
+      domain: ".mp.weixin.qq.com",
+      path: "/",
+      secure: true,
+    }).catch(() => { /* 个别 cookie 服务端拒收不影响整体 */ })
+  ));
+
+  const url = s.home_url || "https://mp.weixin.qq.com/";
+  const old = MP_WINDOWS.get(id);
+  if (old && !old.isDestroyed()) {
+    old.show();
+    old.focus();
+    await old.loadURL(url);
+    return { ok: true, reused: true };
+  }
+
+  const w = new BrowserWindow({
+    width: 1280,
+    height: 900,
+    parent: win || undefined,
+    title: `${s.label || "公众号"} · 后台发帖`,
+    backgroundColor: "#ffffff",
+    webPreferences: {
+      session: ses,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webviewTag: false,
+    },
+  });
+  w.setMenuBarVisibility(false);
+  MP_WINDOWS.set(id, w);
+  w.on("closed", () => MP_WINDOWS.delete(id));
+  w.webContents.setWindowOpenHandler(({ url: target }) => {
+    if (/^https:\/\/mp\.weixin\.qq\.com\//.test(target)) return { action: "allow" };
+    openExternalSafe(target);
+    return { action: "deny" };
+  });
+  w.webContents.on("will-navigate", (e, target) => {
+    if (!/^https:\/\/mp\.weixin\.qq\.com\//.test(target)) {
+      e.preventDefault();
+      openExternalSafe(target);
+    }
+  });
+  try {
+    await w.loadURL(url);
+  } catch (e) {
+    log(`公众号后台加载失败: ${e}`);
+    return { ok: false, error: `后台页面加载失败：${e.message || e}` };
+  }
+  return { ok: true };
+}
+
+// 代理需要认证时由 Chromium 触发 login 事件（号续代理都带用户名/密码）
+app.on("login", (event, _wc, _details, authInfo, callback) => {
+  if (!authInfo || !authInfo.isProxy) return;
+  const cred = PROXY_AUTH.get(`${authInfo.host}:${authInfo.port}`)
+    || PROXY_AUTH.get(authInfo.host);
+  if (cred) {
+    event.preventDefault();
+    callback(cred.username, cred.password);
+  }
+});
+
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1360,
@@ -372,6 +510,14 @@ async function boot() {
 
 ipcMain.handle("open-data-dir", () => shell.openPath(dataHome()));
 ipcMain.handle("open-logs", () => shell.openPath(path.dirname(LOG)));
+ipcMain.handle("open-mp-editor", async (_e, accountId) => {
+  try {
+    return await openMpEditor(accountId);
+  } catch (e) {
+    log(`打开公众号后台失败: ${e}`);
+    return { ok: false, error: String(e.message || e) };
+  }
+});
 
 const got = app.requestSingleInstanceLock();
 if (!got) {
