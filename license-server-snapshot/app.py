@@ -602,8 +602,13 @@ def _pay_conf() -> dict:
     """OpenAPI 凭据: 环境变量优先, 其次 .pay_config。按文件 mtime 缓存密钥对象。
 
     conf 字段: pid(兼容接口用户ID, 保留)、user_no(OpenAPI 用户号)、
-    key_id(商户密钥编号)、plat_kid(平台密钥编号, 平台公钥 DER 摘要前32位hex)、
+    key_id(商户密钥编号)、plat_kid(平台密钥编号)、plat_kid_derived(平台
+    公钥 DER 摘要前32位hex)、plat_kid_match(配置值与推导值是否一致)、
     priv / pub(密钥对象)、gw(基础地址 https://api.dulupay.com)、ok。
+
+    平台密钥编号以商户后台 OpenAPI 页面展示的「平台密钥编号」为准
+    (EPAY_PLATFORM_KEY_ID); 未配置时才回退到公钥 DER 摘要推导。两者不一致
+    只记日志不出错 —— 后台的编号规则可能调整, 以平台下发的值为准。
     """
     import hashlib as _sha
     try:
@@ -622,13 +627,20 @@ def _pay_conf() -> dict:
             raw.setdefault(k.strip(), v.strip())
     except OSError:
         pass
+    plat_kid_cfg = (os.getenv("EPAY_PLATFORM_KEY_ID")
+                    or raw.get("EPAY_PLATFORM_KEY_ID", "")).strip().lower()
     conf: dict = {
         "pid": os.getenv("EPAY_PID") or raw.get("EPAY_PID", ""),
         "user_no": os.getenv("EPAY_USER_NO") or raw.get("EPAY_USER_NO", ""),
         "key_id": os.getenv("EPAY_KEY_ID") or raw.get("EPAY_KEY_ID", ""),
         "gw": (os.getenv("EPAY_GATEWAY")
                or raw.get("EPAY_GATEWAY", "https://api.dulupay.com")).rstrip("/"),
-        "priv": None, "pub": None, "plat_kid": "", "ok": False,
+        "priv": None, "pub": None,
+        "plat_kid": plat_kid_cfg,          # 后台下发值优先
+        "plat_kid_src": "config" if plat_kid_cfg else "derived",
+        "plat_kid_derived": "",            # 公钥推导值(校验/兜底)
+        "plat_kid_match": None,
+        "ok": False,
     }
     priv_b64 = os.getenv("EPAY_PRIVATE_KEY") or raw.get("EPAY_PRIVATE_KEY", "")
     pub_b64 = (os.getenv("EPAY_PLATFORM_PUBLIC_KEY")
@@ -639,12 +651,18 @@ def _pay_conf() -> dict:
                 _pem(priv_b64, "priv"), password=None)
         if pub_b64:
             conf["pub"] = _serial.load_pem_public_key(_pem(pub_b64, "pub"))
-            # 平台密钥编号 = 平台公钥 DER 字节 SHA-256 前 32 位小写 hex(文档定义)
             der = conf["pub"].public_bytes(
                 _serial.Encoding.DER, _serial.PublicFormat.SubjectPublicKeyInfo)
-            conf["plat_kid"] = _sha.sha256(der).hexdigest()[:32]
+            conf["plat_kid_derived"] = _sha.sha256(der).hexdigest()[:32]
+            if not conf["plat_kid"]:
+                conf["plat_kid"] = conf["plat_kid_derived"]
+            conf["plat_kid_match"] = (conf["plat_kid"]
+                                      == conf["plat_kid_derived"])
     except Exception as e:  # noqa: BLE001
         _log_pay("conf_key_error", str(e))
+    if conf["plat_kid_match"] is False:
+        _log_pay("plat_kid_mismatch",
+                 f"config={conf['plat_kid']} derived={conf['plat_kid_derived']}")
     conf["ok"] = bool(conf["user_no"] and conf["key_id"] and conf["gw"]
                       and conf["priv"] and conf["pub"])
     conf["_mtime"] = mtime
@@ -773,6 +791,30 @@ def plans() -> dict:
         "contact": "QQ 2391957313",
         "plans": [{"plan": k, "name": v["name"], "money": v["money"],
                    "days": v["days"]} for k, v in _PLANS.items()],
+    }
+
+
+@app.get("/pay/health")
+def pay_health(x_admin_key: str = Header(default="")):
+    """支付配置自检(仅管理端): 与商户后台的 OpenAPI 凭据逐项比对。
+
+    回显非敏感标识(用户号/商户密钥编号/平台密钥编号), 私钥与平台公钥不回显。
+    `plat_kid_match=false` 表示 `.pay_config` 里的平台密钥编号与公钥 DER
+    摘要推导值不一致 —— 实际出报以配置值为准, 这里只做提示。
+    """
+    _require_admin(x_admin_key)
+    conf = _pay_conf()
+    return {
+        "ok": bool(conf["ok"]),
+        "gateway": conf["gw"],
+        "user_no": conf["user_no"],
+        "key_id": conf["key_id"],
+        "plat_kid": conf["plat_kid"],
+        "plat_kid_src": conf["plat_kid_src"],
+        "plat_kid_derived": conf["plat_kid_derived"],
+        "plat_kid_match": conf["plat_kid_match"],
+        "private_key_loaded": conf["priv"] is not None,
+        "platform_key_loaded": conf["pub"] is not None,
     }
 
 

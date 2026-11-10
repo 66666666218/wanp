@@ -21,7 +21,7 @@ scp root@103.117.136.167:/opt/license_server/app.py ./app.py
 ## 本版支付层要点(2026-11-09)
 
 - **协议**:dulupay 嘟噜支付 OpenAPI(`https://api.dulupay.com/openapi/v1`),
-  JSON 正文 + HTTP 头认证(DuluPay-User-No/K ed-Id/Timestamp/Nonce/Signature),
+  JSON 正文 + HTTP 头认证(DuluPay-User-No/Key-Id/Timestamp/Nonce/Signature),
   RSA-2048/SHA-256,签名串 `DULUPAY-REQUEST-V1` LF 分行(末行含 LF)。
   ⚠️ 区分两套体系:本组凭据**独立于易支付兼容接口**(/api/* 端点用兼容凭据)。
 - **接口**:cashier(收银台)/pay/query(查询)/pay/notify(JSON POST 通知,
@@ -29,6 +29,10 @@ scp root@103.117.136.167:/opt/license_server/app.py ./app.py
 - **续费顺延**:`/activate` 同机器码已有有效卡时,新卡到期 = max(旧到期, now) + 天数;
   reset 冻结的 fixed 卡不参与(2026-11-02 防刷周期防线不破坏)
 - **配置**:`/opt/license_server/.pay_config`(600):EPAY_PID / EPAY_USER_NO /
-  EPAY_KEY_ID / EPAY_PRIVATE_KEY(单行base64) / EPAY_PLATFORM_PUBLIC_KEY(单行base64) /
-  EPAY_GATEWAY。平台密钥编号自动推导(公钥 DER SHA-256 前 32 hex)。
+  EPAY_KEY_ID / **EPAY_PLATFORM_KEY_ID**(商户后台「平台密钥编号」原样填) /
+  EPAY_PRIVATE_KEY(单行base64) / EPAY_PLATFORM_PUBLIC_KEY(单行base64) /
+  EPAY_GATEWAY。`EPAY_PLATFORM_KEY_ID` 缺省时回退为平台公钥 DER SHA-256 前 32 hex;
+  两者不一致会打 `[pay] plat_kid_mismatch` 日志,但**以配置值为准**。
+- **自检**:`GET /pay/health`(Header `X-Admin-Key`)回显 user_no/key_id/plat_kid
+  与推导值、密钥加载状态,用于和商户后台逐项核对(2026-11-10 新增)。
 - **备份**:`app.py.bak23-renew-20261109`(重写支付层前的状态)

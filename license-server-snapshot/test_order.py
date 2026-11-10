@@ -29,10 +29,14 @@ pub = serialization.load_pem_public_key(
 import hashlib
 der = pub.public_bytes(serialization.Encoding.DER,
                        serialization.PublicFormat.SubjectPublicKeyInfo)
-plat_kid = hashlib.sha256(der).hexdigest()[:32]
+plat_kid_derived = hashlib.sha256(der).hexdigest()[:32]
+plat_kid = (cfg.get("EPAY_PLATFORM_KEY_ID") or plat_kid_derived).lower()
 user_no = cfg["EPAY_USER_NO"]
 key_id = cfg["EPAY_KEY_ID"]
 print("USER_NO:", user_no, "KEY_ID:", key_id[:8] + "...", "PLAT_KID:", plat_kid[:8] + "...")
+if cfg.get("EPAY_PLATFORM_KEY_ID"):
+    print("PLAT_KID_MATCH:", plat_kid == plat_kid_derived,
+          "(derived:", plat_kid_derived[:8] + "...)")
 
 path = "/openapi/v1/pay/cashier"
 order_no = "GZTEST" + time.strftime("%y%m%d%H%M%S")

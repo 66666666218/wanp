@@ -559,28 +559,50 @@ GET /api/llm/engine
   （`desktop/main.js readDotEnv`），其余强制项（`LICENSE_ENFORCE` / `DECIDE_VIA_LICENSE_SERVER` /
   `CLOUD_CANDIDATES`）不变。
 
-### 自助购买 `/cloud/pay/*`（2026-11-09 新增，易支付自动发卡）
+### 自助购买 `/cloud/pay/*`（2026-11-09 新增，dulupay OpenAPI 自动发卡）
 
 本地后端透传 `license-server`（`https://wanp.tian1she.xyz`）的支付接口，前端不直连云端（避免跨域、
-机器码由本地注入）。license-server 侧协议：
+机器码由本地注入）。license-server 侧协议（2026-11-09 由易支付兼容接口纠偏为嘟噜 OpenAPI）：
 
 | 端点 | 方法 | 说明 |
 |---|---|---|
 | `/plans` | GET | 套餐三档（月 ¥19.9/30天、季 ¥49.9/90天、年 ¥169/365天），`enabled` 标识支付通道是否已配置 |
-| `/pay/order` | POST | `{plan, pay_type, machine_code}` → `{order_no, pay_url}`（submit.php 收银台跳转） |
-| `/pay/notify` | GET/POST | 易支付异步回调：MD5 验签 → 金额校验 → 幂等占位（原子 UPDATE pending→paid）→ 锁外发卡 → 回填 |
+| `/pay/order` | POST | `{plan, pay_type, machine_code}` → `{order_no, pay_url}`；服务端调 `POST /openapi/v1/pay/cashier`（JSON 正文 + RSA 头签名）取 `cashier_url` |
+| `/pay/notify` | POST | 嘟噜 OpenAPI 异步通知（JSON POST）：`DULUPAY-NOTIFY-V1` RSA 验签 → event/user_no/订单号/金额核对 → 原子占位 → 锁外发卡；应答正文恰为 `success` |
 | `/pay/order/{no}` | GET | 轮询：`pending/paid/expired`，paid 才回 `card_key`；订单 2h 未付惰性过期 |
 | `/pay/return` | GET | 支付完成浏览器落点（纯提示页） |
+| `/pay/health` | GET | **管理端自检**（Header `X-Admin-Key`）：与商户后台 OpenAPI 凭据逐项核对（2026-11-10 新增） |
+
+`GET /pay/health` 响应示例（不回显私钥/平台公钥）：
+
+```json
+{
+  "ok": true,
+  "gateway": "https://api.dulupay.com",
+  "user_no": "204394473784",
+  "key_id": "adadc68721d6475d0a509ad035e58496",
+  "plat_kid": "c7413b45da683aa818072babb1daae2b",
+  "plat_kid_src": "config",
+  "plat_kid_derived": "c7413b45da683aa818072babb1daae2b",
+  "plat_kid_match": true,
+  "private_key_loaded": true,
+  "platform_key_loaded": true
+}
+```
 
 客户端流程：`payOrder` → `window.open(pay_url)`（Electron 转系统浏览器）→ 3s 轮询 →
 paid 后自动调用现有 `/cloud/license/activate` → 到期时间**续费顺延**
 （服务端 `/activate`：同机器码已有同产品有效卡时，新卡到期 = max(旧卡到期, now) + 天数；
 reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受影响）。
 
-支付商户参数在服务器 `/opt/license_server/.pay_config`（600）：
-`EPAY_PID` / `EPAY_KEY` / `EPAY_GATEWAY`（dulupay 独付），实时读取无需重启。
-`/pay/notify` 安全：MD5 验签、回调金额与订单金额比对（防改单）、订单号幂等（防重复发卡）、
-发卡失败自动回退订单状态由平台重试。
+支付商户参数在服务器 `/opt/license_server/.pay_config`（600，实时读取无需重启）：
+`EPAY_USER_NO`（用户号）/ `EPAY_KEY_ID`（商户密钥编号）/
+`EPAY_PLATFORM_KEY_ID`（平台密钥编号，后台展示值原样填，缺省回退公钥 DER 摘要）/
+`EPAY_PRIVATE_KEY`（商户私钥单行 base64）/ `EPAY_PLATFORM_PUBLIC_KEY`（平台公钥单行 base64）/
+`EPAY_GATEWAY`（默认 `https://api.dulupay.com`）。
+`/pay/notify` 安全：平台公钥 RSA-2048/SHA-256 头验签、回调 user_no/订单号/金额与本地订单比对（防改单）、
+订单号幂等（防重复发卡）、发卡失败回退订单状态由平台重试；域名需在 dulupay 后台过白。
+`plat_kid` 以配置值为准，与公钥推导值不一致时仅打 `[pay] plat_kid_mismatch` 日志。
 
 ### POST `/auth/login` — 团队登录
 
