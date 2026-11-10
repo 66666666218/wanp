@@ -82,7 +82,12 @@ import json, pathlib, playwright
 p = pathlib.Path(playwright.__file__).parent / "driver" / "package" / "browsers.json"
 for b in json.loads(p.read_text(encoding="utf-8"))["browsers"]:
     if b["name"] in ("chromium", "chromium-headless-shell", "ffmpeg"):
-        print(f'{b["name"]}-{b["revision"]}')
+        # ★ 安装目录用下划线(chromium_headless_shell-1228)，
+        #   browsers.json 里的名字用连字符(chromium-headless-shell)。
+        #   以前直接拼连字符，导致 headless shell 永远复制不到，
+        #   安装版扫码/浏览器兜底会报 Executable doesn't exist。
+        folder = b["name"].replace("-", "_")
+        print(f'{folder}-{b["revision"]}')
 '@
   $dirs = $py | python -
   foreach ($d in $dirs) {
