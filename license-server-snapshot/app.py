@@ -773,8 +773,17 @@ def _openapi_post(path: str, body_obj: dict) -> dict:
                                  headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=20) as r:
         raw = r.read()
-        ok = _openapi_verify_response(conf, r.status, path,
-                                      headers["DuluPay-Nonce"], r.headers, raw)
+        status_code = r.status
+        resp_headers = dict(r.headers)     # 固化头对象(关闭连接后仍可用)
+    if status_code != 200:
+        # 错误响应按协议可能无有效签名: 放行给调用方看 msg(业务错误),
+        # 资金状态一律以通知/查单为准, 错误响应本身不携带支付结果。
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            raise HTTPException(502, f"支付平台异常响应 HTTP {status_code}")
+    ok = _openapi_verify_response(conf, status_code, path,
+                                  headers["DuluPay-Nonce"], resp_headers, raw)
     if not ok:
         _log_pay("api_bad_sign", path)
         raise HTTPException(502, "支付平台响应验签失败")

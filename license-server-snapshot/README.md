@@ -35,4 +35,7 @@ scp root@103.117.136.167:/opt/license_server/app.py ./app.py
   两者不一致会打 `[pay] plat_kid_mismatch` 日志,但**以配置值为准**。
 - **自检**:`GET /pay/health`(Header `X-Admin-Key`)回显 user_no/key_id/plat_kid
   与推导值、密钥加载状态,用于和商户后台逐项核对(2026-11-10 新增)。
+- **已知问题(2026-11-10 探测)**:查单 `/openapi/v1/pay/query` 返回 HTML 404
+  (路由不存在),回调丢失时的兜底查单暂不可用;收银台 `/pay/cashier` 正常
+  (空参数返回 JSON 400)。待商户后台「接入文档」核对正确查单路径。
 - **备份**:`app.py.bak23-renew-20261109`(重写支付层前的状态)
