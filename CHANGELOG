@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-11 13:40] BUILD: 2.1.8 正式上线（安装包 + 自动更新源 + 门户下载包）。上传链路实测仅 60–125KB/s，安装包用 `sftp reput` 断点续传完成（过程中出现多个 scp/sftp 并发写同一文件，校验远端 229MB 前缀 SHA256 与本地一致后改为单进程续传）；门户 zip 在服务器就地 `zip -0` 生成（安装包 + 安装说明 + SHA256），避免重复上传 395MB。线上验证：`/updates/latest.yml` → 2.1.8；`/dl/gzhzdfw` 200 application/zip（395,632,827B，支持 Range）；产品页下载按钮指向 `/dl/gzhzdfw`；`MIN_CLIENT_VERSION` 保持 2.1.5。服务端备份 `app.py.bak25-release218`，部署后 app.py 与快照 SHA256 一致。门户 zip SHA256 `6a635662…e5cf`（服务器生成版本，与本地预生成 zip 的时间戳不同） (Files: license-server-snapshot/app.py, doc/发布-2026-11-02.md, CHANGELOG)
+
 - [2026-11-11 13:08] TEST: 号续本地续期复测 **PASS**——16 号 岁月感怀Ly03 已从号续取出（`renew_owner=self`，号续侧 `is_deleted=1`）。今日 09:28 本地调度器确认「写可用、会话剩余 4 天」；13:06 强制 switch 再次成功：`switched=True, permit=1, write_ok=1, 会话剩余 4.0 天`，退避清除，实测探活读/写均正常。10:30–12:32 期间几次续期失败为代理网络重置（ConnectionResetError 10054），不是会话失效；16 号使用的是号续导入的 SOCKS5 代理，偶发重置属链路抖动。 (Files: CHANGELOG)
 
 - [2026-11-10 17:10] CHORE: 本机安装 2.1.8（NSIS 静默安装回原目录 `D:\公众号自动发帖\gzhzdfw-desktop`）。校验：注册表版本 2.1.8、`resources/ms-playwright` 含 `chromium_headless_shell-1228`、`app.asar` 含 `open-mp-editor`；启动后 `/api/health` 返回 2.1.8、`/api/mp/accounts/16/web-session` 正常。安装时 `/D` 参数里的反斜杠被 shell 吞掉，曾误装到 `D:\公众号自动发帖gzhzdfw-desktop`，已清理该目录并重装到正确路径（用户数据 `%APPDATA%\gzhzdfw-desktop` 未受影响）。安装包尚未上传更新源 (Files: CHANGELOG)
