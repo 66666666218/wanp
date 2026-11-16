@@ -892,6 +892,7 @@ CROSS_ACCOUNT_COOLDOWN=0    # 0=同一资源允许多号发(当前) / 1=换号�
 CROSS_ACCOUNT_DEDUP=1       # 1=自己抄自己也算撞车(换号也算) / 0=仅本号
 DECIDE_MAX_PER_TOPIC=6      # 同一 4-gram 题材簇每天最多几篇(跨号软上限, 0=关闭)
 DECIDE_TOPIC_BURST_EXEMPT=1 # 爆款资源豁免题材上限(每个号都能发), 普通同题材仍受限
+DECIDE_COOLDOWN_BURST_EXEMPT=1 # 爆款豁免「同资源/同标题 14 天冷却」, 本批去重仍生效
 BURST_STRONG_EXTRA=2        # 强爆款(>=2x阈值)在普通爆款名额外额外几篇/天
 NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
 ```
@@ -901,7 +902,11 @@ NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
 - `CROSS_ACCOUNT_COOLDOWN=0` 允许同一个盘链资源被多个号发；
 - `CROSS_ACCOUNT_DEDUP=1` 仍然生效：文字与其它号历史稿撞车会重写，仍撞则 `dup` 不出稿；
 - `runner` 会查同资源在其它号已用过的标题，注入"必须换标题/开头/结构"的指令，并进行跨号撞车检查；
-- 同题材簇还有 `DECIDE_MAX_PER_TOPIC=6` 的软上限，避免"同一题材换皮 14 篇"。
+- 同题材簇还有 `DECIDE_MAX_PER_TOPIC=6` 的软上限，避免"同一题材换皮 14 篇"；
+- `DECIDE_COOLDOWN_BURST_EXEMPT=1`（2026-11-13）：还在传播的爆款
+  （`max(read_num, peer_read) >= BURST_READ` 且发布在 `BURST_MAX_AGE_DAYS` 天内）
+  可以重复发，不受 14 天同资源/同标题冷却限制；非爆款照旧冷却，
+  本批去重照旧只出分数最高的一篇。
 
 > 已知边界：`rewrite_tasks` 唯一键是 `UNIQUE(article_id, variant_no)`，同资源多号分发是**每个号各自生成自己的版本**，不是复制同一份 HTML。
 

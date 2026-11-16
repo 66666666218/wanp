@@ -395,3 +395,50 @@ def test_age_block_can_be_disabled(monkeypatch):
     cd.publish_at = (datetime.now() - timedelta(days=100)).strftime("%Y-%m-%d %H:%M:%S")
     assert age_block(cd) is None
 
+
+
+# ---------------------------------------------------------------- 爆款豁免冷却
+def test_is_burst_by_evidence_and_age(monkeypatch):
+    """爆款 = 旁证阅读过线 + 原文还在时效内。"""
+    from pipeline.decider import burst_evidence, is_burst
+
+    monkeypatch.setattr(settings, "decide_cooldown_burst_exempt", True)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    monkeypatch.setattr(settings, "burst_max_age_days", 3)
+    cd = _cd(1, "后会友期人格测试入口")
+    cd.publish_at = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    cd.peer_read = 1200
+    assert burst_evidence(cd) == 1200
+    assert is_burst(cd)
+
+    # 阅读数取自 max(own, peer): 自己那篇更高也算爆款旁证
+    cd.peer_read = 0
+    cd.read_num = 1500
+    assert is_burst(cd)
+
+    # 老爆款不放行: 生命周期已走完, 归 tail_block 管
+    cd.publish_at = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
+    assert not is_burst(cd)
+
+
+def test_is_burst_requires_threshold(monkeypatch):
+    from pipeline.decider import is_burst
+
+    monkeypatch.setattr(settings, "decide_cooldown_burst_exempt", True)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    cd = _cd(1, "普通资源")
+    cd.peer_read = 300
+    cd.publish_at = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    assert not is_burst(cd)
+
+
+def test_is_burst_switch_off(monkeypatch):
+    """DECIDE_COOLDOWN_BURST_EXEMPT=0 回到老行为: 冷却一视同仁。"""
+    from pipeline.decider import is_burst
+
+    monkeypatch.setattr(settings, "decide_cooldown_burst_exempt", False)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    cd = _cd(1, "后会友期人格测试入口")
+    cd.peer_read = 9999
+    cd.publish_at = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+    assert not is_burst(cd)

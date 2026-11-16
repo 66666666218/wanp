@@ -207,6 +207,38 @@ def age_block(cd: Candidate) -> str | None:
     return None
 
 
+def burst_evidence(cd: Candidate) -> int:
+    """这条候选的爆款旁证阅读数(同标题/同资源里最高的一篇)。
+
+    ★ 口径必须和 pipeline/burst.py 一致(max(own, peer)), 否则会出现
+      "降级器认为它爆款、爆款扫描却不认"的分裂行为。
+    """
+    return max(int(getattr(cd, "read_num", 0) or 0),
+               int(getattr(cd, "peer_read", 0) or 0))
+
+
+def is_burst(cd: Candidate) -> bool:
+    """是不是「当下还在传播的爆款」—— 用于豁免同资源/同标题冷却。
+
+    两个条件都要满足(与 burst.detect 的判定对齐):
+      1. 同标题/同资源的最高阅读 >= BURST_READ;
+      2. 原文发布时间在 BURST_MAX_AGE_DAYS 天内(太老的是历史数据, 不是当下机会)。
+
+    ★ 为什么「老爆款」不放行: 生命周期已经走完, 再发就是吃尾巴, 那是
+      tail_block 的管辖范围, 由它单独拦截, 不在这里放水。
+    """
+    if not getattr(settings, "decide_cooldown_burst_exempt", True):
+        return False
+    th = max(1, int(getattr(settings, "burst_read", 0) or 0))
+    if burst_evidence(cd) < th:
+        return False
+    max_age = getattr(settings, "burst_max_age_days", 0) or 0
+    age = _age_days(cd)
+    if max_age and age is not None and age > float(max_age):
+        return False
+    return True
+
+
 # ---------------------------------------------------------------- 因子
 @dataclass
 class Factor:
@@ -691,11 +723,20 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         # ★ 资源维度与标题维度必须**分别**判断:
         #   实测存在"同一标题、不同盘链"(不同号各转存一次, share id 不同)的情况,
         #   只按 res_key 判会漏掉, 同一个号连发两条一模一样标题的稿, 数据上很难看。
-        if cd.res_key and cd.res_key in cool_keys:
+        # ★ 爆款豁免(2026-11-13): 运营决策是「可以发重复的, 只要是爆款文章就行」。
+        #   同资源/同标题 N 天冷却只拦非爆款; 还在传播的爆款(见 is_burst)放行,
+        #   但**本批去重仍然保留** —— 一轮里同资源只出分数最高的一篇,
+        #   否则一次任务就会在 13 个号上同时铺同一个资源, 平台侧一眼看出批量搬运。
+        repeat_ok = is_burst(cd)
+        if repeat_ok and ((cd.res_key and cd.res_key in cool_keys) or
+                          (nt and nt in cool_titles)):
+            _log(f"  爆款豁免冷却: {(cd.title or '')[:28]} "
+                 f"(旁证阅读 {burst_evidence(cd)} ≥ {settings.burst_read})")
+        if cd.res_key and cd.res_key in cool_keys and not repeat_ok:
             blocks.append(f"同资源 {settings.cooldown_days} 天内发过")
         elif cd.res_key and cd.res_key in seen_res:
             blocks.append("本批已有同一资源, 取分数更高的那篇")
-        if nt and nt in cool_titles:
+        if nt and nt in cool_titles and not repeat_ok:
             blocks.append(f"同标题 {settings.cooldown_days} 天内发过")
         elif nt and nt in seen_title:
             blocks.append("本批已有同一标题")

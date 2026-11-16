@@ -411,6 +411,11 @@ class Settings:
     # 普通同题材换皮仍受 DECIDE_MAX_PER_TOPIC 限制。
     decide_topic_burst_exempt: bool = field(
         default_factory=lambda: _get("DECIDE_TOPIC_BURST_EXEMPT", "1") == "1")
+    # 爆款文章是否豁免「同资源/同标题 N 天内发过」冷却。
+    # 1(默认)=爆款(同标题/同资源最高阅读 >= BURST_READ 且在时效内)允许重复发;
+    # 非爆款仍受 COOLDOWN_DAYS 限制。生命周期走完/本批去重照旧拦截。
+    decide_cooldown_burst_exempt: bool = field(
+        default_factory=lambda: _get("DECIDE_COOLDOWN_BURST_EXEMPT", "1") == "1")
 
     # ---- 尾声拦截(别吃尾巴) ----
     # 剩余窗口 = 1 - 生命周期累计比例(见 pipeline/heat.py), ≤5% 就是彻底走完了。
