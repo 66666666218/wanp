@@ -22,3 +22,11 @@ logs/mp/**
 license.key
 cloud_license.json
 backups/
+# 运行时截图与抓包产物（含支付密钥/登录态等敏感信息，绝不入库）
+# 历史上 logs/ 下的一些 png / html / js 被误跟踪过，这里一并挡住新增的
+logs/**/*.png
+logs/*.png
+logs/**/*.html
+logs/**/*.js
+# 支付/商户凭证截图按文件名特征兜底
+*微信图片*.png
