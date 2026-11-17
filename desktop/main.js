@@ -7,6 +7,7 @@ const fs = require("fs");
 const http = require("http");
 const net = require("net");
 const crypto = require("crypto");
+const proxyBridge = require("./proxy-bridge");
 
 app.setName("gzhzdfw-desktop");
 
@@ -283,13 +284,29 @@ async function openMpEditor(accountId) {
   if (s.ua) ses.setUserAgent(s.ua);
   const proxy = parseProxyUrl(s.proxy);
   if (proxy) {
-    PROXY_AUTH.set(`${proxy.host}:${proxy.port}`, {
-      username: proxy.username, password: proxy.password,
-    });
-    await ses.setProxy({
-      proxyRules: `${proxy.scheme}://${proxy.host}:${proxy.port}`,
-      proxyBypassRules: "<-loopback>",
-    });
+    // 🔴 Chromium 不支持 SOCKS5 用户名密码认证：直接 setProxy 一个带认证的
+    //    socks5 上游必然 ERR_SOCKS_CONNECTION_FAILED（app.on("login") 对 socks 不触发）。
+    //    所以走本地免认证桥接，由桥去补认证。
+    let rules = `${proxy.scheme}://${proxy.host}:${proxy.port}`;
+    if (proxy.scheme === "socks5" && (proxy.username || proxy.password)) {
+      try {
+        const localPort = await proxyBridge.ensureBridge(proxy);
+        rules = `socks5://127.0.0.1:${localPort}`;
+        log(`号 ${id} 代理走本地桥 127.0.0.1:${localPort} → ${proxy.host}:${proxy.port}`);
+      } catch (e) {
+        log(`号 ${id} 本地代理桥启动失败, 回退直连: ${e.message || e}`);
+        rules = "";
+      }
+    }
+    if (rules) {
+      // HTTP/HTTPS 代理的认证仍走 app.on("login")
+      PROXY_AUTH.set(`${proxy.host}:${proxy.port}`, {
+        username: proxy.username, password: proxy.password,
+      });
+      await ses.setProxy({ proxyRules: rules, proxyBypassRules: "<-loopback>" });
+    } else {
+      await ses.setProxy({ mode: "direct" });
+    }
   } else {
     await ses.setProxy({ mode: "direct" });
   }
@@ -546,4 +563,5 @@ app.on("web-contents-created", (_e, contents) => {
 app.on("before-quit", () => {
   quitting = true;
   stopServer();
+  try { proxyBridge.closeAll(); } catch (_) { /* ignore */ }
 });

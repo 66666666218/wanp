@@ -8,6 +8,7 @@ directories:
 
 files:
   - main.js
+  - proxy-bridge.js
   - preload.js
   - package.json
   - build/icon.png
