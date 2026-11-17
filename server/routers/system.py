@@ -168,6 +168,7 @@ def config(account_id: int | None = Query(None, ge=0,
             "pass_line": settings.decide_pass,
             "hold_line": settings.decide_hold,
             "pool": settings.decide_pool,
+            "max_accounts_per_res": settings.decide_max_accounts_per_res,
         },
         "paths": {
             "redian_db": str(settings.redian_db),

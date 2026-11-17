@@ -416,6 +416,15 @@ class Settings:
     # 非爆款仍受 COOLDOWN_DAYS 限制。生命周期走完/本批去重照旧拦截。
     decide_cooldown_burst_exempt: bool = field(
         default_factory=lambda: _get("DECIDE_COOLDOWN_BURST_EXEMPT", "1") == "1")
+    # 同一资源**每天最多铺到几个号**。0 = 不限制(退回旧行为)。
+    # ★ 实测(2026-11-15/16): 13 个号每天只发 f365 + 47e6 两个资源,
+    #   11-16 的 26 篇成稿里这两个占 25 篇 —— 一个资源被投诉或限流,
+    #   13 个号会一起完蛋。爆款豁免冷却让"多铺"变成默认行为, 所以必须
+    #   单独卡一层"铺到几个号为止", 剩下的号宁可当天少一篇。
+    # ★ 只限制"还没铺过的新号": 今天已经铺过的号不受影响, 否则每小时一轮的
+    #   调度会把当天已经发出去的号重新判一遍, 结果全被顺延。
+    decide_max_accounts_per_res: int = field(
+        default_factory=lambda: max(0, int(_get("DECIDE_MAX_ACCOUNTS_PER_RES", "8"))))
 
     # ---- 尾声拦截(别吃尾巴) ----
     # 剩余窗口 = 1 - 生命周期累计比例(见 pipeline/heat.py), ≤5% 就是彻底走完了。

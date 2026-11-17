@@ -132,6 +132,46 @@ def test_tick_generates_and_alerts(tmp_path, monkeypatch):
     assert "草稿已出" in out[0]
 
 
+def test_scan_skips_resource_that_already_covered_enough_accounts(monkeypatch):
+    """加急扫描也要受「每资源每天最多几个号」约束。
+
+    ★ 回归 2026-11-15 实测: 04:20 加急 + 05:06 正常轮, 同一个号 46 分钟内
+      同一资源出了两篇。加急走 evaluate→scan→generate, 不经过 allocate 的 hold,
+      只看 blocks 的话资源上限会被整个绕过去。
+    """
+    from pipeline import decider
+
+    monkeypatch.setattr(settings, "burst_enabled", True)
+    monkeypatch.setattr(settings, "burst_read", 1000)
+    monkeypatch.setattr(settings, "decide_max_accounts_per_res", 8)
+    monkeypatch.setattr(settings, "burst_max_age_days", 30)
+
+    hot = _cd(read=5000, age_days=1)
+    hot.res_key = "res_hot"
+    fresh = _cd(read=5000, age_days=1)
+    fresh.article_id = 43
+    fresh.res_key = "res_fresh"
+
+    made = []
+
+    def _fake_eval(**kw):
+        for cd, cov, mine in ((hot, 9, False), (fresh, 2, False)):
+            d = decider.Decision(cd=cd, score=70.0)
+            d.res_cov, d.res_self = cov, mine
+            made.append(d)
+        return made
+
+    monkeypatch.setattr(decider, "evaluate", _fake_eval)
+    sigs = burst.scan(days=7, account_id=99, limit=5)
+    assert [s.article_id for s in sigs] == [43]
+
+    # 开关关掉 → 两个都放行
+    monkeypatch.setattr(settings, "decide_max_accounts_per_res", 0)
+    made.clear()
+    sigs2 = burst.scan(days=7, account_id=99, limit=5)
+    assert sorted(s.article_id for s in sigs2) == [42, 43]
+
+
 def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
     """加急名额满了仍允许人工放行指定爆款；普通调用只提醒并给出放行命令。"""
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))

@@ -198,8 +198,15 @@ def scan(days: int = 7, pool: int = 0, account_id: int = 0,
         _log(f"  ! 爆款扫描失败: {e}")
         return []
     out: list[BurstSignal] = []
+    max_res_acc = int(getattr(settings, "decide_max_accounts_per_res", 0) or 0)
     for d in ds:
         if d.blocks:
+            continue
+        # ★ 资源覆盖上限必须在这里也挡一道: 加急走的是 evaluate → scan → generate,
+        #   不经过 allocate 的 hold, 只看 blocks 的话爆款加急会把它整个绕过去
+        #   (2026-11-15 实测: 04:20 加急 + 05:06 正常轮, 同一个号 46 分钟内同一资源两篇)。
+        if max_res_acc and not getattr(d, "res_self", False) \
+                and int(getattr(d, "res_cov", 0) or 0) >= max_res_acc:
             continue
         sig = detect(d.cd)
         if sig:

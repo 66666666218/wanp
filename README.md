@@ -893,6 +893,7 @@ CROSS_ACCOUNT_DEDUP=1       # 1=自己抄自己也算撞车(换号也算) / 0=�
 DECIDE_MAX_PER_TOPIC=6      # 同一 4-gram 题材簇每天最多几篇(跨号软上限, 0=关闭)
 DECIDE_TOPIC_BURST_EXEMPT=1 # 爆款资源豁免题材上限(每个号都能发), 普通同题材仍受限
 DECIDE_COOLDOWN_BURST_EXEMPT=1 # 爆款豁免「同资源/同标题 14 天冷却」, 本批去重仍生效
+DECIDE_MAX_ACCOUNTS_PER_RES=8  # 同一资源每天最多铺到几个号(0=不限), 分散单资源风险
 BURST_STRONG_EXTRA=2        # 强爆款(>=2x阈值)在普通爆款名额外额外几篇/天
 NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
 ```
@@ -907,6 +908,11 @@ NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
   （`max(read_num, peer_read) >= BURST_READ` 且发布在 `BURST_MAX_AGE_DAYS` 天内）
   可以重复发，不受 14 天同资源/同标题冷却限制；非爆款照旧冷却，
   本批去重照旧只出分数最高的一篇。
+- `DECIDE_MAX_ACCOUNTS_PER_RES=8`（2026-11-17）：**同一资源每天最多铺到 8 个号**，
+  超出的号本轮顺延。爆款豁免冷却之后，"多铺"成了默认行为 —— 实测 11-16 的 26 篇
+  成稿里 `f365` + `47e6` 两个资源占 25 篇，13 个号全是同源；一个资源被投诉或限流
+  就是全号连坐。该上限**不豁免爆款**，也**不被**"同类目破例/爆款例外"两遍兜底放出，
+  但今天已经铺过该资源的号不受影响（否则每轮调度会把当天已发的号重判成顺延）。
 
 > 已知边界：`rewrite_tasks` 唯一键是 `UNIQUE(article_id, variant_no)`，同资源多号分发是**每个号各自生成自己的版本**，不是复制同一份 HTML。
 

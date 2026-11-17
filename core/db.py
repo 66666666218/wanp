@@ -838,6 +838,21 @@ def today_titles(account_id: int | None = None) -> list[str]:
             (today_start(), *args)) if r[0]]
 
 
+def today_resource_accounts() -> list[tuple[str, int, int]]:
+    """今天已推进的 (res_key, article_id, account_id) —— 供"每资源每天几个号"判断。
+
+    ★ 为什么按"今天"而不是"当前这一批": 调度每小时一轮、每个号各自 evaluate,
+      只看本批等于没有约束 —— 一个资源在一轮里被 8 个号铺完后, 下一轮又从 0 开始数。
+    ★ res_key 对早期记录是空串(这一列后加), 调用方要用 redian 的 resource_map()
+      按 article_id 反查兜底, 否则老数据统计不到。
+    """
+    with closing(connect()) as c:
+        return [(str(r[0] or ""), int(r[1] or 0), int(r[2] or 0)) for r in c.execute(
+            "SELECT COALESCE(res_key,''), COALESCE(article_id,0), COALESCE(account_id,0) "
+            "FROM rewrite_tasks WHERE status IN ('rewritten','drafted') "
+            "AND COALESCE(updated_at,0) >= ?", (today_start(),))]
+
+
 def own_titles(limit: int = 300, account_id: int | None = None) -> list[str]:
     """已出过稿的源标题(用于"账号匹配"因子 —— 判断类目垂直度)。"""
     cond, args = _acct_clause(account_id)

@@ -132,6 +132,10 @@
 响应新增 `agent.daily_quota_overrides`（`{"5": 3, "6": 3}`）。`GET /stats` 的
 `quota_cap`、`GET /decisions` 的配额汇总同口径。
 
+`agent.max_accounts_per_res`（2026-11-17 新增）：同一资源每天最多铺到几个号，
+来自 `DECIDE_MAX_ACCOUNTS_PER_RES`（默认 8，0 = 不限）。超出的号在
+`GET /decisions` 里表现为 `action=hold` 且 note 含「该资源今天已铺 N 个号」。
+
 ### GET `/tasks` — 成稿列表
 
 **Query**

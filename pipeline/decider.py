@@ -289,6 +289,10 @@ class Decision:
     # 同题材簇（4-gram）标识与当天总负载，供 allocate 做软上限
     topic_key: str = ""
     topic_load: int = 0
+    # 该资源**今天**已经被哪些号铺过（数量 + 是否包含本号），供"每资源每天最多
+    # 几个号"的软上限。res_self=True 时本号今天已发过它，不受上限约束。
+    res_cov: int = 0
+    res_self: bool = False
 
     # ---------------- 展示 ----------------
     @property
@@ -550,6 +554,27 @@ def tail_block(h) -> str | None:
             f"剩余窗口 {h.remaining:.0%}), 现在发是吃尾巴")
 
 
+def today_resource_accounts() -> dict[str, set[int]]:
+    """今天每个资源已经铺到了哪些号 —— 供"每资源每天最多几个号"判断。
+
+    ★ 必须按"今天"统计而不是"本轮": 调度每小时一轮、每个号各自 evaluate,
+      只看本批等于没约束 —— 一个资源在一轮里铺完 8 个号后, 下一轮又从 0 开始数。
+    ★ rewrite_tasks.res_key 对早期记录是空串(这一列后加), 用 redian 的
+      resource_map() 按 article_id 反查兜底, 否则老数据统计不到。
+    """
+    out: dict[str, set[int]] = {}
+    try:
+        rows = db.today_resource_accounts()
+    except Exception:  # noqa: BLE001 - 统计失败退化成"不限制", 不能拖垮决策
+        return out
+    per_article, _ = resource_map()
+    for res_key, aid, acct in rows:
+        k = res_key or per_article.get(aid, "")
+        if k:
+            out.setdefault(k, set()).add(int(acct))
+    return out
+
+
 # ---------------------------------------------------------------- 冷却
 def cooldown_sets(days: int, account_id: int | None = None) -> tuple[set[str], set[str]]:
     """冷却期内的 (资源key 集合, 归一标题集合)。
@@ -660,6 +685,9 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         topic_titles = db.today_titles(None)
     except Exception:  # noqa: BLE001
         today_titles, topic_titles, seed = [], [], []
+    # 今天每个资源已经铺到哪些号 —— "每资源每天最多 N 个号"的统计基础。
+    # 只统计、不在这里拦截: 已经铺过的号要放行, 只有**新号**才受上限约束。
+    res_accounts = today_resource_accounts()
 
     out: list[Decision] = []
     seen_res: set[str] = set()
@@ -740,6 +768,15 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
             blocks.append(f"同标题 {settings.cooldown_days} 天内发过")
         elif nt and nt in seen_title:
             blocks.append("本批已有同一标题")
+        # 每资源每天最多铺到几个号 —— 分散风险用的软上限, 不是"这稿不该发"。
+        # ★ 统计今天铺过该资源的**全部号**; 本号在内就放行(见 _res_blocked),
+        #   不光拦爆款, 普通稿同样受限。
+        res_cov = 0
+        res_self = False
+        if cd.res_key:
+            who = res_accounts.get(cd.res_key, set())
+            res_self = int(account_id or 0) in who
+            res_cov = len(who)
         # 生命周期已走完 → 直接拦掉。这不是"建议", 是这个资源真的没流量了。
         tail = tail_block(heat_h)
         if tail:
@@ -747,6 +784,7 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         blocks += hard
 
         d = Decision(cd=cd, score=score, factors=factors, blocks=blocks, dem=dem)
+        d.res_cov, d.res_self = res_cov, res_self
         out.append(d)
         if cd.res_key:
             seen_res.add(cd.res_key)
@@ -892,7 +930,8 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
              proven_read=settings.decide_proven_read,
              proven_max=settings.decide_proven_max,
              max_topic=settings.decide_max_per_topic,
-             topic_seed=topic_seed)
+             topic_seed=topic_seed,
+             max_res_acc=settings.decide_max_accounts_per_res)
     for d in out:
         d.variants, d.style, d.theme = _plan_for(d)
     out.sort(key=lambda x: -x.score)
@@ -902,7 +941,8 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
 def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
              seed: list[str] | None = None, proven_read: int = 0,
              proven_max: int = 0, max_topic: int = 0,
-             topic_seed: Counter | None = None) -> None:
+             topic_seed: Counter | None = None,
+             max_res_acc: int = 0) -> None:
     """分档 + 配额 + 类目多样性(就地改 ds，不涉及数据库，便于单测)。
 
     入参 ds 必须已按 (有拦截, -score) 排好序 —— 即"能发的高分优先"。
@@ -911,14 +951,18 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
     三个约束按顺序生效:
       1. blocks 非空 → skip(硬拦截)
       2. 分数不到 pass 线 → hold/skip(信号不够)
-      3. 名额: 今日配额 room 用完 → hold; 同一类目已排满 max_cat → hold 并记 note
+      3. 名额: 今日配额 room 用完 → hold; 同一类目已排满 max_cat → hold 并记 note;
+         同一资源今天已铺满 max_res_acc 个号 → hold 并记 note
 
     ★ 类目约束是**软**的: 受限后如果今天填不满配额(候选本来就全是一类),
       第二遍会破例放出来并留痕。反过来(硬卡)会出现"今天只更新 1 篇",
       而更新频率对账号权重的影响比类目单一更大。
+    ★ 资源覆盖上限(max_res_acc)**不参与**上述破例: 它存在的目的就是阻止
+      一个资源占满所有号, 被"宁可同类目也不断更"放出来就等于没有。
     """
     room = max(0, cap - used)
     max_cat = max(0, max_cat)
+    max_res_acc = max(0, int(max_res_acc or 0))
     granted = 0
     slots: Counter = Counter(seed or [])
     topic_slots: Counter = Counter(topic_seed or {})
@@ -937,6 +981,18 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
             if n >= settings.burst_read:
                 return False
         return True
+
+    def _res_blocked(d: Decision) -> bool:
+        """该资源今天已经铺满 max_res_acc 个号, 且本号不在其中。
+
+        ★ 和题材上限不同, 这一条**不豁免爆款** —— 它的目的恰恰是限制爆款铺量,
+          把风险摊到不同资源上, 而不是让一个资源占满所有号。
+        ★ 今天已铺过的号一律放行: 否则每小时一轮的调度会把当天已发的号重判成
+          "顺延", 显示上很混乱, 而且第二遍/第三遍可能又把它放出来, 前后矛盾。
+        """
+        if not max_res_acc or d.res_self:
+            return False
+        return d.res_cov >= max_res_acc
     for d in ds:
         if d.blocks:
             d.action = "skip"
@@ -954,6 +1010,14 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
                     f"今天同题材「{d.topic_key}」已排 {topic_slots[d.topic_key]} 篇"
                     f"(上限 {max_topic}, 当天共 {d.topic_load} 篇) → 顺延"
                     f"(想放宽设 DECIDE_MAX_PER_TOPIC=0)")
+            elif _res_blocked(d):
+                # ★ 不放进 deferred: 分散资源是这个开关的唯一目的,
+                #   第二遍"宁可同类目也不断更"的破例会把它一笔勾销。
+                d.action = "hold"
+                d.notes.append(
+                    f"该资源今天已铺 {d.res_cov} 个号(上限 {max_res_acc}) → 本轮顺延"
+                    f"(一个资源占满所有号, 一旦被投诉/限流会全号连坐; "
+                    f"想放宽设 DECIDE_MAX_ACCOUNTS_PER_RES=0)")
             elif max_cat and slots[cat_slot(d)] >= max_cat:
                 d.action = "hold"
                 d.notes.append(
@@ -1000,6 +1064,8 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
             if n < proven_read:
                 continue
             if _topic_blocked(d):
+                continue
+            if _res_blocked(d):
                 continue
             if max_cat and slots[cat_slot(d)] >= max_cat:
                 continue

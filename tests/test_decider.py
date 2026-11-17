@@ -442,3 +442,66 @@ def test_is_burst_switch_off(monkeypatch):
     cd.peer_read = 9999
     cd.publish_at = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
     assert not is_burst(cd)
+
+
+# ---------------------------------------------------------------- 每资源每天几个号
+def _cov_d(aid: int, title: str, score: float, cov: int, self_: bool = False) -> Decision:
+    d = _d(aid, title, score)
+    d.res_cov, d.res_self = cov, self_
+    return d
+
+
+def test_res_cap_blocks_new_account():
+    """资源今天已铺满 N 个号 → 新号顺延(hold), 不是 skip。"""
+    d = _cov_d(1, "lovei测试链接入口", 70, cov=8)
+    allocate([d], used=0, cap=10, max_cat=0, max_res_acc=8)
+    assert d.action == "hold"
+    assert any("已铺 8 个号" in n for n in d.notes)
+
+
+def test_res_cap_allows_account_already_published():
+    """本号今天已经发过它 → 放行, 否则每轮调度都会把当天已发的号重判成顺延。"""
+    d = _cov_d(1, "lovei测试链接入口", 70, cov=9, self_=True)
+    allocate([d], used=0, cap=10, max_cat=0, max_res_acc=8)
+    assert d.action == "publish"
+
+
+def test_res_cap_disabled_by_zero():
+    d = _cov_d(1, "lovei测试链接入口", 70, cov=99)
+    allocate([d], used=0, cap=10, max_cat=0, max_res_acc=0)
+    assert d.action == "publish"
+
+
+def test_res_cap_not_bypassed_by_deferred_second_pass():
+    """类目破例(第二遍)不能把资源上限放出来 —— 否则这个开关等于没有。"""
+    ds = [
+        _cov_d(1, "考试资料A", 70, cov=8),
+        _cov_d(2, "考试资料B", 69, cov=8),
+        _cov_d(3, "考试资料C", 68, cov=0),
+    ]
+    allocate(ds, used=0, cap=10, max_cat=1, max_res_acc=8)
+    # A/B 被资源上限拦住; C 没铺满 → 正常发布
+    assert ds[0].action == "hold"
+    assert ds[1].action == "hold"
+    assert ds[2].action == "publish"
+
+
+def test_res_cap_not_bypassed_by_proven_exception():
+    """爆款例外(第三遍)同样受资源上限约束。"""
+    ds = [
+        _cov_d(1, "考试资料A", 70, cov=8),
+        _cov_d(2, "爆款资源", 50, cov=8),
+    ]
+    ds[1].cd.peer_read = 5000
+    allocate(ds, used=0, cap=10, max_cat=0, proven_read=500, proven_max=2,
+             max_res_acc=8)
+    assert ds[1].action == "hold"
+
+
+def test_res_cap_hits_non_burst_too():
+    """资源上限不豁免爆款: 它就是为限爆款铺量而加的。"""
+    d = _cov_d(1, "爆款资源", 70, cov=8)
+    d.cd.peer_read = 9999
+    allocate([d], used=0, cap=10, max_cat=0, max_res_acc=8)
+    assert d.action == "hold"
+
