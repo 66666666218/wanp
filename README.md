@@ -542,6 +542,15 @@ python main.py burst --generate --id 6666 --force --account 6   # 人工放行
 > 但**不占用普通配额**。单个号一天最多约 `DAILY_QUOTA + BURST_DAILY_CAP` 篇，
 > 全局再受 `BURST_GLOBAL_CAP` 约束。觉得节奏太紧就设 `BURST_DAILY_CAP=0`（只提醒）。
 > **同一资源一天最多进 `DECIDE_MAX_ACCOUNTS_PER_RES` 个号**，加急与普通队列共用这个上限。
+> ★ 计数按 **res_key**（资源）而不是 `article_id`：一个资源常对应多篇文章
+> （11-17 的 `f365b97afaf6` 下有 #12177 / #12335 / #12341），按文章各数各的会让
+> 8 的上限变成 8×N —— 实测就是那样铺满了 13 个号的。
+>
+> **跨号成稿标题也会互查**（`DECIDE_TITLE_DUP_SIM`，默认 0.75）：原来 `dedup` 按
+> `article_id` 排除历史稿，本意是放行同一号的多版，结果同一篇铺到别的号时
+> 彼此看不见，11-17 出现 27 对标题归一后完全一致（「lovei测试链接入口直达，
+> 手机打开就能测（附链接）」被 4 个号用掉）。现在只有**同一个号**的多版互相排除，
+> 跨号的完全一致 + 近似标题都会触发重写，重写后仍撞则判 `dup` 不出稿。
 
 **及时提醒**：计划任务 `gzhzdfw-burst` 每 10 分钟跑一次
 `python main.py burst --generate --all-accounts`，按强号优先顺序遍历所有号，
@@ -900,7 +909,8 @@ CROSS_ACCOUNT_DEDUP=1       # 1=自己抄自己也算撞车(换号也算) / 0=�
 DECIDE_MAX_PER_TOPIC=6      # 同一 4-gram 题材簇每天最多几篇(跨号软上限, 0=关闭)
 DECIDE_TOPIC_BURST_EXEMPT=1 # 爆款资源豁免题材上限(每个号都能发), 普通同题材仍受限
 DECIDE_COOLDOWN_BURST_EXEMPT=1 # 爆款豁免「同资源/同标题 14 天冷却」, 本批去重仍生效
-DECIDE_MAX_ACCOUNTS_PER_RES=8  # 同一资源每天最多铺到几个号(0=不限), 分散单资源风险
+DECIDE_MAX_ACCOUNTS_PER_RES=8  # 同一资源每天最多铺到几个号(0=不限), 按 res_key 计
+DECIDE_TITLE_DUP_SIM=0.75      # 跨号成稿标题近似阈值(归一后 bigram Jaccard, 0=只拦完全相同)
 BURST_STRONG_EXTRA=2        # 强爆款(>=2x阈值)在普通爆款名额外额外几篇/天
 NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
 ```

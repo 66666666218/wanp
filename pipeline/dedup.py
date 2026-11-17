@@ -11,7 +11,8 @@
   给 `cross_account=False`, 只比同一账号的历史。
 
 两层判定, 先廉价后昂贵:
-  1. 标题层: 归一标题完全相同 → 直接判重(不读任何文件)
+  1. 标题层: 归一标题完全相同 → 直接判重(不读任何文件);
+     近似(默认 bigram Jaccard ≥0.75, 见 `DECIDE_TITLE_DUP_SIM`)也判重。
   2. 正文层: 12-gram 连续照搬率 + bigram Jaccard + 最长连续片段
 """
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from config.settings import settings
 from core import db
 from pipeline import originality
 from sources.redian_source import norm_title
@@ -41,8 +43,33 @@ class DupHit:
     def note(self) -> str:
         if self.reason == "title":
             return f"与已出稿 #{self.article_id} v{self.variant_no} 标题相同(归一后一致)"
+        if self.reason == "title_near":
+            return (f"与已出稿 #{self.article_id} v{self.variant_no} 标题几乎相同"
+                    f"({self.jaccard:.0%})")
         return (f"与已出稿 #{self.article_id} v{self.variant_no} 撞车"
                 f"(用词重合 {self.jaccard:.0%}, 最长连续 {self.longest} 字)")
+
+
+def _bigrams(s: str) -> set[str]:
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def _title_sim(a: str, b: str) -> float:
+    """归一标题的 bigram Jaccard。空/过短的标题不给近似判定。
+
+    ★ 不做"剥掉共同资源名前缀"的处理: 试过, 反而更差 ——
+      「…直达入口，测完想给老友发条消息」vs「…直达入口」剥完只剩
+      「测完想给老友发条消息」对「空」, 无从判断; 而直接比整句时
+      相似度只有 0.5 左右, 天然分得开。整句 Jaccard 已经够准:
+      实测最近 400 篇成稿里 ≥0.75 的同资源跨号标题 573 对全是
+      "同一句话换个尾巴（附链接/自取）", 真正改写过的都在 0.5 以下。
+    """
+    if len(a) < 8 or len(b) < 8:
+        return 0.0
+    A, B = _bigrams(a), _bigrams(b)
+    if not A or not B:
+        return 0.0
+    return len(A & B) / len(A | B)
 
 
 # 读文本的缓存: 一次出多版会反复比对同一批历史稿, 每次都读盘浪费
@@ -69,12 +96,18 @@ def _load_text(path: str) -> str:
 
 
 def _history(exclude_article_id: int | None, exclude_task_id: int | None,
-             cross_account: bool, account_id: int | None) -> list:
+             cross_account: bool, account_id: int | None,
+             exclude_account_id: int | None = None) -> list:
     rows = db.list_tasks(1000)
     out = []
     for r in rows:
         if exclude_article_id is not None and r["article_id"] == exclude_article_id:
-            continue
+            # ★ 只有"同一个号的多版"才是正常行为。同一篇文章铺到**别的号**时,
+            #   那些成稿必须继续参与比对 —— 否则一个爆款铺 10 个号时, 10 个号
+            #   互相看不见, 标题会写成一样(实测 11-17 有 27 对标题归一后完全相同)。
+            if (exclude_account_id is None
+                    or int(r["account_id"] or 0) == int(exclude_account_id)):
+                continue
         if exclude_task_id is not None and r["id"] == exclude_task_id:
             continue
         if r["status"] not in ("rewritten", "drafted"):
@@ -94,14 +127,18 @@ def find(
     exclude_task_id: int | None = None,
     cross_account: bool = True,
     account_id: int | None = None,
+    title_sim: float | None = None,
     jaccard_th: float = JACCARD_TH,
     longest_th: int = LONGEST_TH,
 ) -> DupHit | None:
     """找最像的一条历史稿。没有就返回 None。
 
-    exclude_article_id: 同一篇的不同版本之间不算撞车(那是正常的多版)
+    exclude_article_id: 同一篇的**同一个号**多版之间不算撞车(那是正常的多版)。
+        ★ 同一篇铺到别的号时仍要参与比对 —— 详见 `_history` 的注释。
+    title_sim: 标题近似阈值, None = 用 settings.decide_title_dup_sim, 0 = 只拦完全相同。
     """
-    rows = _history(exclude_article_id, exclude_task_id, cross_account, account_id)
+    rows = _history(exclude_article_id, exclude_task_id, cross_account,
+                    account_id, exclude_account_id=account_id)
     if not rows:
         return None
 
@@ -109,11 +146,26 @@ def find(
     if title.strip():
         nt = norm_title(title)
         if nt:
+            # 近似阈值: 传 None 用配置默认(settings.decide_title_dup_sim), 0 = 只查完全相同
+            sim_th = (settings.decide_title_dup_sim if title_sim is None
+                      else max(0.0, float(title_sim)))
+            near: tuple[float, object] | None = None
             for r in rows:
-                if norm_title(r["new_title"] or "") == nt or norm_title(r["src_title"] or "") == nt:
+                rt = norm_title(r["new_title"] or "")
+                if rt == nt or norm_title(r["src_title"] or "") == nt:
                     return DupHit(article_id=r["article_id"], variant_no=r["variant_no"],
                                   title=r["new_title"] or r["src_title"],
                                   kind=r["kind"] or "resource", reason="title")
+                if sim_th > 0 and rt:
+                    s = _title_sim(nt, rt)
+                    if s >= sim_th and (near is None or s > near[0]):
+                        near = (s, r)
+            if near is not None:
+                s, r = near
+                return DupHit(article_id=r["article_id"], variant_no=r["variant_no"],
+                              title=r["new_title"] or r["src_title"],
+                              kind=r["kind"] or "resource", reason="title_near",
+                              jaccard=s)
 
     # 2) 正文层
     if not text.strip():

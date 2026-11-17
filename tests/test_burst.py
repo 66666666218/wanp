@@ -262,6 +262,46 @@ def test_per_account_cap_lets_other_accounts_generate(tmp_path, monkeypatch):
     assert "已为该篇加急出过稿" in burst.generate(sig, account_id=2)
 
 
+def test_generate_counts_accounts_by_resource_not_article(tmp_path, monkeypatch):
+    """同一资源的不同文章必须合并计数 —— 否则 8 的上限会变成 8×N。
+
+    ★ 回归 2026-11-17: #12341 和 #12335 同属 f365b97afaf6, 前者按 article_id
+      数到 8 个号、后者又从 0 数起再铺 2 个, 资源层面合计 10 个号,
+      13 个号里 10 个发了同一篇 lovei 测试入口。
+    """
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 1)
+    monkeypatch.setattr(settings, "burst_strong_extra", 0)
+    monkeypatch.setattr(settings, "burst_global_cap", 99)
+    monkeypatch.setattr(settings, "burst_over_quota", True)
+    monkeypatch.setattr(settings, "decide_max_accounts_per_res", 3)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: False)
+    # 本地库: 两个号今天已经用同一资源铺过另一篇文章（普通调度推进的）
+    monkeypatch.setattr("pipeline.decider.today_resource_accounts",
+                        lambda: {"res_x": {1, 2}})
+    burst.clear_state()
+    st = burst._load_state()
+    # 加急通道已经交出去 1 个号
+    st["articles"] = {"42": [4]}
+    burst._save_state(st)
+
+    cd = _cd(read=1500)
+    cd.res_key = "res_x"
+    sig = burst.detect(cd)
+    assert sig is not None
+
+    assert burst._res_accounts(burst._load_state(), cd) == [1, 2, 4]
+
+    msg = burst.generate(sig, account_id=5)
+    assert "已铺 3 个号" in msg and "--force" in msg
+
+    # 已铺过的号不受影响（幂等：会被"已为该篇出过稿"或出稿流程挡住）
+    st = burst._load_state()
+    assert burst._article_accounts(st, 42) == [4]
+
+
 def test_generate_respects_max_accounts_per_res(tmp_path, monkeypatch):
     """加急通道也要守"每资源每天最多铺 N 个号"。"""
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
@@ -280,7 +320,7 @@ def test_generate_respects_max_accounts_per_res(tmp_path, monkeypatch):
 
     sig = burst.detect(_cd(read=1500))
     msg = burst.generate(sig, account_id=3)
-    assert "已加急铺 2 个号" in msg and "--force" in msg
+    assert "已铺 2 个号" in msg and "--force" in msg
 
     # 已铺过的号仍可继续（幂等：会被"已为该篇出过稿"挡住）
     st = burst._load_state()

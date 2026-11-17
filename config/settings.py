@@ -431,6 +431,18 @@ class Settings:
     decide_max_accounts_per_res: int = field(
         default_factory=lambda: max(0, int(_get("DECIDE_MAX_ACCOUNTS_PER_RES", "8"))))
 
+    # 同一资源铺到多个号时, 跨号成稿标题的近似度上限(bigram Jaccard)。
+    # 归一后完全相同的标题一定拦(那是硬撞车)。近似则看这个阈值:
+    # ★ 实测 2026-11-17: 13 个号铺同一个 lovei 资源, 27 对成稿标题归一后完全一致,
+    #   早上的批次里出现「lovei测试链接入口直达，手机打开就能测（附链接）」被
+    #   4 个号一模一样用掉。原来 dedup 按 article_id 排除, 同一篇在别的号互相看不见。
+    # 比较的是归一后整句的 bigram Jaccard(不剥资源名前缀, 理由见 dedup._title_sim)。
+    # 0 = 关闭近似检查(仍然拦完全相同)。定 0.75: 实测最近 400 篇成稿里,
+    # ≥0.75 的同资源跨号标题 573 对(几乎都是"同一句话换个尾巴「（附链接）/自取」"),
+    # 异资源只有 31 对(也都是「后会友期/后会有期」这类错别字变体, 拦掉正合适)。
+    decide_title_dup_sim: float = field(
+        default_factory=lambda: max(0.0, float(_get("DECIDE_TITLE_DUP_SIM", "0.75"))))
+
     # ---- 尾声拦截(别吃尾巴) ----
     # 剩余窗口 = 1 - 生命周期累计比例(见 pipeline/heat.py), ≤5% 就是彻底走完了。
     # ★ 实测(2026-10-21, 60 条候选): 17 条剩余 ≤5%, 首发 12.8~38.5 天前、已发 2~15 篇,

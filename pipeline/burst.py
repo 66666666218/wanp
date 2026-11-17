@@ -133,6 +133,28 @@ def _article_accounts(st: dict, article_id: int) -> list[int]:
     return [int(x) for x in raw]
 
 
+def _res_accounts(st: dict, cd) -> list[int]:
+    """同一**资源**今天已经交给过哪些号（跨文章聚合）。
+
+    ★ 不能按 article_id 记账: 一个资源在 redian 里常对应多篇文章
+      (#12341 / #12335 同属 f365b97afaf6), 各篇文章从 0 开始数,
+      8 + 2 = 10 个号, 上限等于没有 —— 11-17 实测 13 个号全铺了同一个资源。
+    ★ 两处都要合并: burst_state 记的是"本加急通道交出去的号",
+      本地库记的是"普通调度已经推进过的号", 只看一边都会漏。
+    """
+    accs: set[int] = set(
+        _article_accounts(st, int(getattr(cd, "article_id", 0) or 0)))
+    res_key = str(getattr(cd, "res_key", "") or "")
+    if res_key:
+        try:
+            from pipeline import decider
+
+            accs |= set(decider.today_resource_accounts().get(res_key, set()))
+        except Exception:  # noqa: BLE001 - 统计失败按"没铺过"处理, 由 decider 主闸兜底
+            pass
+    return sorted(int(a) for a in accs if int(a) > 0)
+
+
 def _acct_key(account_id: int, article_id: int) -> str:
     return f"{int(account_id)}:{int(article_id)}"
 
@@ -391,12 +413,13 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
                     f"python main.py burst --generate --id {sig.article_id} "
                     f"--force --account {acct}")
         # ★ 单资源铺号上限：加急通道也要守，否则一个爆款能把 13 个号全铺一遍。
-        #   按"这篇文章今天已交给几个不同的号"算，和 decider 的口径一致。
+        #   必须按**资源**（不是 article_id）统计 —— 同一资源常有多篇文章,
+        #   按文章各数各的会让 8 的上限变成 8×N。
         max_res_acc = int(getattr(settings, "decide_max_accounts_per_res", 0) or 0)
-        done_accs = _article_accounts(st, sig.article_id)
+        done_accs = _res_accounts(st, sig.cd)
         if (not force and max_res_acc
                 and acct not in done_accs and len(done_accs) >= max_res_acc):
-            return (f"该资源今天已加急铺 {len(done_accs)} 个号(上限 {max_res_acc})；"
+            return (f"该资源今天已铺 {len(done_accs)} 个号(上限 {max_res_acc})；"
                     f"可手动放行: python main.py burst --generate "
                     f"--id {sig.article_id} --force --account {acct}")
 

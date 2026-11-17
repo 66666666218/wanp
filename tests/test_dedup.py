@@ -81,7 +81,8 @@ class TestDedup(_Base):
     def test_same_article_versions_not_deduped(self):
         """同一篇的多版是正常行为，不能自己拦自己"""
         self.make(104, TEXT_A, title="同一篇", variant=1)
-        self.assertIsNone(dedup.find(TEXT_A, "同一篇", exclude_article_id=104))
+        self.assertIsNone(dedup.find(TEXT_A, "同一篇", exclude_article_id=104,
+                                     account_id=0))
 
     def test_exclude_task_id(self):
         t = self.make(105, TEXT_A, title="同一篇")
@@ -121,6 +122,80 @@ class TestDedup(_Base):
     def test_empty_text_no_crash(self):
         self.make(111, TEXT_A, title="甲")
         self.assertIsNone(dedup.find("", ""))
+
+
+class TestCrossAccountSameArticle(_Base):
+    """同一篇铺多个号时，跨号的成稿必须互相看得见。
+
+    ★ 回归 2026-11-17: `exclude_article_id` 是把"同一个 article 的全部记录"
+      排除掉，本意只是放行**同一个号**的多版。结果一个爆款铺 13 个号时，
+      号9 生成时看不见号8 的稿，当天 27 对成稿标题归一后完全相同
+      （「lovei测试链接入口直达，手机打开就能测（附链接）」被 4 个号用掉）。
+    """
+
+    def test_same_article_other_account_still_dedups(self):
+        self.make(301, TEXT_A, title="甲标题", account_id=1)
+        hit = dedup.find(TEXT_A, "甲标题", exclude_article_id=301, account_id=2)
+        self.assertIsNotNone(hit, "同一篇在别的号上必须参与比对, 否则跨号标题会撞车")
+        self.assertEqual(hit.article_id, 301)
+
+    def test_same_article_same_account_excluded(self):
+        """同一号自己的多版仍然放行（否则第 2 版必被自己第 1 版拦下）。"""
+        self.make(302, TEXT_A, title="甲标题", account_id=1, variant=1)
+        self.assertIsNone(dedup.find(TEXT_A, "甲标题", exclude_article_id=302,
+                                    account_id=1))
+
+    def test_unknown_account_keeps_old_behaviour(self):
+        """没传 account_id 的老调用方（写测试/工具）退回全排除，避免一刀切报错。"""
+        self.make(303, TEXT_A, title="甲标题", account_id=1)
+        self.assertIsNone(dedup.find(TEXT_A, "", exclude_article_id=303,
+                                    title_sim=0))
+
+
+class TestTitleNearDuplicate(_Base):
+    """跨号标题近似判重 —— 27 对完全一致的标题靠它兜住。"""
+
+    def test_near_identical_title_blocked(self):
+        """差一两个字（归一后不相等）也要拦 —— 实测号9/号10 就是这种。"""
+        self.make(401, TEXT_B, title="lovei测试链接入口直达，手机打开就能测（附链接）",
+                  account_id=1)
+        hit = dedup.find("另一段完全不相干的正文。",
+                         "lovei测试链接入口直达，手机打开就能测一下（附链接）",
+                         account_id=2, exclude_article_id=402)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.reason, "title_near")
+        self.assertIn("几乎相同", hit.note())
+
+    def test_really_different_title_passes(self):
+        self.make(402, TEXT_B, title="lovei测试链接入口直达，测完记得核对这几项",
+                  account_id=1)
+        self.assertIsNone(dedup.find("另一段完全不相干的正文。",
+                                    "番茄牛腩家常做法，炖够时间才好吃",
+                                    account_id=2))
+
+    def test_same_resource_but_rewritten_title_passes(self):
+        """真正改写过的标题（实测 <0.5）不能被误伤 —— 那就等于不许铺多号了。"""
+        self.make(403, TEXT_B, title="lovei测试链接入口直达，手机打开就能测（附链接）",
+                  account_id=1)
+        self.assertIsNone(dedup.find("另一段完全不相干的正文。",
+                                    "lovei测试入口在这，手机点开直接测",
+                                    account_id=2))
+
+    def test_threshold_zero_disables_near_check(self):
+        self.make(404, TEXT_B, title="lovei测试链接入口直达，手机打开就能测（附链接）",
+                  account_id=1)
+        self.assertIsNone(dedup.find("另一段完全不相干的正文。",
+                                    "lovei测试链接入口直达，手机打开就能测一下（附链接）",
+                                    account_id=2, title_sim=0))
+
+    def test_exact_title_still_blocked_when_near_disabled(self):
+        self.make(405, TEXT_B, title="lovei测试链接入口直达，手机打开就能测",
+                  account_id=1)
+        hit = dedup.find("另一段完全不相干的正文。",
+                         "lovei测试链接入口直达，手机打开就能测！",
+                         account_id=2, title_sim=0)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.reason, "title")
 
 
 class TestAttemptedIds(_Base):
