@@ -45,7 +45,10 @@ from config.settings import settings
 from core import db
 from core.log import log as _log
 
-#: 预测档的切分线（与 decide_pass=62 对齐：C 档就是"刚过线"）
+#: 预测档的切分线（与 decide_pass 对齐：C 档就是"刚过线"）
+#: ★ 2026-11-17: decide_pass 62→55。A/B 两档保持 80/70 不动 —— 它们是
+#:   "非常看好 / 看好"的绝对判断, 不是相对 pass 线的偏移; 只有 C 档的下界
+#:   跟着 pass 线走。
 BAND_A = 80.0
 BAND_B = 70.0
 

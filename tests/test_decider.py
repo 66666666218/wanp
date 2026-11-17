@@ -93,8 +93,10 @@ def test_allocate_topic_disabled():
 
 
 def test_allocate_proven_exception_uses_leftover_quota():
-    ds = [_d(1, "刺绣打字机入口", 55), _d(2, "梦女模拟器入口", 54),
-          _d(3, "恋爱年龄差入口", 53)]
+    # ★ 分数要落在 [HOLD, PASS) 区间, 否则走的是"正常过线"而不是"爆款例外"。
+    #   PASS 从 62 调到 55 后, 原来的 55/54/53 全部直接过线, 这个用例就测不到例外路径了。
+    ds = [_d(1, "刺绣打字机入口", 54), _d(2, "梦女模拟器入口", 53),
+          _d(3, "恋爱年龄差入口", 52)]
     for d in ds:
         d.action = "hold"
         d.cd.peer_read = 1000
@@ -105,7 +107,7 @@ def test_allocate_proven_exception_uses_leftover_quota():
 
 
 def test_allocate_proven_disabled_by_default():
-    ds = [_d(1, "刺绣打字机入口", 55)]
+    ds = [_d(1, "刺绣打字机入口", 54)]
     ds[0].action = "hold"
     ds[0].cd.peer_read = 1000
     allocate(_sorted(ds), used=0, cap=6, max_cat=0)
@@ -348,6 +350,42 @@ def test_combined_score_lets_missing_factor_step_aside():
     got = combined_score(blind)
     assert got > plain + 20, f"低置信度因子仍然把总分拖到 {got:.1f}, 降权没生效"
     assert got < 90
+
+
+def test_f_demand_lowers_conf_when_no_signal(monkeypatch):
+    """需求侧没命中时必须降置信度 —— "没测到"不能按"确认没人要"计满权。
+
+    ★ 回归 2026-11-17: `_f_demand` 以前在 `level == "none"` 时返回 `(0.0, note)`,
+      Factor 默认 `conf=1.0`, 于是 0.26 权重的 0 分当成"强负面证据"把总分往下拽
+      26 个点。实测账号1 一轮评估 64 条无硬拦候选里 63 条需求分是 0,
+      整池最高分 51.8 < `DECIDE_PASS`, 当天 0 篇正常过线, 15 篇全靠爆款例外破例。
+
+      同时校验对照组: 有信号(strong/medium/weak) 时 conf 仍按命中强度给,
+      不能一刀切把所有需求信号都降权。
+    """
+    from pipeline.decider import _DEMAND_NO_SIGNAL_CONF, _f_demand
+    from sources import demand as demand_mod
+
+    class _D:
+        def __init__(self, level, score):
+            self.level, self.score = level, score
+            self.evidences, self.paid = [], False
+            self.paid_n, self.price_p50 = 0, 0.0
+
+    monkeypatch.setattr(demand_mod, "demand_score", lambda *a, **k: _D("none", 0.0))
+    score, note, _d, conf = _f_demand(_cd(1, "刺绣打字机入口"), 14)
+    assert score == 0.0
+    assert conf == _DEMAND_NO_SIGNAL_CONF
+    assert conf < 1.0, "没命中却按满权计分, 会把 0.26 权重的 0 分当成强负面证据"
+    assert "降权" in note
+
+    # 对照组: 命中越强置信度越高, 且都不低于无信号档
+    for level, want in (("weak", 0.5), ("medium", 0.75), ("strong", 1.0)):
+        monkeypatch.setattr(demand_mod, "demand_score",
+                            lambda *a, _l=level, **k: _D(_l, 60.0))
+        _, _, _, c = _f_demand(_cd(1, "刺绣打字机入口"), 14)
+        assert c == want, f"{level} 档置信度应为 {want}, 实际 {c}"
+        assert c > _DEMAND_NO_SIGNAL_CONF
 
 
 # ---------------------------------------------------------------- 尾声拦截

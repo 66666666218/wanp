@@ -23,6 +23,11 @@
 ★ 需求强度可单独关掉闲鱼(`DEMAND_XIANYU=0`): 本项目产出是公众号草稿,
   闲鱼属于变现侧信号; 关掉后需求分只用迅雷群 + B站网盘榜。
 
+★ 需求因子的 conf 必须跟着信号有无走(见 `_f_demand`):
+  关掉闲鱼后 4-gram 命中率只有约 5%, 大量候选是"没测到"而不是"确认没人要"。
+  以前这两者都算 `score=0, conf=1`, 等于用一个 0.26 权重的强负面证据把总分往下拽,
+  实测整池最高分被压到 51.8、及格线 62 一条都过不了。现在没命中给 conf 0.25。
+
 ★ 为什么 read_num 只给 0.14:
   当前库 3810 篇里 2135 篇有阅读数(56%), 近 7 天已换链的 657 篇里 495 篇有值;
   但仍有近一半候选拿不到, 拿它当主信号会让这部分候选无从判断。
@@ -76,6 +81,10 @@ W_MEMORY = 0.08
 
 # 时效满分的阅读数基准(实测库里最高 8933, 取 9000 做 log 归一)
 _READ_REF = 9000.0
+
+# ★ 需求侧没命中时给这个因子多少置信度。详见 _f_demand 的说明:
+#   不是"确认没人要", 是"这个信号没测到", 不该按满权把总分往下拽 26 个点。
+_DEMAND_NO_SIGNAL_CONF = 0.25
 
 # 变现力: 高价值资源 vs 图集类资源
 _HIGH_VALUE = ("课程", "教程", "网课", "训练营", "全套", "合集", "真题", "模拟卷",
@@ -363,16 +372,38 @@ class Decision:
                 f"{self.variants:>1}版  {self.cat:<5} {self.cd.title[:34]:<34} {reason[:44]}")
 
 
-def _f_demand(cd: Candidate, days: int) -> tuple[float, str, demand.Demand]:
+def _f_demand(cd: Candidate, days: int) -> tuple[float, str, demand.Demand, float]:
+    """需求强度(score, 说明, Demand 明细, 置信度)。
+
+    ★ 没命中时必须**降置信度**, 不能给 conf=1 的 0 分 —— 这两件事含义完全不同:
+      `score=0, conf=1.0` 读作"确认全网没人要"(强负面证据, 把总分往下拽 26 个点);
+      `score=0, conf=0.25` 读作"这个信号我们没测到"(让位给其它因子)。
+      实测 2026-11-17 账号1 一轮评估: 64 条无硬拦截候选里 **63 条需求分是 0**,
+      却都按满权参与加权, 直接把最高分压到 51.8 —— 而 `DECIDE_PASS` 是 62,
+      于是一整天 0 篇是"分数过线的", 15 篇全靠第三遍的爆款例外破例放出。
+      根因不是阈值高低, 是这个因子在**数据覆盖不到的地方冒充了有效信号**。
+
+      为什么给 0.25 而不是 0: 需求池现在只剩迅雷群(2539) + B站榜(3743),
+      4-gram 命中率约 5%, 没命中里确实混着"真没人要"。完全让位会把这个
+      0.26 权重的信号永久作废, 将来数据恢复也拿不回来。
+      0.25 = "参考一下, 但不让它主导"; 实测过线条数正好落在当天需求上。
+
+      与 pipeline/heat.py 同一条原则: 0 表示"确认没人要", 关闭数据源
+      表示"没有这个信号" —— 两者不能共用同一个分数。
+    """
     d = demand.demand_score(cd.title, days=days)
     if d.level == "none":
-        return 0.0, "需求侧无信号(闲鱼/迅雷群/B站榜都没人提)", d
+        return (0.0, "需求侧无信号(闲鱼/迅雷群/B站榜都没人提) → 本因子降权让位",
+                d, _DEMAND_NO_SIGNAL_CONF)
     top = "、".join(f"{e.term}×{e.count}" for e in d.evidences[:3])
     # 有人在闲鱼**标价卖**比"有人在卖"更强 —— 它是需求侧唯一能证明"真有人掏钱"的证据
     paid = ""
     if d.paid:
         paid = f" / 闲鱼 {d.paid_n} 条在卖, 中位 ¥{d.price_p50:.2f}"
-    return d.score, f"需求 {d.level} 命中 {top}{paid}", d
+    # ★ 命中但很弱(weak, 实测最高也就 26 分)同样不该满权: 只命中一两个
+    #   4-gram 的词法重合, 说明不了"很多人在要"。按命中强度给 0.5-0.75。
+    conf = 1.0 if d.level == "strong" else 0.75 if d.level == "medium" else 0.5
+    return d.score, f"需求 {d.level} 命中 {top}{paid}", d, conf
 
 
 def _f_supply(cd: Candidate) -> tuple[float, str]:
@@ -693,8 +724,9 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
     seen_res: set[str] = set()
     seen_title: set[str] = set()
     for cd in cds:
-        dem_score, dem_note, dem = _f_demand(cd, ddays)
-        factors = [Factor("demand", "需求强度", dem_score, W_DEMAND, dem_note)]
+        dem_score, dem_note, dem, dem_conf = _f_demand(cd, ddays)
+        factors = [Factor("demand", "需求强度", dem_score, W_DEMAND, dem_note,
+                          dem_conf)]
 
         sp, sp_note = _f_supply(cd)
         factors.append(Factor("supply", "供给热度", sp, W_SUPPLY, sp_note))

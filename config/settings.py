@@ -343,8 +343,13 @@ class Settings:
     # 活跃源没数据时，最多回看多少天的旧数据（会明确标注"数据较旧"）
     reference_stale_days: int = field(
         default_factory=lambda: int(_get("REFERENCE_STALE_DAYS", "60")))
-    # 决策阈值: 总分 >= 该值才自动推进, 低于 hold_line 直接丢弃
-    decide_pass: float = field(default_factory=lambda: float(_get("DECIDE_PASS", "62")))
+    # 决策阈值: 总分 >= 该值才自动推进, 低于 hold_line 直接丢弃。
+    # ★ 62 → 55 (2026-11-17): 需求因子以前在"没命中"时按 conf=1 的 0 分参与加权,
+    #   把整池最高分压到 51.8, 62 线一条都过不了(当天 15 篇 publish 全部是
+    #   第三遍爆款例外破例放出来的)。_f_demand 改成没信号就降 conf 后, 分数尺度
+    #   整体上移; 阈值必须跟着重标定, 否则等于没改。实测 55 线正好落在
+    #   "13 个号 × 2 篇 = 26 篇/天"的实际需求上。
+    decide_pass: float = field(default_factory=lambda: float(_get("DECIDE_PASS", "55")))
     decide_hold: float = field(default_factory=lambda: float(_get("DECIDE_HOLD", "45")))
     # 爆款例外: 候选自己没阅读数, 但同标题/同资源最高阅读 >= 该值 → 允许在
     # **配额还有剩余**时最多放 proven_max 条, 不降低全局阈值。
