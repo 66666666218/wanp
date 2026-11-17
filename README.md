@@ -1204,6 +1204,12 @@ python main.py cron --account 2          # 全部产出落到第 2 个号
 `doc/策略-2026-10-26.md` 的实测建议：日更系列 **06:00–08:00**，工具/模拟器 10:00 前后补一条。
 爆款加急仍由 `gzhzdfw-burst` 每 10 分钟独立检查。
 
+**后台静默运行**：这几个任务走 `wscript.exe //B //Nologo tools\run_task_hidden.vbs <参数>`，
+VBS 里 `Run(cmd, 0, True)` 的 `0` = `SW_HIDE`，在进程创建阶段就不建控制台窗口，
+不会每轮弹一次黑窗；参数与退出码都原样透传，任务计划程序里 `LastTaskResult` 依然可信。
+（`Settings.Hidden` 只是「任务计划程序」界面里不列出，不挡窗口，两者都要。）
+唯一会故意弹窗的例外是 `mpkeepalive` 到期待扫码时的二维码图片（`MP_RENEW_QR_POPUP=1`）。
+
 调度默认走智能决策：每轮先评估候选池，只对 `publish` 的动手。**每日配额**
 （`DAILY_QUOTA`，默认 2；可用 `DAILY_QUOTA_OVERRIDES` 按号覆盖）按"今天已推进篇数"消耗——洗完不投也算推进，否则在
 `AUTO_PUSH=0` 的默认模式下配额永不消耗，多轮调度会一天产出几十篇。
