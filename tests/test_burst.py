@@ -184,7 +184,7 @@ def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
     burst.clear_state()
     st = burst._load_state()
     st["generated"] = {"1:101": 1.0, "1:102": 2.0}
-    st["articles"] = {"101": 1, "102": 1}
+    st["articles"] = {"101": [1], "102": [1]}
     burst._save_state(st)
 
     sig = burst.detect(_cd(read=1500))
@@ -213,19 +213,24 @@ def test_order_targets_priority(monkeypatch):
 
 
 def test_per_account_cap_lets_other_accounts_generate(tmp_path, monkeypatch):
-    """加急名额按号计：号1 满了，号2 仍可吃同一条爆款（同一篇只给一个号）。"""
+    """加急名额按号计：号1 满了，号2 仍可吃同一条爆款。
+
+    ★ 2026-11-17 起同一篇爆款**可以铺多个号**（运营口径"可以发重复的，
+      只要是爆款文章就行"），靠 `DECIDE_MAX_ACCOUNTS_PER_RES` 兜总铺量。
+    """
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
     monkeypatch.setattr(settings, "burst_auto_gen", True)
     monkeypatch.setattr(settings, "burst_daily_cap", 1)
     monkeypatch.setattr(settings, "burst_strong_extra", 0)
     monkeypatch.setattr(settings, "burst_global_cap", 6)
     monkeypatch.setattr(settings, "burst_over_quota", True)
+    monkeypatch.setattr(settings, "decide_max_accounts_per_res", 0)
     monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
     monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: False)
     burst.clear_state()
     st = burst._load_state()
     st["generated"] = {"1:101": 1.0}
-    st["articles"] = {"101": 1}
+    st["articles"] = {"101": [1]}
     burst._save_state(st)
 
     sig = burst.detect(_cd(read=1500))
@@ -245,7 +250,38 @@ def test_per_account_cap_lets_other_accounts_generate(tmp_path, monkeypatch):
     assert msg.startswith("草稿已出")
     st2 = burst._load_state()
     assert "2:42" in st2["generated"]
-    assert st2["articles"]["42"] == 2
+    assert st2["articles"]["42"] == [2]
 
-    # 同一篇已经给号2，号3 不能再吃
-    assert "其它号" in burst.generate(sig, account_id=3)
+    # 号3 同样可以吃同一篇（换号铺量是允许的）
+    msg3 = burst.generate(sig, account_id=3)
+    assert msg3.startswith("草稿已出")
+    st3 = burst._load_state()
+    assert st3["articles"]["42"] == [2, 3]
+
+    # 但同一个号不能再出第二次
+    assert "已为该篇加急出过稿" in burst.generate(sig, account_id=2)
+
+
+def test_generate_respects_max_accounts_per_res(tmp_path, monkeypatch):
+    """加急通道也要守"每资源每天最多铺 N 个号"。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 1)
+    monkeypatch.setattr(settings, "burst_strong_extra", 0)
+    monkeypatch.setattr(settings, "burst_global_cap", 99)
+    monkeypatch.setattr(settings, "burst_over_quota", True)
+    monkeypatch.setattr(settings, "decide_max_accounts_per_res", 2)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(burst, "_quota_full", lambda *a, **k: False)
+    burst.clear_state()
+    st = burst._load_state()
+    st["articles"] = {"42": [1, 2]}
+    burst._save_state(st)
+
+    sig = burst.detect(_cd(read=1500))
+    msg = burst.generate(sig, account_id=3)
+    assert "已加急铺 2 个号" in msg and "--force" in msg
+
+    # 已铺过的号仍可继续（幂等：会被"已为该篇出过稿"挡住）
+    st = burst._load_state()
+    assert burst._article_accounts(st, 42) == [1, 2]

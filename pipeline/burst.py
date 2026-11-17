@@ -107,11 +107,30 @@ def _load_state() -> dict:
         new_gen, arts = {}, dict(d.get("articles") or {})
         for k, v in gen.items():
             if str(k).isdigit():
-                arts[str(k)] = 0
+                arts.setdefault(str(k), [])
             else:
                 new_gen[str(k)] = v
         d["generated"], d["articles"] = new_gen, arts
+    # ★ articles 从 {文章: 单个号} 升级为 {文章: [号, ...]}。
+    #   旧值可能是 int（老格式）或 0（占位），统一规范成列表。
+    arts = {}
+    for k, v in (d.get("articles") or {}).items():
+        if isinstance(v, (list, tuple)):
+            arts[str(k)] = [int(x) for x in v if int(x) > 0]
+        elif isinstance(v, (int, float)) and int(v) > 0:
+            arts[str(k)] = [int(v)]
+        else:
+            arts[str(k)] = []
+    d["articles"] = arts
     return d
+
+
+def _article_accounts(st: dict, article_id: int) -> list[int]:
+    """这篇文章今天已经交给过哪些号（去重、保序）。"""
+    raw = (st.get("articles") or {}).get(str(int(article_id)))
+    if not raw:
+        return []
+    return [int(x) for x in raw]
 
 
 def _acct_key(account_id: int, article_id: int) -> str:
@@ -329,10 +348,14 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     force=True: 人工放行，忽略该号/全局加急名额与普通每日配额
     （用于"看到好爆款但加急已满"的场景，仍会写状态防重复）。
 
-    名额口径（2026-10-31 起）:
+    名额口径:
     - 每号每天 `BURST_DAILY_CAP` 篇（强爆款 + `BURST_STRONG_EXTRA`）；
-    - 全局每天 `BURST_GLOBAL_CAP` 篇；
-    - 同一篇文章当天只交给一个号，避免自己跟自己撞。
+    - 全局每天 `BURST_GLOBAL_CAP` 篇（按"出稿次数"计，不是"文章篇数"）；
+    - **同一篇文章当天可以交给多个号**（2026-11-17 起）：运营口径是
+      "可以发重复的，只要是爆款文章就行"。每个号仍各出各的版本，
+      跨号文字撞车由 runner 的跨号去重指令 + `CROSS_ACCOUNT_DEDUP` 管。
+      同一"号+文章"当天仍只出一次（`generated[key]`）。
+      总铺量另有 `DECIDE_MAX_ACCOUNTS_PER_RES` 兜底。
     """
     if not settings.burst_auto_gen and not force:
         return "仅提醒(未开启自动出稿)"
@@ -346,28 +369,41 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     key = _acct_key(acct, sig.article_id)
     with _lock:
         st = _load_state()
-        if key in st["generated"] or str(sig.article_id) in st.get("articles", {}):
-            return "今天已加急出过稿(可能已分配给其它号)"
+        if key in st["generated"]:
+            return f"号{acct}今天已为该篇加急出过稿"
         limit = _daily_limit(sig.level)
         used = _per_acct_count(st, acct)
         if not force and used >= limit:
             return (f"号{acct}今日加急名额已满({used}/{limit})；可手动放行: "
                     f"python main.py burst --generate --id {sig.article_id} "
                     f"--force --account {acct}")
+        # ★ 全局名额按"出稿次数"计（每号一篇算一次），不是按文章篇数。
+        #   旧口径用 len(articles) 会把"同一爆款铺 3 个号"只算 1 次，
+        #   于是全局 cap 形同虚设；反过来也不能按文章数卡，否则一篇爆款就占满。
         gcap = int(getattr(settings, "burst_global_cap", 0) or 0)
-        if not force and gcap and len(st.get("articles") or {}) >= gcap:
-            return (f"今日全局加急名额已满({gcap})；可手动放行: "
+        total_gen = len(st.get("generated") or {})
+        if not force and gcap and total_gen >= gcap:
+            return (f"今日全局加急名额已满({total_gen}/{gcap})；可手动放行: "
                     f"python main.py burst --generate --id {sig.article_id} "
                     f"--force --account {acct}")
         if not force and _quota_full(acct) and not settings.burst_over_quota:
             return (f"号{acct}今日配额已满, 仅提醒(未开超额加急)；可手动放行: "
                     f"python main.py burst --generate --id {sig.article_id} "
                     f"--force --account {acct}")
+        # ★ 单资源铺号上限：加急通道也要守，否则一个爆款能把 13 个号全铺一遍。
+        #   按"这篇文章今天已交给几个不同的号"算，和 decider 的口径一致。
+        max_res_acc = int(getattr(settings, "decide_max_accounts_per_res", 0) or 0)
+        done_accs = _article_accounts(st, sig.article_id)
+        if (not force and max_res_acc
+                and acct not in done_accs and len(done_accs) >= max_res_acc):
+            return (f"该资源今天已加急铺 {len(done_accs)} 个号(上限 {max_res_acc})；"
+                    f"可手动放行: python main.py burst --generate "
+                    f"--id {sig.article_id} --force --account {acct}")
 
-    # 已经出过稿的不要重复出(扫描通常已排除, 这里再兜一次)
+    # 该号已有这篇的成稿就不要重复出（跨号仍允许，所以必须带 account_id）
     try:
-        if db.list_tasks(1, article_id=sig.article_id):
-            return "已有成稿记录, 跳过"
+        if db.list_tasks(1, article_id=sig.article_id, account_id=acct):
+            return f"号{acct}已有成稿记录, 跳过"
     except Exception:  # noqa: BLE001
         pass
 
@@ -390,7 +426,9 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     with _lock:
         st = _load_state()
         st["generated"][key] = time.time()
-        st.setdefault("articles", {})[str(sig.article_id)] = acct
+        accs = st.setdefault("articles", {}).setdefault(str(sig.article_id), [])
+        if acct not in accs:
+            accs.append(acct)
         _save_state(st)
     return f"草稿已出 {len(good)} 版; {pick}" + ("（手动放行）" if force else "")
 
@@ -403,8 +441,8 @@ def tick(account_id: int = 0, days: int = 7, limit: int = 3) -> list[str]:
     out: list[str] = []
     for sig in scan(days=days, account_id=account_id, limit=limit):
         st = _load_state()
-        if (_acct_key(aid, sig.article_id) in st["generated"]
-                or str(sig.article_id) in st.get("articles", {})):
+        # 只按"号+文章"去重：同一个爆款要能换号继续铺（运营口径）。
+        if _acct_key(aid, sig.article_id) in st["generated"]:
             continue
         if str(sig.article_id) in st["alerted"] and not settings.burst_auto_gen:
             continue

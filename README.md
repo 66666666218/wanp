@@ -506,9 +506,9 @@ python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `BURST_DAILY_CAP` | 1 | **每个号**每天最多加急几篇，独立于普通配额 |
+| `BURST_DAILY_CAP` | 3 | **每个号**每天最多加急几篇，独立于普通配额 |
 | `BURST_STRONG_EXTRA` | 1 | 强爆款在该号名额之外额外允许几篇/天 |
-| `BURST_GLOBAL_CAP` | 6 | 全局每天最多加急几篇（跨号总闸） |
+| `BURST_GLOBAL_CAP` | 12 | 全局每天最多加急几篇（按**出稿次数**计，跨号总闸） |
 | `BURST_PRIORITY_ACCOUNTS` | 空 | 加急优先账号顺序（如 `6,5,1,2,4`），强号先挑 |
 | `BURST_OVER_QUOTA` | 1 | 普通配额满了仍允许加急 |
 | `BURST_AUTO_GEN` | 1 | 发现后立即出稿；设 0 = 只提醒 |
@@ -523,18 +523,25 @@ python main.py burst --id 6666       # 只看指定爆款（池子轮出也能�
 python main.py burst --generate --id 6666 --force --account 6   # 人工放行
 ```
 
-> **名额口径（2026-10-31 起）**：加急名额**按号计**（每号 `BURST_DAILY_CAP`，强爆款
-> 再加 `BURST_STRONG_EXTRA`），同时受全局 `BURST_GLOBAL_CAP` 约束；同一篇文章当天
-> 只交给一个号。这样多号矩阵不会让第一个号把名额吃光，强号（`BURST_PRIORITY_ACCOUNTS`）
-> 会先挑。
+> **名额口径**：加急名额**按号计**（每号 `BURST_DAILY_CAP`，强爆款
+> 再加 `BURST_STRONG_EXTRA`），同时受全局 `BURST_GLOBAL_CAP` 约束（按出稿次数计）。
+> 强号（`BURST_PRIORITY_ACCOUNTS`）先挑。
+>
+> **同一篇爆款可以铺多个号**（2026-11-17 起）：运营口径是"可以发重复的，只要是
+> 爆款文章就行"。旧实现有一条全局单号锁（`articles[article_id] = 单个号`），导致
+> 一个爆款一天只能进一个号的草稿箱——实测 11-17 的 #11765（阅读 1111）只给了号6，
+> 其它号扫描时被 `articles` 锁直接跳过。现在 `articles` 存**号列表**，同一"号+文章"
+> 当天仍只出一次；总铺量由 `DECIDE_MAX_ACCOUNTS_PER_RES`（默认 8）兜底，
+> 加急通道也遵守它。跨号文字重复仍由 `CROSS_ACCOUNT_DEDUP` + 跨号去重指令管。
 >
 > **加急名额满了怎么办**：提醒里会带上 `article_id` 和放行命令；复制执行
 > `python main.py burst --generate --id <id> --force --account <号>` 即可人工放行
 > （仍只建草稿、不群发）。`--force` 必须配合 `--id`。
 
-> 同一天同一篇只提醒一次；已出过稿的不会重复出。加急稿会计入"今日新增"，
+> 同一天同一篇「号+文章」只出一次稿，提醒仍然每篇每天一次。加急稿会计入"今日新增"，
 > 但**不占用普通配额**。单个号一天最多约 `DAILY_QUOTA + BURST_DAILY_CAP` 篇，
 > 全局再受 `BURST_GLOBAL_CAP` 约束。觉得节奏太紧就设 `BURST_DAILY_CAP=0`（只提醒）。
+> **同一资源一天最多进 `DECIDE_MAX_ACCOUNTS_PER_RES` 个号**，加急与普通队列共用这个上限。
 
 **及时提醒**：计划任务 `gzhzdfw-burst` 每 10 分钟跑一次
 `python main.py burst --generate --all-accounts`，按强号优先顺序遍历所有号，
