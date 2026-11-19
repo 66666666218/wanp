@@ -1,19 +1,15 @@
 # -*- coding: utf-8 -*-
-"""出稿引擎(LLM)路由 —— 混合收费模式的核心配置面。
+"""出稿引擎(LLM)路由 —— 收费改为**统一云端**, 只保留一个引擎。
 
-两种引擎:
-- cloud(默认, 发行版): 洗稿走 license-server 的 LLM 代理, prompt 在服务端
-  组装, 客户端不落上游 Key。成本由卡密定价覆盖(实测篇均 ≈¥0.015)。
-- self(自配 Key): 用户填自己的 DeepSeek Key, 客户端直连, 用本地
-  prompts/rewrite.py(与服务端 gzh_prompts.py 同源), 出稿质量一致。
-  用户省云端额度, 发行方省 LLM 成本。
+历史背景: 早期是"混合收费"——云端代理 + 用户自配 DeepSeek Key 二选一。
+2026-11-19 起取消自配 Key: 所有出稿一律走 license-server 的 LLM 代理,
+客户端不落上游 Key, 用户充值卡密(月/季/年)后直接使用。
 
-注意: 无论哪种引擎, 授权(卡密)、云端候选池、云端打分都**不受影响** ——
-那是收费核心; 自配 Key 只接管 LLM 出稿环节。
+发行版(``LICENSE_ENFORCE=1``)下:
+- ``GET /llm/engine`` 只报云端状态, ``locked=True``;
+- ``POST /llm/engine`` 传 ``mode=self`` 直接拒绝, 不会再写 .env 关掉云端开关。
 
-落盘: 写 GZH_HOME/.env(LLM_VIA_LICENSE_SERVER / DEEPSEEK_API_KEY /
-DEEPSEEK_BASE_URL / DEEPSEEK_MODEL), 并热更新运行时 settings —— 立即生效,
-无需重启后端。桌面版 Electron 会尊重 .env 里显式写的 LLM_VIA_LICENSE_SERVER。
+开发模式(``LICENSE_ENFORCE=0``)保留 self 通道, 方便本机调试不烧云端额度。
 """
 from __future__ import annotations
 
@@ -50,10 +46,15 @@ class EnginePayload(BaseModel):
 
 @router.get("/llm/engine")
 def get_engine() -> dict:
-    """当前出稿引擎状态。Key 只回掩码, 绝不回显明文。"""
-    via_cloud = settings.llm_via_license_server
+    """当前出稿引擎状态。Key 只回掩码, 绝不回显明文。
+
+    发行版强制云端: ``locked=True``, 前端据此隐藏"自配 Key"入口。
+    """
+    locked = bool(getattr(settings, "license_enforce", False))
+    via_cloud = settings.llm_via_license_server or locked
     return {
         "mode": "cloud" if via_cloud else "self",
+        "locked": locked,
         "provider": settings.llm_provider,
         "model": settings.llm_model,
         "base_url": settings.llm_base_url,
@@ -70,8 +71,15 @@ def set_engine(payload: EnginePayload) -> dict:
 
     mode=self 时 api_key 必填; base_url/model 留空用默认
     (https://api.deepseek.com / deepseek-chat)。
-    mode=cloud 时只写开关, 已存的 Key 保留不动(下次切回 self 还能用)。
+    mode=cloud 时只写开关, 已存的 Key 保留不动(仅开发模式还有意义)。
+
+    发行版(license_enforce)不允许切 self —— 收费统一云端, 用户不持上游 Key。
     """
+    if payload.mode == "self" and getattr(settings, "license_enforce", False):
+        return {
+            "ok": False,
+            "error": "发行版出稿统一走云端代理，不支持自配 Key。请使用卡密（月/季/年卡）。",
+        }
     updates: dict[str, str] = {}
     if payload.mode == "self":
         key = payload.api_key.strip()

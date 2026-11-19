@@ -67,8 +67,12 @@ def _extract_json(text: str) -> dict:
 
 
 def call_llm(system: str, user: str, temperature: float | None = None) -> tuple[str, str, int]:
-    """返回 (content, model, total_tokens)"""
-    if settings.llm_via_license_server:
+    """返回 (content, model, total_tokens)。
+
+    发行版(license_enforce)强制走云端代理 —— 即使 .env 被改成
+    LLM_VIA_LICENSE_SERVER=0 也绕不过去, 收费统一云端。
+    """
+    if settings.llm_via_license_server or settings.license_enforce:
         from core import cloud_license
 
         try:
@@ -226,7 +230,8 @@ def rewrite(
     # 用配置传进去, 别再写死在提示词里 —— 那样每次想调都得改代码。
     # 云端模式：prompt 由 license-server 组装，客户端只发素材/参数；
     # 本地模式：仍用本仓库的 prompts/rewrite.py（开发/离线调试）。
-    if settings.llm_via_license_server:
+    # 发行版(license_enforce)强制云端 —— 与 call_llm 一致，内容判定也一起走云端。
+    if settings.llm_via_license_server or settings.license_enforce:
         from core import cloud_license
 
         try:

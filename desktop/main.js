@@ -88,9 +88,8 @@ function serverSpec() {
   };
 }
 
-// 读用户 .env 的显式配置(仅用于"放行"少数键; 授权/候选/打分仍强制走云端)。
-// 混合收费模式: 设置页可把出稿引擎切到"自配 Key"(LLM_VIA_LICENSE_SERVER=0
-// 写进 .env), Electron 必须尊重它, 不能再用默认值 1 覆盖。
+// 读用户 .env(仅开发模式用于放行 LLM_VIA_LICENSE_SERVER; 发行版不读)。
+// 收费统一云端后, 发行版一律强制走云端代理, 不再尊重 .env 里的 LLM_VIA_LICENSE_SERVER。
 function readDotEnv(p) {
   const out = {};
   try {
@@ -145,11 +144,14 @@ function startServer() {
     GZH_RENEW_INTERVAL_MIN: process.env.GZH_RENEW_INTERVAL_MIN || "60",
     // 安装版强制云端卡密 + 走云端 LLM 代理；开发默认关闭，方便本机调试
     LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
-    // 出稿引擎: 设置页切到"自配 Key"时会在 .env 写 LLM_VIA_LICENSE_SERVER=0,
-    // 用户显式选择优先于发行默认。授权(上一行)/候选池/打分不受影响。
-    LLM_VIA_LICENSE_SERVER: process.env.LLM_VIA_LICENSE_SERVER
-      || readDotEnv(path.join(dataHome(), ".env")).LLM_VIA_LICENSE_SERVER
-      || (isDev ? "0" : "1"),
+    // 出稿引擎: 发行版一律云端代理(收费统一, 用户不持上游 Key)，不再读 .env
+    // 里用户可能写入的 LLM_VIA_LICENSE_SERVER=0 —— 否则用户能绕开我们的 Key。
+    // 开发模式仍可自配 Key 调试。授权/候选池/打分本来就是云端，不受影响。
+    LLM_VIA_LICENSE_SERVER: isDev
+      ? (process.env.LLM_VIA_LICENSE_SERVER
+         || readDotEnv(path.join(dataHome(), ".env")).LLM_VIA_LICENSE_SERVER
+         || "0")
+      : "1",
     DECIDE_VIA_LICENSE_SERVER: process.env.DECIDE_VIA_LICENSE_SERVER || (isDev ? "0" : "1"),
     CLOUD_CANDIDATES: process.env.CLOUD_CANDIDATES || (isDev ? "0" : "1"),
     LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",

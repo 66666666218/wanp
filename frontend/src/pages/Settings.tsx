@@ -379,8 +379,8 @@ function IpCard() {
   );
 }
 
-/** 出稿引擎: 云端代理(默认, 开箱即用) / 自配 DeepSeek Key(直连, 省云端额度)。
- *  无论哪种引擎, 授权与云端候选池/打分都不受影响 —— 切换只接管 LLM 出稿。 */
+/** 出稿引擎: 发行版统一云端(locked, 充值卡密后直接用)。
+ *  开发模式(locked=false)仍可切自配 DeepSeek Key 方便调试。 */
 function LlmEngineCard() {
   const { data: eng, reload } = useFetch(() => llmApi.engine(), []);
   const [mode, setMode] = useState<"cloud" | "self" | null>(null);
@@ -393,6 +393,7 @@ function LlmEngineCard() {
   const [err, setErr] = useState("");
   const [testRes, setTestRes] = useState<LlmTestResult | null>(null);
 
+  const locked = !!eng?.locked;
   const effective = mode ?? eng?.mode ?? "cloud";
   const input = {
     background: "var(--bg, #fff)",
@@ -468,20 +469,24 @@ function LlmEngineCard() {
             tag={eng?.api_key_set || eng?.mode === "cloud"
               ? <Tag kind="ok">就绪</Tag>
               : <Tag kind="err">Key 未配</Tag>} />
-          <KV k="篇均成本" v={eng ? `约 ${eng.cost_per_article} / 篇（DeepSeek 直连口径）` : "—"} />
+          <KV k="篇均成本" v={eng
+            ? `约 ${eng.cost_per_article} / 篇（${locked ? "云端代理口径，已含在卡密里" : "DeepSeek 直连口径"}）`
+            : "—"} />
         </tbody>
       </table>
-      <div style={{ margin: "12px 0 8px", display: "flex", gap: 18, fontSize: 13 }}>
-        <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
-          <input type="radio" checked={effective === "cloud"} onChange={() => pick("cloud")} />
-          云端代理（默认）
-        </label>
-        <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
-          <input type="radio" checked={effective === "self"} onChange={() => pick("self")} />
-          自配 DeepSeek Key
-        </label>
-      </div>
-      {effective === "self" && (
+      {!locked && (
+        <div style={{ margin: "12px 0 8px", display: "flex", gap: 18, fontSize: 13 }}>
+          <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+            <input type="radio" checked={effective === "cloud"} onChange={() => pick("cloud")} />
+            云端代理（默认）
+          </label>
+          <label style={{ display: "flex", gap: 6, alignItems: "center", cursor: "pointer" }}>
+            <input type="radio" checked={effective === "self"} onChange={() => pick("self")} />
+            自配 DeepSeek Key（仅调试）
+          </label>
+        </div>
+      )}
+      {!locked && effective === "self" && (
         <div style={{ display: "grid", gap: 8, maxWidth: 560 }}>
           <input
             type="password"
@@ -516,17 +521,26 @@ function LlmEngineCard() {
           </div>
         </div>
       )}
-      <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", fontSize: 13 }}>
-        <button onClick={save} disabled={busy} style={{ padding: "6px 18px" }}>
-          {busy ? "保存中…" : "保存"}
-        </button>
-        {msg && <Tag kind="ok">{msg}</Tag>}
-        {err && <Tag kind="err">{err}</Tag>}
-      </div>
-      <p style={{ fontSize: 12, color: "var(--faint)", margin: "10px 0 0" }}>
-        自配 Key 直连 DeepSeek，出稿消耗你自己的账户余额，不再占用云端额度；
-        选题候选池、打分与授权仍走云端，不受影响。Key 保存在本机 .env，不上传。
-      </p>
+      {locked ? (
+        <p style={{ fontSize: 12, color: "var(--faint)", margin: "10px 0 0" }}>
+          出稿统一使用云端 AI，成本已包含在卡密（月/季/年卡）里，无需另配 Key。
+          授权、候选池、打分同样走云端。
+        </p>
+      ) : (
+        <>
+          <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", fontSize: 13 }}>
+            <button onClick={save} disabled={busy} style={{ padding: "6px 18px" }}>
+              {busy ? "保存中…" : "保存"}
+            </button>
+            {msg && <Tag kind="ok">{msg}</Tag>}
+            {err && <Tag kind="err">{err}</Tag>}
+          </div>
+          <p style={{ fontSize: 12, color: "var(--faint)", margin: "10px 0 0" }}>
+            自配 Key 直连 DeepSeek，出稿消耗你自己的账户余额（仅开发调试用）；
+            选题候选池、打分与授权仍走云端。Key 保存在本机 .env，不上传。
+          </p>
+        </>
+      )}
     </Card>
   );
 }

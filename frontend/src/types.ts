@@ -327,9 +327,11 @@ export interface PayStatusResp {
   card_key?: string;
 }
 
-// 出稿引擎(混合收费模式: cloud=云端代理 / self=自配 Key)
+// 出稿引擎(收费统一云端: cloud=云端代理 / self=自配 Key 仅开发模式)
 export interface LlmEngineInfo {
   mode: "cloud" | "self";
+  /** 发行版 true: 出稿强制云端，前端不显示自配 Key 入口 */
+  locked: boolean;
   provider: string;
   model: string;
   base_url: string;

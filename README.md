@@ -197,6 +197,9 @@ python main.py cloud-license heartbeat
 - 服务端 Ed25519 签名，客户端内嵌公钥验签；改缓存/指向假服务器都伪造不出；
 - 安装版默认 `LICENSE_ENFORCE=1` + `LLM_VIA_LICENSE_SERVER=1`：
   未激活/过期时生成、发布、扫码接入都会被拦，洗稿直接走云端代理；
+- **收费统一云端**：取消「自配 Key」，出稿一律走我们的云端 AI，
+  用户充值月卡（¥19.9）/季卡（¥49.9）/年卡（¥169）后用卡密直接出稿，不持上游 Key。
+  开发模式（`LICENSE_ENFORCE=0`）仍可自配 DeepSeek Key 调试；
 - 2.1.3 起 `publishers/dispatch.push_draft` 在真正建草稿前强制校验
   `/publish/authorize` 令牌；核心打分/洗稿模块用 Cython 编译为 `.pyd`；
 - 2.1.5 起安装版默认 `CLOUD_CANDIDATES=1`，候选池从云端取；云端不可用直接报错，

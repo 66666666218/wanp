@@ -554,7 +554,7 @@ export const cloudLicenseApi = {
     request<PayStatusResp>(`/cloud/pay/order/${orderNo}`),
 };
 
-// 出稿引擎(混合收费模式: 云端代理 / 自配 DeepSeek Key)
+// 出稿引擎(收费统一云端: 发行版只用云端代理, self 仅开发模式)
 export const llmApi = {
   engine: () => request<LlmEngineInfo>("/llm/engine"),
   setEngine: (mode: "cloud" | "self", api_key = "", base_url = "", model = "") =>
