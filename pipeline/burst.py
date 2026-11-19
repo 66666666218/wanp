@@ -357,6 +357,23 @@ def _quota_full(account_id: int) -> bool:
         return False
 
 
+def _paused(account_id: int) -> bool:
+    """每日配额为 0 = 该号已停铺（人工决定），加急通道也必须尊重。
+
+    ★ 2026-11-19：只用 `_quota_full` 挡不住 —— 配额 0 时它是 `0 >= 0` = True，
+      但 `generate()` 里那句判定带 `and not burst_over_quota`，而
+      `BURST_OVER_QUOTA=1`（默认）会把条件短路掉，于是停铺号照样被加急出稿
+      （实测号 9 在 2026-11-19 00:11 仍被出了 2 篇）。
+    停铺是「别碰这个号」的人工决定，和「今天名额用完了」不是一回事：
+    后者允许超额加急，前者不允许。只有 `force=True`（人工显式放行）可以突破。
+    """
+    acct = account_id if settings.per_account_progress else None
+    try:
+        return int(settings.quota_for(acct)) <= 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _daily_limit(level: str) -> int:
     """普通爆款 2 篇/天；强爆款额外 2 篇/天。"""
     base = max(0, int(settings.burst_daily_cap or 0))
@@ -388,6 +405,10 @@ def generate(sig: BurstSignal, account_id: int = 0, force: bool = False) -> str:
     can, why = _write_ok(acct)
     if not can:
         return f"该号只读({why}), 跳过加急"
+    if not force and _paused(acct):
+        return (f"号{acct}已停铺(每日配额为 0), 跳过加急；"
+                f"人工放行: python main.py burst --generate "
+                f"--id {sig.article_id} --force --account {acct}")
     key = _acct_key(acct, sig.article_id)
     with _lock:
         st = _load_state()

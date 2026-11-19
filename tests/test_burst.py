@@ -207,6 +207,31 @@ def test_generate_force_bypasses_daily_cap(tmp_path, monkeypatch):
     assert "手动放行" in msg
 
 
+def test_paused_account_skipped_even_with_over_quota(tmp_path, monkeypatch):
+    """配额 0 = 停铺，即使 BURST_OVER_QUOTA=1 也不许加急。
+
+    ★ 2026-11-19 回归：旧逻辑只有 `_quota_full(...) and not burst_over_quota`，
+      over_quota=True 时条件被短路，停铺号照样被出稿（实测号 9 在 00:11 出了 2 篇）。
+    """
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "burst_auto_gen", True)
+    monkeypatch.setattr(settings, "burst_daily_cap", 3)
+    monkeypatch.setattr(settings, "burst_over_quota", True)   # 关键：超额加急是开的
+    monkeypatch.setattr(settings, "per_account_progress", True)
+    monkeypatch.setattr(settings, "daily_quota_overrides", {9: 0})
+    monkeypatch.setattr(settings, "daily_quota", 2)
+    monkeypatch.setattr(burst, "_write_ok", lambda *a, **k: (True, ""))
+    burst.clear_state()
+    sig = burst.detect(_cd(read=1500))
+    assert sig is not None
+
+    msg = burst.generate(sig, account_id=9)
+    assert "已停铺" in msg
+    assert "--force" in msg
+    # 没有调用 runner，说明确实没出稿
+    assert burst._load_state()["generated"] == {}
+
+
 def test_order_targets_priority(monkeypatch):
     monkeypatch.setattr(settings, "burst_priority_accounts", [6, 5, 1])
     assert burst.order_targets([1, 2, 4, 5, 6]) == [6, 5, 1, 2, 4]
