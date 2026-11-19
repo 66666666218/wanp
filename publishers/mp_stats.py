@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import defaultdict
 from datetime import date, timedelta
@@ -24,10 +25,26 @@ from publishers.mp_session import (MP, MPAccount, _safe_json, fetch_root_token,
                                    session_from)
 
 STATS_URL = MP + "/misc/appmsganalysis"
+
+#: `article_source` 的真实语义 —— 取自微信后台自己的前端代码
+#: `statistics/mass_all/mass_all.2432f04b.js` 的 `broadcastTags`
+#: （该页发起 `?action=get_article_list&article_source=this.broadcastSelect`，
+#:  `broadcastSelect` 就是这张表的 value）。7 个合法值，**没有 3 / 8**。
+#:   {label:"全部",value:K}   # K=9999(daily_v2)/99999999(旧版)，不是 3 或 8
+#:   {label:"公众号消息",value:0} {label:"推荐",value:6} {label:"聊天",value:1}
+#:   {label:"朋友圈",value:2} {label:"公众号主页",value:4}
+#:   {label:"搜一搜",value:7} {label:"其它",value:5}
+#:
+#: ★ 2026-11-19 修正：旧表把 7 标成「公众号主页」、4/5 标成「搜一搜A/B」、还
+#:   臆造了 3/8 两个不存在的值，导致所有渠道结论都错。实测号 2：src7=24795
+#:   （景甜文 15241 靠搜一搜）、src6=2129（推荐）、src4=216（主页）；
+#:   号 15 那 1260 阅读也是 src7=搜一搜，不是推荐池。
 CHANNELS = {
-    0: "公众号消息", 1: "聊天", 2: "朋友圈", 3: "其它", 4: "搜一搜A",
-    5: "搜一搜B", 6: "推荐", 7: "公众号主页", 8: "其它",
+    0: "公众号消息", 1: "聊天", 2: "朋友圈", 4: "公众号主页",
+    5: "其它", 6: "推荐", 7: "搜一搜",
 }
+#: 只拉这 7 个真实值。旧代码 `range(0, 8)` 里 3 和 8 是空的，白打两次请求。
+CHANNEL_SOURCES = (0, 1, 2, 4, 5, 6, 7)
 
 
 def fetch_article_stats(acct: MPAccount, days: int = 30,
@@ -45,7 +62,7 @@ def fetch_article_stats(acct: MPAccount, days: int = 30,
         acct.token = token
     agg: dict[tuple, dict] = defaultdict(
         lambda: {"channels": defaultdict(int), "total": 0})
-    for src in range(0, 8):
+    for src in CHANNEL_SOURCES:
         offset = 0
         for _page in range(20):          # 防御性上限，避免接口异常时死循环
             try:
@@ -80,6 +97,31 @@ def fetch_article_stats(acct: MPAccount, days: int = 30,
         out.append(row)
     out.sort(key=lambda x: (-x["total"], x["ref_date"]))
     return out
+
+
+_FRIEND_RE = re.compile(r"total_friend_cnt\s*[:=]\s*['\"]?(\d+)")
+
+
+def fetch_friend_count(acct: MPAccount, s=None, token: str = "") -> int | None:
+    """拉本号当前粉丝数（后台首页 `total_friend_cnt`）。
+
+    粉丝量是"有没有推荐资格"的直接证据：0-2 粉的号无论标题怎么写都进不了
+    推荐池和搜一搜。写进快照后，复盘时才能把"阅读低"和"当时只有 1 个粉丝"
+    摆在一起看，避免再得出"换标题就能救"的错误结论。
+    失败返回 None（不写库，避免用 0 冒充真实数据）。
+    """
+    try:
+        if s is None:
+            s = session_from(acct)
+        tok = token or fetch_root_token(s) or acct.token
+        r = s.get(MP + "/cgi-bin/home",
+                  params={"t": "home/index", "lang": "zh_CN", "token": tok},
+                  timeout=20)
+        m = _FRIEND_RE.search(r.text or "")
+        return int(m.group(1)) if m else None
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 粉丝数拉取失败: {e}")
+        return None
 
 
 def channel_summary(rows: list[dict]) -> dict[int, int]:
@@ -125,11 +167,13 @@ def import_stats(days: int = 30) -> dict:
     for acct in mp_store.list_enabled():
         rows = fetch_article_stats(acct, days=days)
         articles += len(rows)
+        friends = fetch_friend_count(acct)
         for r in rows:
             if r.get("msg_id"):
                 snaps.append((snap_date, acct.id, int(r["msg_id"]), int(r["item_idx"]),
                               r["title"], r["ref_date"], int(r["total"]),
-                              json.dumps(r["channels"], ensure_ascii=False), time.time()))
+                              json.dumps(r["channels"], ensure_ascii=False),
+                              friends, time.time()))
         by_title = {}
         for t in db.list_tasks(5000, account_id=acct.id, status="drafted"):
             by_title[norm_title(t["new_title"] or "")] = t
@@ -156,7 +200,8 @@ def import_stats(days: int = 30) -> dict:
                 c.executemany(
                     "INSERT OR REPLACE INTO read_snapshots"
                     "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
-                    "total_reads,channels,ts) VALUES (?,?,?,?,?,?,?,?,?)", snaps)
+                    "total_reads,channels,total_friend_cnt,ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", snaps)
                 c.commit()
         except Exception as e:  # noqa: BLE001 - 快照失败不影响主流程
             _log(f"  ! 阅读快照写入失败: {e}")
@@ -180,26 +225,35 @@ def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:
     return import_stats(days=days)
 
 
-def save_snapshots(data: dict[int, list[dict]]) -> int:
-    """把一次采集结果写成当天快照（同一天重复写会覆盖）。"""
+def save_snapshots(data: dict[int, list[dict]],
+                   friends: dict[int, int] | None = None) -> int:
+    """把一次采集结果写成当天快照（同一天重复写会覆盖）。
+
+    `friends` 是可选的 {账号id: 粉丝数}，由调用方（`main.py stats`）顺带传入，
+    避免这里再为每个号多发一次 home 请求。
+    """
     from pipeline import memory
 
     snap_date = date.today().isoformat()
+    friends = friends or {}
     snaps = []
     for aid, rows in data.items():
+        fcnt = friends.get(int(aid))
         for r in rows:
             if not r.get("msg_id"):
                 continue
             snaps.append((snap_date, int(aid), int(r["msg_id"]), int(r["item_idx"]),
                           r["title"], r["ref_date"], int(r["total"]),
-                          json.dumps(r["channels"], ensure_ascii=False), time.time()))
+                          json.dumps(r["channels"], ensure_ascii=False), fcnt,
+                          time.time()))
     if snaps:
         try:
             with memory._conn() as c:
                 c.executemany(
                     "INSERT OR REPLACE INTO read_snapshots"
                     "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
-                    "total_reads,channels,ts) VALUES (?,?,?,?,?,?,?,?,?)", snaps)
+                    "total_reads,channels,total_friend_cnt,ts) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)", snaps)
                 c.commit()
         except Exception as e:  # noqa: BLE001
             _log(f"  ! 阅读快照写入失败: {e}")

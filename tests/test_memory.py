@@ -93,6 +93,31 @@ def test_own_outcomes_blend_into_score(tmp_path, monkeypatch):
     assert "own" in note, note
 
 
+def test_read_snapshots_gets_friend_column_on_legacy_db(tmp_path, monkeypatch):
+    """老库没有 total_friend_cnt 时要自动补列，否则新 INSERT 直接报错。"""
+    p = tmp_path / "memory.db"
+    c = sqlite3.connect(p)
+    c.execute("""CREATE TABLE read_snapshots(
+      snap_date TEXT NOT NULL, account_id INTEGER NOT NULL,
+      msg_id INTEGER NOT NULL, item_idx INTEGER NOT NULL,
+      title TEXT, ref_date TEXT, total_reads INTEGER, channels TEXT, ts REAL,
+      PRIMARY KEY(snap_date, account_id, msg_id, item_idx))""")
+    c.commit()
+    c.close()
+    monkeypatch.setattr(memory, "memory_path", lambda: p)
+    with memory._conn() as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(read_snapshots)")]
+        assert "total_friend_cnt" in cols
+        conn.execute(
+            "INSERT INTO read_snapshots"
+            "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
+            "total_reads,channels,total_friend_cnt,ts) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("2026-11-19", 1, 2247483682, 1, "七宗罪VS七美德测试", "", 1303, "{}", 3, 0.0))
+        conn.commit()
+        row = conn.execute("SELECT total_friend_cnt FROM read_snapshots").fetchone()
+        assert row[0] == 3
+
+
 def test_topic_key_strips_generic_words():
     assert memory.topic_key("身高差模拟器 附链接 【自取】") == "身高差模拟器"
     assert memory.topic_key("刺绣打字机直达链接入口") == "刺绣打字机"

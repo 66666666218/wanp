@@ -51,3 +51,39 @@ def test_channel_summary():
     rows = [{"channels": {0: 10, 7: 90}}, {"channels": {7: 5, 6: 2}}]
     s = mp_stats.channel_summary(rows)
     assert s[7] == 95 and s[0] == 10 and s[6] == 2
+
+
+class HomeResp:
+    status_code = 200
+    text = "var data = {total_friend_cnt:'148', other:1};"
+
+
+class HomeSession:
+    def __init__(self):
+        self.called = False
+
+    def get(self, url, params=None, timeout=None, **kw):
+        self.called = True
+        return HomeResp()
+
+
+def test_fetch_friend_count(monkeypatch):
+    hs = HomeSession()
+    monkeypatch.setattr(mp_stats, "session_from", lambda a: hs)
+    monkeypatch.setattr(mp_stats, "fetch_root_token", lambda s: "tok")
+    n = mp_stats.fetch_friend_count(MPAccount(token="t", bizuin="1"))
+    assert n == 148
+    assert hs.called
+
+
+def test_fetch_friend_count_returns_none_on_miss(monkeypatch):
+    class NoCnt:
+        status_code = 200
+        text = "<html>请重新登录</html>"
+
+        def get(self, url, params=None, timeout=None, **kw):
+            return self
+
+    monkeypatch.setattr(mp_stats, "session_from", lambda a: NoCnt())
+    monkeypatch.setattr(mp_stats, "fetch_root_token", lambda s: "tok")
+    assert mp_stats.fetch_friend_count(MPAccount(token="t", bizuin="1")) is None

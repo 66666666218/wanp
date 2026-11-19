@@ -27,9 +27,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pipeline import titlecraft  # noqa: E402
 
+#: 渠道映射与 `publishers/mp_stats.py` 保持同一份权威来源（微信后台前端
+#: `mass_all.2432f04b.js` 的 `broadcastTags`）。7 个合法值，没有 3 / 8。
+#: ★ 2026-11-19 修正：旧表把 7 当「公众号主页」、4/5 当「搜一搜A/B」、还臆造 3/8，
+#:   导致「主页占 90% 流量」的错误结论。实测号 2：src7(搜一搜)=24795 是绝对主力。
 CHANNELS = {
-    0: "公众号消息", 1: "聊天", 2: "朋友圈", 3: "其它", 4: "搜一搜A",
-    5: "搜一搜B", 6: "推荐", 7: "公众号主页", 8: "其它",
+    0: "公众号消息", 1: "聊天", 2: "朋友圈", 4: "公众号主页",
+    5: "其它", 6: "推荐", 7: "搜一搜",
 }
 ENTRY = titlecraft.ENTRY_RE
 BRACKET = titlecraft.BRACKET_RE
@@ -332,7 +336,8 @@ def render_md(arts: list[dict], peers: list[dict], tasks: list[dict],
         lines.append("")
 
     lines += ["## 七、结论（引擎已落地）", "",
-              "1. **标题必须保留资源名 + 动作词**：主页列表占流量约 90%，认不出资源就没人点。"
+              "1. **标题必须保留资源名 + 动作词**：公域流量（搜一搜 + 推荐）占绝大多数，"
+              "认不出资源就没法被搜到、也没人点。"
               "`pipeline/titlecraft.py` 会在出稿后做确定性修补，并把本号规律注入 prompt。",
               "2. **同资源名不算撞车**：对标/跨平台撞车检查先剔除资源名再比，"
               "避免系统逼模型改掉最有搜索价值的词。",

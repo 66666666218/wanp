@@ -155,12 +155,18 @@ def _conn() -> sqlite3.Connection:
       snap_date TEXT NOT NULL, account_id INTEGER NOT NULL,
       msg_id INTEGER NOT NULL, item_idx INTEGER NOT NULL,
       title TEXT, ref_date TEXT, total_reads INTEGER,
-      channels TEXT, ts REAL,
+      channels TEXT, total_friend_cnt INTEGER, ts REAL,
       PRIMARY KEY(snap_date, account_id, msg_id, item_idx));
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(outcomes)")]
     if "res_key" not in cols:
         c.execute("ALTER TABLE outcomes ADD COLUMN res_key TEXT")
+        c.commit()
+    # 老库补 total_friend_cnt：粉丝量决定"这个号到底有没有推荐资格"，
+    # 必须和阅读数同一个快照里，否则事后无法判断某篇的阅读是在几粉时拿到的。
+    snap_cols = [r[1] for r in c.execute("PRAGMA table_info(read_snapshots)")]
+    if "total_friend_cnt" not in snap_cols:
+        c.execute("ALTER TABLE read_snapshots ADD COLUMN total_friend_cnt INTEGER")
         c.commit()
     return c
 

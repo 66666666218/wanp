@@ -503,13 +503,18 @@ def cmd_stats(a: argparse.Namespace) -> int:
             print("  还没有足够的每日快照（每天导入一次后才会出现趋势）")
         return 0
     data: dict[int, list[dict]] = {}
+    friends: dict[int, int] = {}
     for aid, acct in accts.items():
         rows = mp_stats.fetch_article_stats(acct, days=a.days)
         data[aid] = rows
+        fcnt = mp_stats.fetch_friend_count(acct)
+        if fcnt is not None:
+            friends[aid] = fcnt
         total = sum(r["total"] for r in rows)
         ch = {mp_stats.CHANNELS.get(k, k): v
               for k, v in mp_stats.channel_summary(rows).items()}
-        print(f"\n== {acct.label}（{aid}）· 近 {a.days} 天 {len(rows)} 篇 / 阅读 {total} ==")
+        fans = f" · 粉丝 {fcnt}" if fcnt is not None else ""
+        print(f"\n== {acct.label}（{aid}）· 近 {a.days} 天 {len(rows)} 篇 / 阅读 {total}{fans} ==")
         print("  渠道:", " · ".join(f"{k} {v}" for k, v in ch.items()) or "无数据")
         for r in rows[:a.top]:
             parts = " ".join(f"{mp_stats.CHANNELS.get(k, k)}:{v}"
@@ -518,7 +523,7 @@ def cmd_stats(a: argparse.Namespace) -> int:
             print(f"          {parts}")
 
     if data:
-        mp_stats.save_snapshots(data)   # 每天落一份快照，才有"每日新增"趋势
+        mp_stats.save_snapshots(data, friends)   # 每天落一份快照，才有"每日新增"趋势
 
     if a.analyze:
         print("\n== 类目表现（按账号） ==")
