@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from config.settings import settings
@@ -629,6 +630,335 @@ def _resolve_cover(*, art, cookie_acct, can_local_img, cd, no, tcore, is_resourc
     return cover
 
 
+def _draft_route(account_id: int) -> tuple[bool, object]:
+    """这个号走哪条投放路线 —— 决定本地图能不能直接落地。
+
+    cookie 路线也能传本地图（新接口 /cgi-bin/uploadimg2cdn），只是要多一步
+    "先上传拿 CDN URL"；官方路线可直接用本地路径。返回 (can_local_img, cookie_acct)。
+    ★ 纯读：route_of / mp_store.get 都只查库，不改状态。
+    """
+    can_local_img = draft_sink.route_of(account_id) != "cookie"
+    cookie_acct = None
+    if not can_local_img:
+        from publishers import mp_store
+
+        cookie_acct = mp_store.get(int(account_id))
+    return can_local_img, cookie_acct
+
+
+def _ensure_body_images(*, out, cd, no: int, vimages: list[str],
+                        min_images: int, cookie_acct) -> tuple[list[str], object, int, str]:
+    """保证正文有图: 原文图 → 借图 → 速览卡。返回 (vimages, out, added, warn)。
+
+    ★ 速览卡的 key 必须带版本号: 三版共用同一个文件名会互相覆盖，
+      实测 0 图选题出多版时 v1 的 HTML 最终显示的是 v3 的卡。
+    ★ 目标数不能超过手上真有的图数, 否则会报"低于目标 N 张"的假告警。
+      重写重试(attempt=1)时 vimages 已经是上一轮生成的卡, 不夹这一下就会
+      拿配置值去比, 日志里凭空多一条警告。
+    """
+    want_n = min_images or settings.min_images
+    if not vimages and cookie_acct and settings.body_image_borrow:
+        # 原文 0 图：先从同资源/同类高阅读文章借图（下载→去水印→上传 CDN）
+        from pipeline import image_pick
+
+        borrowed = image_pick.borrow_body_images(
+            cookie_acct, cd, limit=settings.body_image_borrow_limit)
+        if borrowed:
+            vimages = borrowed
+            _log(f"  · v{no} 原文无图 → 借到 {len(borrowed)} 张正文图(已去水印)")
+    if not vimages:
+        cards = _fallback_cards(out, f"{cd.article_id}_{cd.origin or 'src'}_v{no}")
+        if cards and cookie_acct:
+            # cookie 路线：先把本地卡传到微信 CDN（uploadimg2cdn），
+            # 拿到的外链和原文 CDN 图一样能直接进正文。
+            uploaded = []
+            for cp in cards:
+                try:
+                    data = Path(cp).read_bytes()
+                except Exception:  # noqa: BLE001
+                    continue
+                r = mp_draft.upload_cdn_image(cookie_acct, data, Path(cp).name)
+                if r.ok:
+                    uploaded.append(r.media_id)
+            if uploaded:
+                vimages = uploaded
+                _log(f"  · v{no} 原文无图 → 已生成并上传 {len(uploaded)} 张速览卡")
+            else:
+                _log(f"  · v{no} 速览卡上传失败 → 本篇无正文图")
+        elif cards:
+            vimages = cards
+            _log(f"  · v{no} 原文无图 → 已生成 {len(cards)} 张内容速览卡")
+    if vimages:
+        want_n = min(want_n, len(vimages))
+    out, added, warn = ensure_images(out, vimages, want_n)
+    return vimages, out, added, warn
+
+
+def _apply_title_craft(*, out, cd, account_id: int, tprof, no: int,
+                       slot: int) -> None:
+    """标题校准 + 正文资源称呼统一。就地改 out。
+
+    ★ 提示词约束是"软"的，模型经常把资源名/动作词写丢，这里做确定性修补；
+      slot 随重试递增，避免两版标题一样。
+    """
+    fixed_title, t_issues = titlecraft.apply(
+        out.title, cd.title, account_id, tprof, slot=slot, require_entry=True)
+    if t_issues:
+        _log(f"  · v{no} 标题校准({'; '.join(t_issues)}) → 「{fixed_title}」")
+        out.title = fixed_title
+
+
+def _write_variant(*, out, vimages: list[str], vtheme: str, cd: Candidate,
+                   no: int) -> tuple[Path, str, str]:
+    """排版 + 落盘。返回 (输出目录, slug, html)。
+
+    ★ 封面不在这里算：它需要原文/账号路线等上下文，由调用方随后解析并按 Task 落库，
+      投放时直接复用，不再从 HTML 首图猜（否则会配错图）。
+    """
+    md = formatter.to_markdown(out, vimages)
+    html = formatter.to_html(out, vimages, vtheme)
+    prev = formatter.preview_html(out, vimages, vtheme)
+
+    slug = f"v{no}_{cd.article_id}_{int(time.time())}"
+    d = _outputs() / _safe_name(out.title)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{slug}.md").write_text(md, encoding="utf-8")
+    (d / f"{slug}.html").write_text(html, encoding="utf-8")
+    (d / f"{slug}_preview.html").write_text(prev, encoding="utf-8")
+    return d, slug, html
+
+
+@dataclass
+class _RunCtx:
+    """一次出稿（跨多版、跨重试）共享的不可变上下文 + 少量可变状态。
+
+    ★ 纯数据容器：抽出来是为了让"洗稿重试"和"质检报告"两段不必各自拖着
+      十几个参数；不引入任何新的控制流。
+    """
+    cd: Candidate
+    sw: object                      # link_swap.swap 的结果（含 placeholders）
+    art: Article
+    mine_list: list[str]
+    account_id: int
+    mode: str
+    min_images: int
+    bench_note: str
+    ref_note: str
+    base_extra: str
+    no_source: bool
+    basis_ok: bool
+    is_resource: bool
+    tcore: str
+    tprof: object
+    refprof: object
+    bprof: object
+    cookie_acct: object
+    # ↓ 可变状态：首版/重试之间要保留（正文图、骨架压缩 token 余额）
+    vimages: list[str] = field(default_factory=list)
+    pre_left: int = 0
+
+
+@dataclass
+class _RewriteResult:
+    out: object
+    orig: object
+    flavor: object
+    dup_hit: object
+    title_ban: str | None
+    draft_text: str
+    added: int
+    warn: str
+
+
+def _rewrite_with_retry(ctx: _RunCtx, *, vstyle: str, temp, i: int,
+                        first_out) -> _RewriteResult:
+    """洗稿 + 闸门, 不过关自动重写一次。返回最后一次的产出与质检结果。
+
+    ★ 闸门顺序不能改: 标题校准 → 成稿标题红线 → 跨平台/对标撞车 → 配图 →
+      链接归一 → 原创度 → AI 味 → 历史去重。每一步都依赖前一步的产物。
+    ★ 重试只针对"真的不合格"，attempt==1 时无条件 break —— 否则模型怎么改都
+      不过关时会无限循环烧 token。
+    """
+    cd, sw, art = ctx.cd, ctx.sw, ctx.art
+    vimages = ctx.vimages
+    out, orig, added, warn = None, None, 0, ""
+    title_ban: str | None = None
+    dup_hit = None
+    draft_text = ""
+    for attempt in range(2):
+        extra = ctx.base_extra
+        if attempt == 1:
+            extra = (extra + " " if extra else "") + (
+                "【重要】上一版不过关, 必须彻底重来: "
+                "换一套完全不同的句式、段落组织与切入角度; "
+                "不允许出现任何与原文连续 10 字以上相同的句子; "
+                "也不许和自己以往发过的稿子用同一套说法与举例顺序; "
+                "标题必须完全另起, 不得沿用原文或任何同类文章的标题写法与句式; "
+                "标题里不要出现页数、电子书、资料包、PDF搬运等会被判为文档搬运的词。"
+            )
+        if attempt == 0 and first_out:
+            out = first_out[i - 1]
+            if isinstance(out, Exception):
+                raise out
+        else:
+            out = rewrite(
+                title=cd.title, content=sw.text, placeholders=sw.placeholders,
+                image_count=len(art.images), mode=ctx.mode, style=vstyle,
+                extra_instruction=extra,
+                temperature=None if temp is None else round(temp + 0.15 * attempt, 2),
+                min_images=ctx.min_images,
+                bench_note=ctx.bench_note,
+                origin=cd.origin,
+                no_source=ctx.no_source,
+                ref_note=ctx.ref_note,
+            )
+        if ctx.pre_left:
+            # 骨架压缩的 token 记到第一个成功的版本上, 不能凭空消失
+            out.tokens += ctx.pre_left
+            ctx.pre_left = 0
+        _restore(out, sw.placeholders)
+        # ★ 标题校准：模型经常把资源名/动作词写丢。提示词约束是"软"的，
+        #   这里做一道确定性修补；重试时换一个后缀，避免两版标题一样。
+        if ctx.is_resource:
+            _apply_title_craft(out=out, cd=cd, account_id=ctx.account_id,
+                               tprof=ctx.tprof, no=i, slot=(i - 1) + attempt)
+            nname = _fix_body_names(out, ctx.tcore)
+            if nname:
+                _log(f"  · v{i} 正文资源称呼统一为「{ctx.tcore}」({nname} 处)")
+        # ★ 源标题放行不等于成稿标题放行: 模型会把原文里的"388页"写进新标题,
+        #   于是选题阶段没命中"文档搬运", 成稿却已经是搬运类标题。
+        #   必须在出稿前用同一套红词再扫一遍新标题。
+        title_ban = filters.blocked_reason(out.title)
+        # 与跨平台参考标题撞车 —— 模型刚看过抖音/B站/微博的示例标题,
+        # 很容易顺手沿用其中一段; 与对标号撞车同理, 必须回检。
+        # ignore=tcore: 资源名是真相，不是撞车。不剔除的话，系统会逼模型
+        # 把「演唱会座位模拟器」改掉，等于主动放弃搜索入口。
+        ref_seg, ref_n = reference.title_clash(out.title, ctx.refprof,
+                                               ignore=ctx.tcore)
+        # 原文 0 图(抖音等外站源): 用稿件自己的小节生成一张速览卡垫底,
+        # 否则正文全程无图。必须在 ensure_images 之前塞进 vimages。
+        vimages, out, added, warn = _ensure_body_images(
+            out=out, cd=cd, no=i, vimages=vimages,
+            min_images=ctx.min_images, cookie_acct=ctx.cookie_acct)
+        # 出稿前最后一道: 任何不是我们的网盘链接就地换成我们的
+        fixed, remain = _enforce_links(out, ctx.mine_list)
+        if fixed:
+            _log(f"  · v{i} 强制归一 {fixed} 处非我方网盘链接 → 全部换成我方链接")
+        # 盘名校正/重复链接清理：必须在换链之后做（按真实域名写盘名）
+        nlabel = _normalize_links(out)
+        if nlabel:
+            _log(f"  · v{i} 修正 {nlabel} 处盘名标签/重复链接")
+        if remain:
+            raise RuntimeError(
+                f"正文里仍有 {len(remain)} 个不是你的网盘链接({remain[0][:60]}), "
+                f"且我方没有可用链接 —— 发出去等于替别人引流, 已拒绝出稿"
+            )
+
+        draft_text = _draft_plain(out)
+        orig = originality.check(draft_text, art.text)
+        # ★ 基准不可信时不能给 safe: redian 摘要是 200 字, 成稿 1000 字,
+        #   12-gram 照搬率的分子天然很小。这不是"原创度高", 是"没得比"。
+        #   降级为 review 后, scheduler.auto_pick_best 不会自动投放它。
+        if not ctx.basis_ok and orig.level == "safe":
+            orig.level = "review"
+            _log(f"  · v{i} 原创度基准不可信({art.source}, {art.word_count} 字), "
+                 f"不足以判 safe → 降级为 review(需人工确认)")
+        flavor = aiflavor.check(draft_text)
+        # 与自己全部历史稿比对 —— 撞车就重写一次, 不是只提示
+        # 注: cross_account 由 CROSS_ACCOUNT_DEDUP 控制(默认跨账号也比,
+        #     自己抄自己哪怕发在不同号, 平台照样能关联到同一主体)
+        dup_hit = dedup.find(draft_text, out.title,
+                             exclude_article_id=cd.article_id, account_id=ctx.account_id,
+                             cross_account=settings.cross_account_dedup)
+        # 与对标号标题撞车 —— dedup 只比"自己发过的", 比不到"别人发过的",
+        # 这个盲区只能在这里补: 模型刚看过对标标题, 很容易顺手写成一样的
+        clash_seg, clash_n = benchmark.title_clash(out.title, ctx.bprof,
+                                                   ignore=ctx.tcore)
+        if ((orig.level != "risk" and dup_hit is None
+             and clash_n < benchmark.CLASH_CHARS
+             and ref_n < reference.CLASH_CHARS and not title_ban)
+                or attempt == 1):
+            if clash_n >= benchmark.CLASH_CHARS:
+                _log(f"  ! v{i} 标题仍与对标号有 {clash_n} 字重合({clash_seg}), "
+                     f"已到重试上限, 出稿后建议人工改标题")
+            if ref_n >= reference.CLASH_CHARS:
+                _log(f"  ! v{i} 标题仍与跨平台参考有 {ref_n} 字重合({ref_seg}), "
+                     f"已到重试上限, 出稿后建议人工改标题")
+            break
+        why: list[str] = []
+        if orig.level == "risk":
+            why.append(f"原创度 {orig.score} 分(疑似照搬)")
+        if title_ban:
+            why.append(f"成稿标题命中内容红线({title_ban})")
+        if ref_n >= reference.CLASH_CHARS:
+            why.append(f"标题与跨平台参考重合 {ref_n} 字「{ref_seg}」")
+        if dup_hit is not None:
+            why.append(dup_hit.note())
+        if clash_n >= benchmark.CLASH_CHARS:
+            why.append(f"标题与对标号重合 {clash_n} 字「{clash_seg}」")
+        _log(f"  ! v{i} {' / '.join(why)}, 自动重写一次")
+
+    ctx.vimages = vimages
+    return _RewriteResult(out=out, orig=orig, flavor=flavor, dup_hit=dup_hit,
+                          title_ban=title_ban, draft_text=draft_text,
+                          added=added, warn=warn)
+
+
+def _draft_plain(out) -> str:
+    """成稿正文的纯文本拼接（章节正文 + 条目）。质检全部基于它。"""
+    return " ".join([s.text for s in out.sections]
+                    + [x for s in out.sections for x in s.items])
+
+
+def _polish_and_report(ctx: _RunCtx, *, out, draft_text: str, flavor, comp,
+                       orig, t: Task, no: int) -> tuple[str, object, object]:
+    """定点修复 AI 味/合规词 + 打印质检报告 + 事实核对。返回 (draft_text, flavor, comp)。
+
+    ★ 整篇重写会把写好的段落改坏, 所以只把命中的那几句交给模型改,
+      一次调用同时修两类问题。
+    ★ 事实核对只对 mp 全文做: redian 摘要/外站素材卡本身就是残缺的,
+      拿它当基准会把"原文没写到的正常信息"误报成编造。
+    """
+    # 3.5) 定点修复(AI味 + 合规极限词)
+    fix: list = []
+    if flavor.level != "clean" and flavor.hard_count:
+        fix += aiflavor.locate(draft_text, limit=8)
+    if not comp.ok:
+        fix += compliance.locate(draft_text, limit=8)
+    seen_fix: set[str] = set()
+    fix = [s for s in fix if not (s.sentence in seen_fix or seen_fix.add(s.sentence))]
+    if fix:
+        mapping, tk = deai_polish(fix)
+        applied = _apply_polish(out, mapping)
+        if applied:
+            out.tokens += tk
+            draft_text = _draft_plain(out)
+            flavor = aiflavor.check(draft_text)
+            comp = compliance.check(draft_text)
+            _log(f"  · v{no} 定点修复 {applied}/{len(fix)} 句 → "
+                 f"{aiflavor.report(flavor)} | {compliance.report(comp)}")
+
+    _log(f"  · v{no} {originality.report(orig)} | {aiflavor.report(flavor)} | "
+         f"{compliance.report(comp)}")
+    # 3.6) 事实核对: 成稿里的规格/书名/提取码, 原文里到底有没有。
+    #      只告警不自动改 —— 要人判断是"原文没写全"还是"模型编的"。
+    if ctx.art.source == "mp" and not ctx.no_source:
+        fc = facts.check(draft_text, (ctx.art.text or "") + "\n" + (ctx.cd.title or ""))
+        if fc.checked:
+            t.facts = ",".join(fc.unknown)
+            t.facts_missing = ",".join(fc.missing)
+        if fc.unknown or fc.missing:
+            _log(f"  ! v{no} {facts.report(fc)} —— 投草稿前请人工确认")
+    if flavor.level == "heavy":
+        _log(f"  ! v{no} AI 味偏重, 建议人工润色后再发")
+    qn = quality.check(out)
+    if qn:
+        _log(f"  ! v{no} 结构提示: {quality.report(qn)}")
+    if not comp.ok:
+        _log(f"  ! v{no} 合规提醒(发布前必须处理): {compliance.report(comp)}")
+    return draft_text, flavor, comp
+
+
 def process(
     cd: Candidate,
     variants: int = 1,
@@ -709,13 +1039,17 @@ def process(
             ref_note=ref_note)
 
     # ★ 本地图能不能落地, 取决于这个号走哪条投放路线。
-    #   2026-10-26 起 cookie 路线也能传本地图了（新接口 /cgi-bin/uploadimg2cdn），
-    #   只是要多一步"先上传拿 CDN URL"；官方路线仍可直接用本地路径。
-    can_local_img = draft_sink.route_of(account_id) != "cookie"
-    cookie_acct = None
-    if not can_local_img:
-        from publishers import mp_store
-        cookie_acct = mp_store.get(int(account_id))
+    can_local_img, cookie_acct = _draft_route(account_id)
+    # 跨版本共享的上下文；vimages / pre_left 在版本之间是有状态的（按版错图、
+    # 骨架 token 只记一次），所以放在同一个容器里逐版传递。
+    run = _RunCtx(
+        cd=cd, sw=sw, art=art, mine_list=mine_list, account_id=account_id,
+        mode=mode, min_images=min_images, bench_note=bench_note,
+        ref_note=ref_note, base_extra=base_extra, no_source=no_source,
+        basis_ok=basis_ok, is_resource=is_resource, tcore=tcore, tprof=tprof,
+        refprof=refprof, bprof=bprof, cookie_acct=cookie_acct,
+        pre_left=pre_left,
+    )
 
     tasks: list[Task] = []
     for i, (vstyle, temp) in enumerate(plan, 1):
@@ -730,217 +1064,22 @@ def process(
                  src_kind=art.source or "")
         db.upsert_task(t)
         try:
-            # 3) 洗稿(原创度不达标自动重写一次)
-            out, orig, added, warn = None, None, 0, ""
-            title_ban: str | None = None
-            for attempt in range(2):
-                extra = base_extra
-                if attempt == 1:
-                    extra = (extra + " " if extra else "") + (
-                        "【重要】上一版不过关, 必须彻底重来: "
-                        "换一套完全不同的句式、段落组织与切入角度; "
-                        "不允许出现任何与原文连续 10 字以上相同的句子; "
-                        "也不许和自己以往发过的稿子用同一套说法与举例顺序; "
-                        "标题必须完全另起, 不得沿用原文或任何同类文章的标题写法与句式; "
-                        "标题里不要出现页数、电子书、资料包、PDF搬运等会被判为文档搬运的词。"
-                    )
-                if attempt == 0 and first:
-                    out = first[i - 1]
-                    if isinstance(out, Exception):
-                        raise out
-                else:
-                    out = rewrite(
-                        title=cd.title, content=sw.text, placeholders=sw.placeholders,
-                        image_count=len(art.images), mode=mode, style=vstyle,
-                        extra_instruction=extra,
-                        temperature=None if temp is None else round(temp + 0.15 * attempt, 2),
-                        min_images=min_images,
-                        bench_note=bench_note,
-                        origin=cd.origin,
-                        no_source=no_source,
-                        ref_note=ref_note,
-                    )
-                if pre_left:
-                    # 骨架压缩的 token 记到第一个成功的版本上, 不能凭空消失
-                    out.tokens += pre_left
-                    pre_left = 0
-                _restore(out, sw.placeholders)
-                # ★ 标题校准：模型经常把资源名/动作词写丢。提示词约束是"软"的，
-                #   这里做一道确定性修补；重试时换一个后缀，避免两版标题一样。
-                if is_resource:
-                    fixed_title, t_issues = titlecraft.apply(
-                        out.title, cd.title, account_id, tprof,
-                        slot=(i - 1) + attempt, require_entry=True)
-                    if t_issues:
-                        _log(f"  · v{no} 标题校准({'; '.join(t_issues)}) → "
-                             f"「{fixed_title}」")
-                        out.title = fixed_title
-                    nname = _fix_body_names(out, tcore)
-                    if nname:
-                        _log(f"  · v{no} 正文资源称呼统一为「{tcore}」({nname} 处)")
-                # ★ 源标题放行不等于成稿标题放行: 模型会把原文里的"388页"写进新标题,
-                #   于是选题阶段没命中"文档搬运", 成稿却已经是搬运类标题。
-                #   必须在出稿前用同一套红词再扫一遍新标题。
-                title_ban = filters.blocked_reason(out.title)
-                # 与跨平台参考标题撞车 —— 模型刚看过抖音/B站/微博的示例标题,
-                # 很容易顺手沿用其中一段; 与对标号撞车同理, 必须回检。
-                # ignore=tcore: 资源名是真相，不是撞车。不剔除的话，系统会逼模型
-                # 把「演唱会座位模拟器」改掉，等于主动放弃搜索入口。
-                ref_seg, ref_n = reference.title_clash(out.title, refprof,
-                                                       ignore=tcore)
-                # 原文 0 图(抖音等外站源): 用稿件自己的小节生成一张速览卡垫底,
-                # 否则正文全程无图。必须在 ensure_images 之前塞进 vimages。
-                want_n = min_images or settings.min_images
-                if not vimages and cookie_acct and settings.body_image_borrow:
-                    # 原文 0 图：先从同资源/同类高阅读文章借图（下载→去水印→上传 CDN）
-                    from pipeline import image_pick
-                    borrowed = image_pick.borrow_body_images(
-                        cookie_acct, cd, limit=settings.body_image_borrow_limit)
-                    if borrowed:
-                        vimages = borrowed
-                        _log(f"  · v{no} 原文无图 → 借到 {len(borrowed)} 张正文图(已去水印)")
-                if not vimages:
-                    # ★ key 必须带版本号: 速览卡是从**这一版**的小节生成的,
-                    #   三版共用同一个文件名会互相覆盖, v1 的 HTML 最终显示的是
-                    #   v3 的卡(实测 0 图选题出多版时出现)。
-                    cards = _fallback_cards(
-                        out, f"{cd.article_id}_{cd.origin or 'src'}_v{no}")
-                    if cards and cookie_acct:
-                        # cookie 路线：先把本地卡传到微信 CDN（uploadimg2cdn），
-                        # 拿到的外链和原文 CDN 图一样能直接进正文。
-                        uploaded = []
-                        for cp in cards:
-                            try:
-                                data = Path(cp).read_bytes()
-                            except Exception:  # noqa: BLE001
-                                continue
-                            r = mp_draft.upload_cdn_image(cookie_acct, data, Path(cp).name)
-                            if r.ok:
-                                uploaded.append(r.media_id)
-                        if uploaded:
-                            vimages = uploaded
-                            _log(f"  · v{no} 原文无图 → 已生成并上传 {len(uploaded)} 张速览卡")
-                        else:
-                            _log(f"  · v{no} 速览卡上传失败 → 本篇无正文图")
-                    elif cards:
-                        vimages = cards
-                        _log(f"  · v{no} 原文无图 → 已生成 {len(cards)} 张内容速览卡")
-                # ★ 目标数不能超过手上真有的图数, 否则会报"低于目标 N 张"的假告警。
-                #   重写重试(attempt=1)时 vimages 已经是上一轮生成的卡, 不夹这一下就会
-                #   拿配置值(2)去比, 日志里凭空多一条警告。
-                if vimages:
-                    want_n = min(want_n, len(vimages))
-                out, added, warn = ensure_images(out, vimages, want_n)
-                # 出稿前最后一道: 任何不是我们的网盘链接就地换成我们的
-                fixed, remain = _enforce_links(out, mine_list)
-                if fixed:
-                    _log(f"  · v{no} 强制归一 {fixed} 处非我方网盘链接 → 全部换成我方链接")
-                # 盘名校正/重复链接清理：必须在换链之后做（按真实域名写盘名）
-                nlabel = _normalize_links(out)
-                if nlabel:
-                    _log(f"  · v{no} 修正 {nlabel} 处盘名标签/重复链接")
-                if remain:
-                    raise RuntimeError(
-                        f"正文里仍有 {len(remain)} 个不是你的网盘链接({remain[0][:60]}), "
-                        f"且我方没有可用链接 —— 发出去等于替别人引流, 已拒绝出稿"
-                    )
-
-                draft_text = " ".join(
-                    [s.text for s in out.sections] + [i for s in out.sections for i in s.items]
-                )
-                orig = originality.check(draft_text, art.text)
-                # ★ 基准不可信时不能给 safe: redian 摘要是 200 字, 成稿 1000 字,
-                #   12-gram 照搬率的分子天然很小。这不是"原创度高", 是"没得比"。
-                #   降级为 review 后, scheduler.auto_pick_best 不会自动投放它。
-                if not basis_ok and orig.level == "safe":
-                    orig.level = "review"
-                    _log(f"  · v{no} 原创度基准不可信({art.source}, {art.word_count} 字), "
-                         f"不足以判 safe → 降级为 review(需人工确认)")
-                flavor = aiflavor.check(draft_text)
-                # 与自己全部历史稿比对 —— 撞车就重写一次, 不是只提示
-                # 注: cross_account 由 CROSS_ACCOUNT_DEDUP 控制(默认跨账号也比,
-                #     自己抄自己哪怕发在不同号, 平台照样能关联到同一主体)
-                dup_hit = dedup.find(draft_text, out.title,
-                                     exclude_article_id=cd.article_id, account_id=account_id,
-                                     cross_account=settings.cross_account_dedup)
-                # 与对标号标题撞车 —— dedup 只比"自己发过的", 比不到"别人发过的",
-                # 这个盲区只能在这里补: 模型刚看过对标标题, 很容易顺手写成一样的
-                clash_seg, clash_n = benchmark.title_clash(out.title, bprof,
-                                                          ignore=tcore)
-                if ((orig.level != "risk" and dup_hit is None
-                     and clash_n < benchmark.CLASH_CHARS
-                     and ref_n < reference.CLASH_CHARS and not title_ban)
-                        or attempt == 1):
-                    if clash_n >= benchmark.CLASH_CHARS:
-                        _log(f"  ! v{no} 标题仍与对标号有 {clash_n} 字重合({clash_seg}), "
-                             f"已到重试上限, 出稿后建议人工改标题")
-                    if ref_n >= reference.CLASH_CHARS:
-                        _log(f"  ! v{no} 标题仍与跨平台参考有 {ref_n} 字重合({ref_seg}), "
-                             f"已到重试上限, 出稿后建议人工改标题")
-                    break
-                why: list[str] = []
-                if orig.level == "risk":
-                    why.append(f"原创度 {orig.score} 分(疑似照搬)")
-                if title_ban:
-                    why.append(f"成稿标题命中内容红线({title_ban})")
-                if ref_n >= reference.CLASH_CHARS:
-                    why.append(f"标题与跨平台参考重合 {ref_n} 字「{ref_seg}」")
-                if dup_hit is not None:
-                    why.append(dup_hit.note())
-                if clash_n >= benchmark.CLASH_CHARS:
-                    why.append(f"标题与对标号重合 {clash_n} 字「{clash_seg}」")
-                _log(f"  ! v{no} {' / '.join(why)}, 自动重写一次")
-
+            # 3) 洗稿 + 闸门(不过关自动重写一次)
+            r = _rewrite_with_retry(run, vstyle=vstyle, temp=temp, i=no,
+                                    first_out=first)
             # 重试一次后新标题仍踩内容红线 → 这一版直接判失败, 不落盘也不投放。
             # 宁可少一版, 也不要把"文档搬运"标题送进草稿箱。
-            if title_ban:
+            if r.title_ban:
                 raise RuntimeError(
-                    f"成稿标题仍命中内容红线: {title_ban} —— 已拒绝出稿, 请换标题重跑")
-
-            comp = compliance.check(draft_text)
-
-            # 3.5) 定点修复(AI味 + 合规极限词): 整篇重写会把写好的段落改坏,
-            #      只把命中的那几句交给模型改, 一次调用同时修两类问题。
-            fix: list = []
-            if flavor.level != "clean" and flavor.hard_count:
-                fix += aiflavor.locate(draft_text, limit=8)
-            if not comp.ok:
-                fix += compliance.locate(draft_text, limit=8)
-            seen_fix: set[str] = set()
-            fix = [s for s in fix if not (s.sentence in seen_fix or seen_fix.add(s.sentence))]
-            if fix:
-                mapping, tk = deai_polish(fix)
-                applied = _apply_polish(out, mapping)
-                if applied:
-                    out.tokens += tk
-                    draft_text = " ".join(
-                        [s.text for s in out.sections] + [i for s in out.sections for i in s.items]
-                    )
-                    flavor = aiflavor.check(draft_text)
-                    comp = compliance.check(draft_text)
-                    _log(f"  · v{no} 定点修复 {applied}/{len(fix)} 句 → "
-                         f"{aiflavor.report(flavor)} | {compliance.report(comp)}")
-
-            _log(f"  · v{no} {originality.report(orig)} | {aiflavor.report(flavor)} | "
-                 f"{compliance.report(comp)}")
-            # 3.6) 事实核对: 成稿里的规格/书名/提取码, 原文里到底有没有。
-            #      只告警不自动改 —— 要人判断是"原文没写全"还是"模型编的"。
-            #      ★ 只对**mp 全文**做: redian 摘要/外站素材卡本身就是残缺的,
-            #      拿它当基准会把"原文没写到的正常信息"误报成编造。
-            if art.source == "mp" and not no_source:
-                fc = facts.check(draft_text, (art.text or "") + "\n" + (cd.title or ""))
-                if fc.checked:
-                    t.facts = ",".join(fc.unknown)
-                    t.facts_missing = ",".join(fc.missing)
-                if fc.unknown or fc.missing:
-                    _log(f"  ! v{no} {facts.report(fc)} —— 投草稿前请人工确认")
-            if flavor.level == "heavy":
-                _log(f"  ! v{no} AI 味偏重, 建议人工润色后再发")
-            qn = quality.check(out)
-            if qn:
-                _log(f"  ! v{no} 结构提示: {quality.report(qn)}")
-            if not comp.ok:
-                _log(f"  ! v{no} 合规提醒(发布前必须处理): {compliance.report(comp)}")
+                    f"成稿标题仍命中内容红线: {r.title_ban} —— 已拒绝出稿, 请换标题重跑")
+            out, orig, added, warn = r.out, r.orig, r.added, r.warn
+            dup_hit = r.dup_hit
+            draft_text = r.draft_text
+            # 3.5~3.6) 定点修复 + 质检报告 + 事实核对
+            draft_text, flavor, comp = _polish_and_report(
+                run, out=out, draft_text=draft_text,
+                flavor=r.flavor, comp=compliance.check(draft_text),
+                orig=orig, t=t, no=no)
             n_img = count_images(out)
             if added:
                 _log(f"  · v{no} 补插配图 {added} 张 → 共 {n_img} 张")
@@ -970,7 +1109,7 @@ def process(
 
             # 5) 链接自检 —— 用归一化比对, 否则 "https://pan.quark.cn/s/x" 被模型
             #    写成 "pan.quark.cn/s/x" 时会误判成"链接丢了", 文末又补一遍(重复)
-            joined = " ".join([s.text for s in out.sections] + [i for s in out.sections for i in s.items])
+            joined = _draft_plain(out)
             present = {link_swap.pan_identity(u) for u in link_swap.find_pan_links(joined)}
             missing = [u for u in sw.placeholders.values()
                        if u and link_swap.pan_identity(u) not in present]
@@ -981,16 +1120,8 @@ def process(
                     type="paragraph", text="[获取] 获取地址：" + " ".join(missing)))
                 _log(f"  ! v{no} {len(missing)} 个链接未出现, 已补文末")
 
-            md = formatter.to_markdown(out, vimages)
-            html = formatter.to_html(out, vimages, vtheme)
-            prev = formatter.preview_html(out, vimages, vtheme)
-
-            slug = f"v{no}_{cd.article_id}_{int(time.time())}"
-            d = _outputs() / _safe_name(out.title)
-            d.mkdir(parents=True, exist_ok=True)
-            (d / f"{slug}.md").write_text(md, encoding="utf-8")
-            (d / f"{slug}.html").write_text(html, encoding="utf-8")
-            (d / f"{slug}_preview.html").write_text(prev, encoding="utf-8")
+            d, slug, html = _write_variant(
+                out=out, vimages=vimages, vtheme=vtheme, cd=cd, no=no)
 
             # ---- 封面: 只允许"能和本文对应"的来源 ----
             cover = _resolve_cover(
