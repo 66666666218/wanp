@@ -103,7 +103,20 @@ def _install_signal():
             pass
 
 
-def _rank_key(r) -> tuple:
+def _rval(r, key, default=0):
+    """从 dict 或 sqlite3.Row 里安全取字段。
+
+    Row 缺字段抛 IndexError、dict 缺字段抛 KeyError —— 统一吞成 default,
+    让 rank_key 对"老数据/精简行"都安全(网页批量投放传的 dict 可能不带某些列)。
+    """
+    try:
+        v = r[key]
+    except (KeyError, IndexError):
+        return default
+    return default if v is None else v
+
+
+def rank_key(r) -> tuple:
     """同一篇多版之间的排序键(从高到低)。
 
     顺序: 合规 clean > 事实干净 > 文风分 > 原创分 > 配图数。
@@ -112,12 +125,16 @@ def _rank_key(r) -> tuple:
       因为"原创度高"被选中自动投出去。文风分排到原创分之前, 是因为原创度只保证
       不照搬原文, 读者真正先感知到的是"读着像不像人写的"。缺值(老数据为 0)按
       中性偏下处理, 不会压过同批正常稿。
+
+    ★ 这是**全项目唯一的选版排序权威**: 调度器自动选版(本模块)与网页批量投放
+      (server/routers/tasks.py::_choose_variant)都必须 import 它, 不要各写一份
+      `max(key=...)` —— 以前批量投放另写一套、漏了文风分, 会把一眼 AI 的版本投出去。
     """
-    return (1 if (r["compliance"] or "clean") == "clean" else 0,
-            1 if not (r["facts"] or r["facts_missing"]) else 0,
-            int(r["flavor_score"] or 0),
-            r["orig_score"] or 0,
-            r["image_count"] or 0)
+    return (1 if (_rval(r, "compliance", "clean") or "clean") == "clean" else 0,
+            1 if not (_rval(r, "facts", "") or _rval(r, "facts_missing", "")) else 0,
+            int(_rval(r, "flavor_score", 0) or 0),
+            _rval(r, "orig_score", 0) or 0,
+            _rval(r, "image_count", 0) or 0)
 
 
 def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -> str:
@@ -194,13 +211,13 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
         pool = push_clean
         is_review = True
     else:
-        best0 = max(clean, key=lambda r: _rank_key(r))
+        best0 = max(clean, key=rank_key)
         return f"跳过: 最优版原创度 {best0['orig_score']} 分({best0['orig_level']}), 等人工确认"
 
     # 同篇多版时优先投"合规通过 + 事实干净"的那版: 极限词稿虽然能发, 但没必要自动发出去;
     # 事实待核的版本哪怕原创度更高, 也不该优先于没有事实风险的版本。
     # ★ 文风分(readability)排在原创分之前: 同等的原创度下, 读起来像人写的优先。
-    best = max(pool, key=lambda r: _rank_key(r))
+    best = max(pool, key=rank_key)
     if not push:
         pick_acct = (target_hint if target_hint is not None
                      else int(best["account_id"] or 0))

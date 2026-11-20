@@ -30,3 +30,7 @@ logs/**/*.html
 logs/**/*.js
 # 支付/商户凭证截图按文件名特征兜底
 *微信图片*.png
+# logs/ 整个目录只保留本地, 任何文件(含 .txt 输出/token/cookie 抓包)都不入库；
+# 截图目录 shots/ 是本地 UI 抓图, 同样不入库。
+logs/
+shots/

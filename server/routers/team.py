@@ -74,7 +74,8 @@ def auth_status(request: Request) -> dict:
     token = _bearer(request)
     # /auth/status 在鉴权中间件里是放行的，这里要自己解析一次会话令牌
     u = _user(request) or (team.user_by_token(token) if token else None)
-    token_ok = bool(settings.api_token) and token == settings.api_token
+    token_ok = bool(settings.api_token) and bool(token) and hmac.compare_digest(
+        token, settings.api_token)
     return {
         "has_users": has_users,
         "login_required": (bool(settings.api_token) or has_users) and not token_ok and u is None,

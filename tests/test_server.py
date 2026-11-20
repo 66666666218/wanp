@@ -7,9 +7,12 @@
 
 不联网、不洗稿、不投草稿。
 """
+import types
 import unittest
 from unittest.mock import patch
 
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from config.settings import settings
@@ -241,8 +244,10 @@ def test_choose_variant_prefers_picked():
     from server.routers.tasks import _choose_variant
 
     rows = [
-        {"variant_no": 1, "picked": False, "compliance": "clean", "orig_score": 99, "image_count": 6},
-        {"variant_no": 2, "picked": True, "compliance": "clean", "orig_score": 90, "image_count": 2},
+        {"variant_no": 1, "picked": False, "compliance": "clean", "orig_score": 99,
+         "image_count": 6, "flavor_score": 90},
+        {"variant_no": 2, "picked": True, "compliance": "clean", "orig_score": 90,
+         "image_count": 2, "flavor_score": 90},
     ]
     assert _choose_variant(rows)["variant_no"] == 2
 
@@ -251,8 +256,10 @@ def test_choose_variant_falls_back_to_best_quality():
     from server.routers.tasks import _choose_variant
 
     rows = [
-        {"variant_no": 1, "picked": False, "compliance": "warn", "orig_score": 99, "image_count": 6},
-        {"variant_no": 2, "picked": False, "compliance": "clean", "orig_score": 90, "image_count": 2},
+        {"variant_no": 1, "picked": False, "compliance": "warn", "orig_score": 99,
+         "image_count": 6, "flavor_score": 90},
+        {"variant_no": 2, "picked": False, "compliance": "clean", "orig_score": 90,
+         "image_count": 2, "flavor_score": 90},
     ]
     assert _choose_variant(rows)["variant_no"] == 2
 
@@ -263,11 +270,116 @@ def test_choose_variant_prefers_fact_clean():
 
     rows = [
         {"variant_no": 1, "picked": False, "compliance": "clean", "orig_score": 99,
-         "image_count": 6, "facts": ["500页"], "facts_missing": []},
+         "image_count": 6, "facts": ["500页"], "facts_missing": [], "flavor_score": 90},
         {"variant_no": 2, "picked": False, "compliance": "clean", "orig_score": 90,
-         "image_count": 2, "facts": [], "facts_missing": []},
+         "image_count": 2, "facts": [], "facts_missing": [], "flavor_score": 90},
     ]
     assert _choose_variant(rows)["variant_no"] == 2
+
+
+def test_choose_variant_prefers_natural_prose():
+    """批量投放的选版必须看文风分: 文风高的版本优先, 哪怕原创分略低。
+
+    ★ 这正是"批量投放绕过 AI 味闸"的回归测试 —— 以前 _choose_variant 自己写了一套
+      max(key=), 里面没有 flavor_score。
+    """
+    from server.routers.tasks import _choose_variant
+
+    rows = [
+        {"variant_no": 1, "picked": False, "compliance": "clean", "orig_score": 99,
+         "image_count": 6, "facts": [], "facts_missing": [], "flavor_score": 40},
+        {"variant_no": 2, "picked": False, "compliance": "clean", "orig_score": 95,
+         "image_count": 2, "facts": [], "facts_missing": [], "flavor_score": 92},
+    ]
+    assert _choose_variant(rows)["variant_no"] == 2
+
+
+def test_choose_variant_tolerates_missing_fields():
+    """精简行(dict 不带 facts/flavor_score 等列)不能让批量投放崩。"""
+    from server.routers.tasks import _choose_variant
+
+    rows = [
+        {"variant_no": 1, "picked": False, "compliance": "clean", "orig_score": 99},
+        {"variant_no": 2, "picked": False, "compliance": "clean", "orig_score": 90},
+    ]
+    assert _choose_variant(rows)["variant_no"] == 1
+
+
+# ---------------------------------------------------------------- push-all 质量闸
+def _push_all_row(vno, flavor, picked=False, orig=90):
+    """_groups 产出的变体行(只放 push_all 用到的字段)。"""
+    return {"variant_no": vno, "status": "rewritten", "has_html": True,
+            "compliance": "clean", "orig_level": "safe", "new_title": f"成稿{vno}",
+            "flavor_score": flavor, "picked": picked, "orig_score": orig,
+            "image_count": 2, "facts": [], "facts_missing": []}
+
+
+def _fake_groups(variants):
+    return [{"article_id": 777, "src_title": "原文", "variants": variants}]
+
+
+def _run_push_all(monkeypatch, groups, min_flavor=60):
+    """跑 push_all 的同步部分: 假 _groups、假 job、假 _push_one; 返回 (结果, 被投的版本)。"""
+    from fastapi import HTTPException
+    from server import jobs as jobs_mod
+    from server.routers import tasks as tm
+
+    monkeypatch.setattr(settings, "auto_push_min_flavor", min_flavor)
+    monkeypatch.setattr(tm, "_groups", lambda **kw: groups)
+    pushed: list[int] = []
+
+    def fake_push_one(aid, variant, acct):
+        pushed.append(variant)
+        return {"account_name": "号A"}
+
+    monkeypatch.setattr(tm, "_push_one", fake_push_one)
+
+    class DummyJob:
+        id = "job-test"
+
+        def __init__(self):
+            self.result = {}
+
+        def update(self, **kw):
+            pass
+
+    monkeypatch.setattr(jobs_mod.runner, "submit",
+                        lambda kind, fn, **kw: (setattr(DummyJob, "result", fn(DummyJob())) or DummyJob()))
+
+    class Body:
+        only_safe = True
+        account_id = None
+
+    try:
+        tm.push_all(Body())
+    except HTTPException as e:
+        return {"error": e.detail}, pushed
+    return {"ok": True}, pushed
+
+
+def test_push_all_applies_flavor_gate(monkeypatch):
+    """批量投放必须与调度器同一道 AI 味闸: 全部版本 AI 味偏重时该篇整体跳过。"""
+    groups = _fake_groups([_push_all_row(1, 30), _push_all_row(2, 40)])
+    out, pushed = _run_push_all(monkeypatch, groups, min_flavor=60)
+    assert "error" in out, "全部重 AI 味应被拦下"
+    assert "文风分" in out["error"]
+    assert pushed == []
+
+
+def test_push_all_keeps_natural_versions(monkeypatch):
+    """有达标版本时, 只从达标版本里选(不投 AI 味重的那版)。"""
+    groups = _fake_groups([_push_all_row(1, 30), _push_all_row(2, 95)])
+    out, pushed = _run_push_all(monkeypatch, groups, min_flavor=60)
+    assert out.get("ok"), out
+    assert pushed == [2], "应投达标的 v2, 而不是 AI 味重的 v1"
+
+
+def test_push_all_gate_can_be_disabled(monkeypatch):
+    """min_flavor=0 关闭闸门, 老数据(flavor 虚低)也能照常投。"""
+    groups = _fake_groups([_push_all_row(1, 30)])
+    out, pushed = _run_push_all(monkeypatch, groups, min_flavor=0)
+    assert out.get("ok"), out
+    assert pushed == [1]
 
 
 if __name__ == "__main__":

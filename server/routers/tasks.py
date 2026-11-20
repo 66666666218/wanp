@@ -247,21 +247,27 @@ def _choose_variant(rows: list[dict]) -> dict:
     ★ 优先用户/调度器**已选定**的版本(picked)。以前这里只按
       "合规 clean → 原创度 → 图数"重算一遍, 会绕过 auto_pick_best 的选定结果,
       导致界面上推荐 v2、批量投放却投了 v1。
-    没有选定版时才回退到按质量排序。
+    没有选定版时回退到 `scheduler.rank_key` —— **同一套排序**, 不再自己写一份,
+    否则又会出现"调度器看文风分、批量投放不看"的偏差。
     """
+    from pipeline import scheduler
+
     picked = [v for v in rows if v.get("picked")]
     if picked:
         return picked[0]
-    return max(rows, key=lambda v: (1 if (v["compliance"] or "clean") == "clean" else 0,
-                                    1 if not (v.get("facts") or v.get("facts_missing")) else 0,
-                                    v["orig_score"] or 0, v["image_count"] or 0))
+    return max(rows, key=scheduler.rank_key)
 
 
 @router.post("/tasks/push-all")
 def push_all(body: PushAllIn) -> dict:
     # 指定了账号就只投那个号名下的稿; 没指定就各投各的(按出稿时记录的号)
     groups = _groups(kind="resource", account_id=body.account_id)
+    excluded: list[dict] = []
     todo = []
+    # ★ 与调度器 auto_pick_best 同一道 AI 味闸: 批量投放以前没有这道闸,
+    #   会把"原创分高但一眼 AI"的版本投出去。阈值 0 = 关闭。取不到文风分
+    #   (老数据为 0)按未达标处理, 与调度器一致(宁可不投, 不留 AI 味稿)。
+    min_flavor = int(settings.auto_push_min_flavor or 0)
     for g in groups:
         rows = [v for v in g["variants"] if v["status"] == "rewritten" and v["has_html"]]
         if body.only_safe:
@@ -271,11 +277,21 @@ def push_all(body: PushAllIn) -> dict:
         rows = [v for v in rows if not filters.blocked_reason(v["new_title"] or "")]
         if not rows:
             continue
+        if min_flavor:
+            natural = [v for v in rows if int(v["flavor_score"] or 0) >= min_flavor]
+            if not natural:
+                excluded.append({"article_id": g["article_id"],
+                                 "src_title": g["src_title"],
+                                 "reason": f"全部版本 AI 味偏重(文风分 < {min_flavor})"})
+                continue
+            rows = natural
         best = _choose_variant(rows)
         todo.append((g["article_id"], best["variant_no"], g["src_title"],
                      body.account_id, g.get("account_name") or ""))
     if not todo:
-        raise HTTPException(400, detail="没有可投放的版本(需已出稿、原创度 safe、未命中合规红线)")
+        detail = "没有可投放的版本(需已出稿、原创度 safe、未命中合规红线"
+        detail += f"、文风分 ≥ {min_flavor})" if min_flavor else ")"
+        raise HTTPException(400, detail=detail)
 
     def work(job: jobs.Job) -> dict:
         job.update(total=len(todo), done=0)
@@ -290,10 +306,11 @@ def push_all(body: PushAllIn) -> dict:
                 failed.append({"article_id": aid, "variant_no": v, "error": str(e)[:160]})
                 _log(f"  ! #{aid} v{v} 投放失败: {e}")
             job.update(inc=1)
-        return {"pushed": ok, "failed": failed, "total": len(todo)}
+        return {"pushed": ok, "failed": failed, "total": len(todo),
+                "excluded": excluded}
 
     job = jobs.runner.submit("push_all", work, total=len(todo), message="准备投放")
-    return {"job_id": job.id, "total": len(todo)}
+    return {"job_id": job.id, "total": len(todo), "excluded": excluded}
 
 
 @router.delete("/tasks/{aid}")

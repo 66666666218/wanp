@@ -226,10 +226,12 @@
 {"only_safe": true, "account_id": null}
 ```
 
-- 每篇自动挑"合规 clean + 原创度最高 + 图最多"的一版；有 `picked` 版本时优先投选定版。
+- 每篇自动挑最优的一版，排序与调度器 `scheduler.rank_key` **完全一致**：合规 clean → 事实干净 → **文风分(flavor_score)** → 原创度 → 图数；有 `picked` 版本时优先投选定版。
+- **AI 味闸**：与调度器同一道 `AUTO_PUSH_MIN_FLAVOR`（默认 60）。某篇所有版本文风分都低于阈值 → 整篇跳过，原因写进返回的 `excluded`，不会被悄悄投出。
 - **自动跳过内容红线标题**（源标题或成稿新标题命中影视/短剧/文档搬运都算）。
-- 返回 `{"job_id": "...", "total": 26}`，进度查 `/api/jobs/{job_id}`。
+- 返回 `{"job_id": "...", "total": 26, "excluded": [{"article_id":…, "reason":"全部版本 AI 味偏重(文风分 < 60)"}]}`，进度查 `/api/jobs/{job_id}`。
 - `only_safe=false` 时也会投 `review` 版本（不建议）。
+- 全部候选都不可投时返回 400，detail 里写明门槛（含文风分阈值）。
 
 ### GET `/decisions` — 智能决策
 
