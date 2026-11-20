@@ -1,3 +1,21 @@
+- [2026-11-20 18:10] REFACTOR: 前端拆分 + Publisher 授权属性显式化（P3 收尾）。
+  · `webui/static/index.html` 1326 → 291 行：CSS 拆到 `app.css`（161 行）、
+    JS 拆到 `app.js`（878 行），HTML 只留结构。原来改一行样式要在千行文件里翻。
+  · ⚠️ 拆分的**两个致命细节**（都写进了测试）：
+    ① CSRF 令牌原来内联在 HTML 里（`const TOKEN = "__CSRF_TOKEN__"`），
+       外置后改由 `/static/app.js` 响应时替换 —— 拆错的表现是"页面能打开、
+       但所有写操作 403"，而报错文案只有「刷新页面重试」，极难定位；
+    ② 资源 URL 带 `?v=<每次启动随机>` 并统一 `no-store`：否则浏览器缓存旧
+       app.js，用户改了代码重启还是老行为。
+  · `Publisher.license` 从 `getattr(self, "license", None)` 改为**类属性显式声明**
+    （`license: Any = None`）。这是安全闸，属性名写错一个字就静默放行，
+    `getattr` 兜底会把拼写错误藏起来；声明后 `publish()` 里直接 `self.license`。
+  · 顺带核实：`rollout()` 的 `getattr(app, "license", None)` **保留** —— 它接收的是
+    鸭子类型 app，`tests/test_daily.py` 的 `_FakeApp` 就没有该字段，改硬依赖会炸 12 个用例。
+  · ⚠️ 另记一条环境坑：`src/qqdrive/services/*.cp313-win_amd64.pyd` 还在，
+    在 3.13 环境（`.venv-build`）里**会盖住同名 .py** —— 改 .py 后那边跑的是旧机器码。
+    本次改动在 3.14（pytest 环境）验证；重新打包前必须重编译 pyd。
+  · 测试 704 → 706 passed（新增 2 条：静态资源拆分与令牌注入、路径穿越防护）。
 - [2026-11-20 17:30] FIX: 全项目体检后的六处修补（P0 依赖/凭据 → P2 持久化/接口测试）。
   · P0 ① `cryptography` 从未进 pyproject 依赖表 —— 它在 services/license.py 里是
     Ed25519 验签的命门，缺了 `verify_sig()` fail-closed 返回 False ⇒ 服务器响应一律

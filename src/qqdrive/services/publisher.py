@@ -224,6 +224,13 @@ class PublishGuard:
 class Publisher:
     """把草稿发到频道。"""
 
+    #: 卡密授权（第二道闸）。`app.build_app` 装配时赋值；None = 未启用授权
+    #: （`LICENSE_ENFORCE=0`）或测试里没接 —— 两种都全放行。
+    #: ★ 显式声明而不是靠 `getattr` 兜：这是**安全闸**，属性名打错一个字
+    #:   就变成静默放行（`getattr(..., None)` 永远拿得到 None，不报错），
+    #:   声明成类属性后 `publish()` 里直接 `self.license` 是硬依赖。
+    license: Any = None
+
     def __init__(self, store: Store, client: BaseChannelClient,
                  guard: PublishGuard | None = None, *,
                  max_attempts_per_target: int = 3,
@@ -301,7 +308,7 @@ class Publisher:
         #   绕过 rollout 直连这里；现在即使被绕进 publisher，发帖前依然
         #   要过服务器（LicenseManager 内置令牌缓存，TTL 内不重复签发，
         #   不会把每日额度刷爆）。dry_run 与未启用授权放行。
-        lm = getattr(self, "license", None)
+        lm = self.license
         if lm is not None and not dry_run:
             ok, why = lm.action_token("publish")
             if not ok:

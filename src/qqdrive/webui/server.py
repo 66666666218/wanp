@@ -42,6 +42,10 @@ from qqdrive.webui.login import AccountLogin
 from qqdrive.webui.runner import RoundRunner
 
 _TOKEN = secrets.token_urlsafe(18)
+#: 静态资源版本号（每次启动重算）。前端 JS 靠 `__CSRF_TOKEN__` 注入拿令牌，
+#: 一旦被浏览器缓存，用户改完配置/重启后页面还在跑旧脚本 —— 这类"改了没反应"
+#: 极难查，所以 app.js / app.css 的 URL 都带这个版本号。
+_ASSET_VER = secrets.token_hex(4)
 _RUNNER = RoundRunner()
 _LOGIN = AccountLogin()
 _JOIN = J.JoinRunner()
@@ -522,20 +526,30 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             return self._send(f"找不到前端页面：{p}（{exc}）".encode("utf-8"),
                               500, "text/plain; charset=utf-8")
-        # 令牌注入：页面用它访问写接口
-        html = html.replace("__CSRF_TOKEN__", _TOKEN)
+        # 资源版本号（app.css / app.js 的 ?v=）—— 只替换这一处，令牌不再进 HTML
+        html = html.replace("__ASSET_VER__", _ASSET_VER)
         return self._send(html.encode("utf-8"), 200, "text/html; charset=utf-8")
 
     def _static_file(self, name: str) -> None:
-        """静态资源（目前只有页脚的打赏码图）。"""
+        """静态资源：app.css / app.js / 打赏码图。
+
+        ⚠️ `app.js` 里的 `__CSRF_TOKEN__` 必须**在这里**替换成真令牌 ——
+        它就是原来内联脚本里那一行 `const TOKEN = "..."`。替换后带
+        `no-store`（`_send` 默认就带），避免浏览器把带令牌的脚本落盘缓存。
+        """
         p = _static_path(name)
         if p is None:
             return self._err("没有这个文件", 404)
         ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        if p.suffix in (".js", ".css"):
+            ctype += "; charset=utf-8"
         try:
-            return self._send(p.read_bytes(), 200, ctype)
+            raw = p.read_bytes()
         except Exception:  # noqa: BLE001
             return self._err("读不到这个文件", 500)
+        if p.suffix == ".js" and b"__CSRF_TOKEN__" in raw:
+            raw = raw.replace(b"__CSRF_TOKEN__", _TOKEN.encode())
+        return self._send(raw, 200, ctype)
 
 
 class _Server(ThreadingHTTPServer):

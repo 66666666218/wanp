@@ -148,6 +148,19 @@
 | **立即心跳** | `POST` | `/api/license/heartbeat` | `{}` | 强制联系服务器续期 |
 | 上传二维码 | `PUT` | `/api/group/qr` | 原始图片字节 | 头 `X-File-Name`；上限 `G.MAX_QR_BYTES` |
 
+**静态资源（GET，无鉴权）**
+
+| 路径 | 说明 |
+| --- | --- |
+| `/` · `/index.html` | 运营台单页（结构） |
+| `/static/app.css` | 样式 |
+| `/static/app.js` | 脚本；服务端把其中的 `__CSRF_TOKEN__` 替换成真令牌 |
+| `/static/reward.jpg` | 页脚打赏码 |
+
+> 三个前端文件按 `index.html`（结构）+ `app.css` + `app.js` 拆分（2026-11-20），
+> 资源 URL 带 `?v=<启动随机值>`；响应统一 `Cache-Control: no-store`。
+> ⚠️ `app.js` 必须由服务端注入令牌 —— 直接用浏览器打开磁盘上的文件会 403。
+
 **`/api/license/activate` 请求/响应示例**
 
 ```json

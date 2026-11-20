@@ -484,3 +484,56 @@ def test_license_mgr_is_singleton_under_concurrency(monkeypatch) -> None:
     assert len(built) == 1, f"应只构建一次，实际 {len(built)} 次"
     assert len({id(g) for g in got}) == 1, "所有线程必须拿到同一个实例"
     assert built[0].started == 1, "心跳线程只能起一次"
+
+
+# ---------- 前端资源拆分（2026-11-20）----------
+#
+# index.html 原本 1326 行（CSS/JS 全内嵌），拆成 index.html + app.css + app.js。
+# 两个**必须钉死**的点：
+#   ① app.js 里的 `__CSRF_TOKEN__` 由服务端替换成真令牌 —— 拆错的话页面
+#      能加载但**所有写操作 403**，而且报错只有"刷新页面重试"，极难定位；
+#   ② 资源 URL 带版本号 —— 否则浏览器缓存旧 JS，改了代码没反应。
+
+
+def test_frontend_is_split_and_assets_serve(env, ui_server) -> None:
+    base, S = ui_server
+    import urllib.request
+
+    with urllib.request.urlopen(base + "/", timeout=5) as r:
+        assert r.status == 200
+        html = r.read().decode("utf-8")
+
+    assert "/static/app.css?v=" in html, "样式必须外链"
+    assert "/static/app.js?v=" in html, "脚本必须外链"
+    assert "<style>" not in html, "不应再有内联样式块"
+    assert "__CSRF_TOKEN__" not in html, "令牌不该出现在 HTML 里了"
+    assert "__ASSET_VER__" not in html, "版本号占位符必须被替换"
+
+    import re as _re
+    ver = _re.search(r"app\.js\?v=([0-9a-f]+)", html).group(1)
+
+    with urllib.request.urlopen(f"{base}/static/app.css?v={ver}", timeout=5) as r:
+        css = r.read().decode("utf-8")
+    assert ":root{" in css and len(css) > 5000
+
+    with urllib.request.urlopen(f"{base}/static/app.js?v={ver}", timeout=5) as r:
+        js = r.read().decode("utf-8")
+    assert "__CSRF_TOKEN__" not in js, "令牌必须注入到 app.js"
+    assert f'const TOKEN = "{S._TOKEN}"' in js
+    assert "function boot(" in js or "boot();" in js
+
+
+def test_static_serves_only_flat_files(env, ui_server) -> None:
+    """静态目录只能取平铺文件 —— 路径穿越必须挡死（配置里有各盘 cookie）。
+
+    ⚠️ `_static_path` 用 `basename` 防穿越，这条测试守住它别被"支持子目录"
+    之类的重构悄悄打开。
+    """
+    base, S = ui_server
+    import urllib.error
+    import urllib.request
+
+    for bad in ("/static/../.env", "/static/..%2f.env", "/static/../../pyproject.toml"):
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(base + bad, timeout=5)
+        assert ei.value.code == 404, f"{bad} 应该 404"
