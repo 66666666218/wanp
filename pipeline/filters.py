@@ -33,6 +33,18 @@
   BLOCK_CONTENT=0        整体关掉(不建议)
   BLOCK_EXTRA=词1,词2    额外要拦的词(逗号分隔, 子串匹配, 单命中即拦)
   BLOCK_ALLOW=词1,词2    额外放行的词(优先级最高, 命中即放)
+
+## 第四类：盗版站 / 破解（2026-11-20 补）
+
+前三类看的是**标题措辞**（写了"第N集"、"N页"）。但号 3 被封的复盘说明，
+真正的封号风险来自**资源本身**：Zlibrary 盗版书站、付费软件破解，
+标题写得再干净也一样违规。所以补一层按**站点名/工具名**判的规则 ——
+换一百种标题写法都躲不掉。
+
+  PIRACY_SITES   盗版书站/影视站，单命中即拦
+  CRACK_STRONG   注册机/keygen/破解补丁，单命中即拦
+  CRACK_WEAK     破解/绿色版/激活码…，需命中 2 个
+                 （单个"绿色版"在软件站是"免安装"的中性说法，不能单杀）
 """
 from __future__ import annotations
 
@@ -97,6 +109,32 @@ DOC_WEAK = (
     "知识点", "笔记", "整理", "合集", "打印",
 )
 
+# ---------------------------------------------------------------- ①b 盗版 / 破解
+#: 盗版书站 / 影视站：都是专有名词，正常资源稿不会出现，单命中即拦。
+#: ★ 依据（2026-11-20 封号复盘）：号 3（测试号）10-26 被封，当批实际投出去的是
+#:   「Zlibrary访问地址实测与使用建议」「iPad 横屏动漫壁纸搬运」这类内容，
+#:   而**当时全部规则一条都没拦住**（集数/页数/无删减都判 clean）。
+#:   原因：原有规则抓的是"标题措辞"，封号风险却来自"资源本身就是盗版站"。
+#:   这一层按站点名判，与怎么写标题无关 —— 换一百种说法也躲不掉。
+PIRACY_SITES = (
+    "zlibrary", "z-library", "zlib", "libgen", "library genesis",
+    "annas-archive", "anna's archive", "annas archive",
+    "鸠摩搜书", "书栈网", "熊猫搜书", "苦瓜书盘", "sobooks",
+    "电子书下载网", "txt下载网", "小说下载网",
+    "茶杯狐", "低端影视", "人人影视", "人人视频", "奈飞中文",
+)
+
+#: 破解工具：正常教程/工具稿不会自称"注册机/keygen"，单命中即拦。
+CRACK_STRONG = (
+    "注册机", "keygen", "破解补丁", "序列号生成器", "授权码生成",
+    "激活工具", "破解版下载", "绕过付费", "免授权版",
+)
+#: 破解语境词：需命中 2 个。单看"破解/绿色版"会误伤正规软件教程
+#: （"绿色版"在不少软件站是"免安装"的中性说法）。
+CRACK_WEAK = (
+    "破解", "绿色版", "免安装", "免激活", "激活码", "授权码", "无限试用",
+)
+
 # ---------------------------------------------------------------- ③ 豁免
 #: 视觉素材: 命中时豁免泛影视词(动漫/动画片/电影)
 FILM_EXEMPT = ("壁纸", "头像", "表情包", "背景图", "插画", "海报", "贴纸",
@@ -114,6 +152,13 @@ _film_weak_rx = re.compile("|".join(re.escape(w) for w in FILM_WEAK), re.IGNOREC
 _doc_strong_rx = re.compile("|".join(re.escape(w) for w in DOC_STRONG), re.IGNORECASE)
 _doc_pages_rx = re.compile("|".join(DOC_PAGES), re.IGNORECASE)
 _doc_weak_rx = re.compile("|".join(re.escape(w) for w in DOC_WEAK), re.IGNORECASE)
+_piracy_rx = re.compile("|".join(re.escape(w) for w in PIRACY_SITES), re.IGNORECASE)
+#: 去空格版: 站名本身带空格("library genesis"), 中文标题常写成 "librarygenesis",
+#: 光把标题去空格没用 —— 正则里的空格照样匹配不上, 必须两边一起去。
+_piracy_compact_rx = re.compile(
+    "|".join(re.escape(re.sub(r"\s+", "", w)) for w in PIRACY_SITES), re.IGNORECASE)
+_crack_strong_rx = re.compile("|".join(re.escape(w) for w in CRACK_STRONG), re.IGNORECASE)
+_crack_weak_rx = re.compile("|".join(re.escape(w) for w in CRACK_WEAK), re.IGNORECASE)
 
 
 def _rx(pat: str) -> re.Pattern | None:
@@ -158,6 +203,22 @@ def blocked_reason(title: str, text: str = "") -> str | None:
         m = extra.search(title)
         if m:
             return f"命中禁用词「{m.group(0)}」(BLOCK_EXTRA 配置)"
+
+    # ---- 盗版站 / 破解工具：按**资源本身**判，不看标题措辞 ----
+    # ★ 这一层优先于影视/文档规则: 命中盗版站时给的原因要更准确
+    #   ("Zlibrary" 不是文档搬运，是盗版书站)。
+    # ★ 去空格再跑一遍: "library genesis" 这类带空格的站名，中文标题里
+    #   常被写成 "librarygenesis"，用原始正则匹配不到。
+    compact = re.sub(r"\s+", "", title)
+    m = _piracy_rx.search(title) or _piracy_compact_rx.search(compact)
+    if m:
+        return f"盗版资源站内容(命中「{m.group(0)}」) —— 平台处罚重灾区"
+    m = _crack_strong_rx.search(title) or _crack_strong_rx.search(compact)
+    if m:
+        return f"破解/绕过付费内容(命中「{m.group(0)}」)"
+    w = _hits(_crack_weak_rx, title)
+    if len(w) >= 2:
+        return f"破解/绕过付费内容(语境词: {'/'.join(w[:3])})"
 
     visual = _has(title, FILM_EXEMPT)
 
@@ -209,6 +270,8 @@ def summarize(titles: list[str]) -> dict:
         r = blocked_reason(t)
         if not r:
             continue
-        key = r.split("(")[0].strip()
+        # ★ 只取到第一个「(」: 盗版站/破解的原因里带 " —— 平台处罚重灾区"，
+        #   整句当 key 会把同一类拆成十几条，统计就失去意义了。
+        key = r.split("(")[0].split("——")[0].strip()
         out[key] = out.get(key, 0) + 1
     return out

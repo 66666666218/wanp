@@ -11,8 +11,8 @@ from core import db
 from core.constants import MIN_DRAFT_CHARS
 from core.db import Task
 from pipeline import formatter, link_swap
-from pipeline import (aiflavor, benchmark, compliance, cover_pick, dedup, facts,
-                      filters, originality, reference, titlecraft)
+from pipeline import (aiflavor, benchmark, compliance, cover_pick, dedup, egress,
+                      facts, filters, originality, reference, titlecraft)
 from pipeline.formatter import DEFAULT_THEME, count_images, ensure_images, theme_names
 from pipeline.rewriter import deai_polish, variant_plan, rewrite
 from publishers import dispatch as draft_sink
@@ -405,6 +405,15 @@ def process(
     if ban and not allow_blocked:
         _log(f"  ✗ 跳过(内容红线): {ban} —— {cd.title[:44]}")
         return []
+    # 0.1) 出口隔离: 多个在用号共用本机 IP 时按 EGRESS_GUARD 决定拦/提示。
+    #      ★ 放在这里而不是只放 push_draft: `main.py run` 不投递时也会白花 token
+    #        写一篇注定不能发的稿; 出稿前就挡掉更省。
+    ok, egress_why = egress.guard(account_id, force=allow_blocked)
+    if not ok:
+        _log(f"  ✗ 跳过(出口隔离): {egress_why}")
+        return []
+    if egress_why and settings.egress_guard != "off":
+        _log(f"  ! 出口隔离提示: {egress_why}")
     # 0.5) 没有我方链接的资源稿直接拒绝 —— 发出去等于替别人引流, 也白花 token。
     #      ★ decider 已经用 blocks 拦了, 但 `main.py run` / `batch()` 不经过 decider;
     #        这里必须再兜一道, 而且要在抓 mp 之前就拦, 省一次请求。

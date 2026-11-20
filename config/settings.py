@@ -565,6 +565,16 @@ class Settings:
     #: 额外放行的词, 优先级最高(命中即放)。词表误伤时用这个救单条。
     block_allow: str = field(default_factory=lambda: _get("BLOCK_ALLOW", ""))
 
+    # ---- 出口隔离(多号共用本机 IP, 见 pipeline/egress.py) ----
+    # off = 不检查; warn = 只提示(默认, 保持历史行为); block = 拒绝出稿/投放。
+    # ★ 默认 warn 而不是 block: 上线当时有 5 个在用号(1/2/4/6/8)全走本机 IP,
+    #   直接 block 会一次性停掉它们, 需要人工确认后显式改成 block(或先配代理)。
+    egress_guard: str = field(
+        default_factory=lambda: _get("EGRESS_GUARD", "warn").strip().lower())
+    #: 显式放行的号(逗号分隔)。还没配代理但必须先发的号写在这里。
+    egress_allow_accounts: list[int] = field(
+        default_factory=lambda: _parse_int_list(_get("EGRESS_ALLOW_ACCOUNTS", "")))
+
     # ---- Web 服务 ----
     api_host: str = field(default_factory=lambda: _get("API_HOST", "127.0.0.1"))
     api_port: int = field(default_factory=lambda: int(_get("API_PORT", "8787")))

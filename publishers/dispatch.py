@@ -298,6 +298,14 @@ def push_draft(
     source: 稿件的 HTML 路径。给了就自动查库防重复投(推荐所有调用方都传)。
     force:  确实要在同一个号里再建一份时传 True。
     """
+    # 出口隔离: 多号共用本机 IP 时按 EGRESS_GUARD 拦。放在路由之前，
+    # 因为官方 API 路和 cookie 路都会用这个出口。
+    from pipeline import egress
+
+    ok, why = egress.guard(_target_id(account_id), force=force)
+    if not ok:
+        raise DraftError(f"出口隔离: {why}")
+
     # 审计放在路由之前 —— 不论文档走哪条路, 这一闸都必须过
     wechat_draft.audit_links(title, digest, html, my_links)
 

@@ -98,6 +98,59 @@ def test_doc_strong_word_beats_template_exemption():
     assert filters.blocked_reason("资料包合集") is not None
 
 
+# ------------------------------------------------------- 该拦: 盗版站 / 破解(按资源本身判)
+@pytest.mark.parametrize("title,why", [
+    ("Zlibrary访问地址实测与使用建议", "zlibrary"),           # 号3封号当天的真实标题
+    ("Z-Library最新镜像站整理", "z-library"),
+    ("鸠摩搜书怎么用？电子书搜索教程", "鸠摩搜书"),
+    ("人人影视又回来了", "人人影视"),
+    ("茶杯狐资源站入口", "茶杯狐"),
+    ("librarygenesis 无空格写法也要拦", "去空格后匹配"),
+    ("Anna's Archive 使用指南", "annas archive"),
+])
+def test_blocks_piracy_site(title, why):
+    """盗版站判定**不看标题措辞** —— 换一百种说法都躲不掉(2026-11-20 号3封号复盘)。"""
+    r = filters.blocked_reason(title)
+    assert r, f"该拦却没拦: {title} (期望命中 {why})"
+    assert "盗版" in r
+
+
+@pytest.mark.parametrize("title", [
+    "某软件注册机下载",
+    "这款游戏keygen获取方法",
+    "破解补丁使用教程",
+    "序列号生成器分享",
+])
+def test_blocks_crack_strong(title):
+    assert filters.blocked_reason(title) is not None, f"该拦却没拦: {title}"
+
+
+def test_crack_weak_needs_two():
+    """单个"破解/绿色版"放行 —— "绿色版"在软件站是"免安装"的中性说法, 单杀会误伤。"""
+    assert filters.blocked_reason("这个软件有绿色版吗") is None
+    assert filters.blocked_reason("完全破解的软件") is None
+    # 两个弱词组合才拦
+    assert filters.blocked_reason("绿色版免安装 破解版") is not None
+
+
+def test_piracy_not_swallowed_by_doc_rule():
+    """命中盗版站时, 原因要是"盗版资源站", 不能报成普通的"文档搬运"。"""
+    r = filters.blocked_reason("Zlibrary 电子书下载")
+    assert r is not None
+    assert "盗版" in r
+    assert "文档" not in r
+
+
+@pytest.mark.parametrize("title", [
+    "Word贫困证明模板（电子版可下载）",
+    "200张+精选8k横屏超清动漫壁纸",
+    "某正规软件使用教程",
+])
+def test_piracy_rule_does_not_false_positive(title):
+    """新增的盗版/破解层不能误伤这三条已验证的正常稿。"""
+    assert filters.blocked_reason(title) is None, f"误伤: {title} → {filters.blocked_reason(title)}"
+
+
 # ---------------------------------------------------------------- 配置
 def test_switch_off_disables_everything(monkeypatch):
     monkeypatch.setattr(settings, "block_content", False)
@@ -133,6 +186,16 @@ def test_summarize_groups_by_reason():
     assert got.get("影视/短剧类内容") == 1
     assert got.get("文档/资料搬运类内容") == 1
     assert sum(got.values()) == 2
+
+
+def test_summarize_does_not_split_piracy_by_site():
+    """盗版原因串带 " —— 平台处罚重灾区", 统计 key 必须收敛成一类, 不能按站点被拆散。"""
+    got = filters.summarize([
+        "Zlibrary访问地址实测",
+        "鸠摩搜书怎么用",
+        "人人影视回归",
+    ])
+    assert got.get("盗版资源站内容") == 3, got
 
 
 # ---------------------------------------------------------------- 接入点

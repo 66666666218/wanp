@@ -2998,6 +2998,23 @@ def cmd_mpidentity(a: argparse.Namespace) -> int:
         if issues:
             bad += 1
             print(f"      ⚠ {' / '.join(issues)}")
+
+    # 出口隔离体检：把"哪些号在使用本机 IP"集中列一次，并说明当前闸门档位。
+    from pipeline import egress
+    locals_ = egress.local_ip_accounts(accts)
+    mode = getattr(settings, "egress_guard", "warn")
+    print(f"\n== 出口隔离（EGRESS_GUARD={mode}）==")
+    if len(locals_) >= 2:
+        print(f"  ⚠ {len(locals_)} 个在用号共用本机 IP: "
+              f"{'/'.join(str(i) for i in locals_)}")
+        if mode == "block":
+            print("  → 当前为 block，这些号会被拒绝出稿；给它们分配代理后解除。")
+        else:
+            print("  → 想强制隔离: 设 EGRESS_GUARD=block，或给这些号分配代理。")
+    elif locals_:
+        print(f"  1 个在用号使用本机 IP（号{locals_[0]}），单号不触发隔离。")
+    else:
+        print("  所有在用号都已绑定独立代理。")
     return 0 if bad == 0 else 1
 
 
