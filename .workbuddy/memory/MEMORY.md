@@ -128,3 +128,27 @@
 - ⚠️ `get-feed-detail` 的权限是**按号**判的：巡检必须用"在那个频道里的号"问，否则回「当前暂无权限」→
   被当成「查不到」→ 过半即中止（10-25 起存活率一直没更新过）。`_probe_feed()` 负责换号 + 按频道缓存
   （`("ok",token)` / `("miss","")`），同频道只付一次试错成本。
+
+## Cython 机器码加固（11-02 起打包链的一部分）
+
+- `build_app.py` 默认先跑 `tools/cythonize_build.py`：license/rollout/publisher → .pyd 机器码，
+  打包期 .py 挪走（stash）打完还原 ⇒ exe 无源码可反编译。`--no-cython` 跳过。
+- 编译器：VS Build Tools 在 `D:/VS2022BuildTools`（MSVC 14.44）；**Windows SDK 在
+  `C:/Program Files (x86)\Windows Kits\10`，不跟随 --installPath**。vcvars64 靠 reg.exe 查 SDK
+  而沙箱拦 reg.exe ⇒ 工具生成 `_cython_build.bat` 手动补 SDK INCLUDE/LIB + rc.exe 进 PATH。
+- 🚨 代理变量大小写重复（https_proxy+HTTPS_PROXY）会让 .NET 程序崩（VS 引导器「已添加项」）；
+  启动 VS 安装器要 `env -u https_proxy -u http_proxy`。setup.exe 直调要 --productId。
+- 🚨 subprocess 列表形式传 cmd 时内层引号变 `\"`；cmd 链一律用生成的 .bat 文件，输出按字节
+  decode(errors=replace)（GBK 输出会炸 UTF-8 解码线程 → stdout 变 None）。
+- Cython 产物带 ABI 标签（license.cp313-win_amd64.pyd），.pyd 与 .py 同目录时 .pyd 优先导入；
+  .venv-clean 是 Py3.13，pyd 标签 cp313 ⇒ C:/Python314 跑测试时自动回落 .py 源码，互不干扰。
+
+## 授权云判定（11-03/04 定型）
+
+- **令牌即心跳**（11-04）：`/action_token` 响应带 `expires_at`+`hb_sig`，客户端验签推进 last_ok
+  ⇒ 每日任务无需独立心跳，16 次/天/客户端；心跳只剩 webui 场景。向后兼容无 hb_sig。
+- 🚨 **发版流程含白名单**：打包后新 exe sha256 必须追加 `/opt/license_server/integrity/wanp.txt`
+  （旧行保留），否则新版本被自己的白名单 403。台账：5837135a（11-03）/ 70ebfe02（自愈）/ e8ac3835（轻量化）。
+- 完整部署链：服务器 app.py（先备份 bakNN）→ pytest → 重打包 → 白名单 → 安装目录 exe
+  （备份 .bakNN）→ dist_stage 重建 zip → 后台 SFTP 上传（前台 38MB 被 SIGTERM）→ 公网 md5 核验。
+- 服务器 `103.117.136.167`（wanp.tian1she.xyz），脚本模板见 `.workbuddy/deploy_whitelist3.py`、`upload_zip.py`。

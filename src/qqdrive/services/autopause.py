@@ -40,6 +40,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -73,9 +74,18 @@ def load(daily_dir: str | Path) -> dict[str, Any]:
 
 
 def _save(daily_dir: str | Path, data: dict[str, Any]) -> None:
+    """原子写停机状态。
+
+    ⚠️ 这里**必须**原子：文件被截断 ⇒ `load()` 返回 `{}` ⇒ 停机标记消失 ⇒
+    每日任务继续对着已冻结的号每轮撞 20 次，正是本模块开头警告的
+    「屡教不改」加重情节（封 7 天 → 30 天 + 黑名单）。
+    tmp + os.replace 让"旧的全"或"新的全"二选一，不存在半个文件。
+    """
     p = state_path(daily_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
 
 
 def skip_reason(daily_dir: str | Path) -> str:

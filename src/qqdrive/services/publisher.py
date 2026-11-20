@@ -295,6 +295,20 @@ class Publisher:
         res = PublishResult(ok=False, guild_id=guild_id, channel_id=channel_id,
                             title=draft.title)
 
+        # ★ 授权第二道闸（2026-11-02；11-03 升级云端判定）：所有发布路径
+        #   （rollout 编排之外的直连 publish 也算）都必须持服务器签发的
+        #   短时效令牌 —— 之前只查本地 ensure()，调用侧仍是 .py 可被 patch
+        #   绕过 rollout 直连这里；现在即使被绕进 publisher，发帖前依然
+        #   要过服务器（LicenseManager 内置令牌缓存，TTL 内不重复签发，
+        #   不会把每日额度刷爆）。dry_run 与未启用授权放行。
+        lm = getattr(self, "license", None)
+        if lm is not None and not dry_run:
+            ok, why = lm.action_token("publish")
+            if not ok:
+                res.error = f"发帖许可被拒：{why}"
+                res.rejected = True
+                return res
+
         reason = self._guard.check(guild_id, channel_id)
         if reason:
             res.error = reason

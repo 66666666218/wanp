@@ -17,6 +17,7 @@ from qqdrive.channels.base import BaseChannelClient
 from qqdrive.analyzer.kouling import QuarkSignClient
 from qqdrive.core.config import AppConfig, load_config
 from qqdrive.services.collector import Collector
+from qqdrive.services.license import LicenseManager, build_from_config
 from qqdrive.services.publisher import PublishGuard, Publisher
 from qqdrive.services.resolver import Resolver
 from qqdrive.store.repository import Store
@@ -32,6 +33,8 @@ class Application:
     collector: Collector
     resolver: Resolver
     publisher: Publisher
+    #: 卡密授权；LICENSE_ENFORCE=0 时为 None（全放行）。
+    license: LicenseManager | None = None
 
     def build_agent(self, *, budget: int = 200) -> ChannelAgent:
         ctx = AgentContext(config=self.config, store=self.store, client=self.client,
@@ -92,14 +95,18 @@ def build_app(config: AppConfig | None = None, *,
     guard = PublishGuard(allowed_guilds=allowed,
                          daily_limit_per_target=cfg.publish.daily_limit,
                          count_used=store.published_today)
+    publisher = Publisher(store, client, guard,
+                          max_attempts_per_target=cfg.publish.max_attempts_per_target)
+    license_mgr = build_from_config(cfg)
+    publisher.license = license_mgr   # 第二道闸：任何直连 publish 的路径都过授权
     return Application(
         config=cfg,
         store=store,
         client=client,
         collector=Collector(store, client),
         resolver=Resolver(store, signer),
-        publisher=Publisher(store, client, guard,
-                            max_attempts_per_target=cfg.publish.max_attempts_per_target),
+        publisher=publisher,
+        license=license_mgr,
     )
 
 

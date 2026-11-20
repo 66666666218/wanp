@@ -205,6 +205,27 @@
     </div>
   </div>
 
+  <div class="panel" id="licPanel" style="margin-bottom:14px">
+    <div class="ph">软件授权<span class="tip">一码一机 · 断网可用 7 天 · 换机去授权中心自助换绑</span>
+      <span class="sp"></span><span id="licBadge" class="badge b-dim">读取中…</span>
+    </div>
+    <div class="pb">
+      <div class="runbar" id="licActive" style="display:none">
+        <span id="licInfo" style="color:var(--dim2);font-size:12px"></span>
+        <span class="sp"></span>
+        <button class="sm" id="licHb">立即校验</button>
+      </div>
+      <div class="runbar" id="licUnact">
+        <input id="licCard" placeholder="粘贴 20 位卡密" style="flex:1;min-width:180px">
+        <button class="primary" id="licAct">激活</button>
+        <span id="licMsg" style="color:var(--dim2);font-size:11.5px"></span>
+      </div>
+      <div class="warnline">本机机器码 <b class="mono" id="licMc">…</b>
+        （换机/重装系统后去 <a href="https://wanp.tian1she.xyz/console" target="_blank">授权中心</a>
+        用卡密 + 这串机器码自助换绑）</div>
+    </div>
+  </div>
+
   <div class="grid2">
     <div class="panel">
       <div class="ph">最近轮次<span class="tip" id="schedTip"></span>
@@ -1220,6 +1241,44 @@ async function planSave() {
   } finally { btn.disabled = false; }
 }
 
+/* ---------- 软件授权 ---------- */
+const _LIC_BADGE = {active:["b-ok","使用中"], grace:["b-warn","宽限期"], expired:["b-bad","已过期"],
+                    unactivated:["b-dim","未激活"], clock_tamper:["b-bad","时钟异常"]};
+async function loadLicense() {
+  try {
+    const r = await api("/api/license");
+    const d = r.data || {};
+    $("#licMc").textContent = d.machine || "-";
+    const [cls, txt] = _LIC_BADGE[d.state] || ["b-dim", d.state || "未知"];
+    const b = $("#licBadge"); b.className = "badge " + cls; b.textContent = txt;
+    if (d.state === "unactivated") {
+      $("#licUnact").style.display = ""; $("#licActive").style.display = "none";
+    } else {
+      $("#licUnact").style.display = "none"; $("#licActive").style.display = "";
+      const left = d.grace_left_days != null ? ` · 宽限剩 ${d.grace_left_days} 天` : "";
+      $("#licInfo").textContent = `卡密 ${d.card || "-"} · 到期 ${d.expires_at || "-"}${left}`;
+    }
+  } catch (e) { $("#licBadge").textContent = "读取失败"; }
+}
+$("#licAct").onclick = async () => {
+  const card = $("#licCard").value.trim();
+  if (!card) { $("#licMsg").textContent = "请输入卡密"; return; }
+  $("#licAct").disabled = true; $("#licMsg").textContent = "激活中…";
+  try {
+    const r = await api("/api/license/activate", {method:"POST", body: JSON.stringify({card})});
+    $("#licMsg").textContent = r.ok ? (r.message || "激活成功") : (r.error || "激活失败");
+    if (r.ok) $("#licCard").value = "";
+    await loadLicense();
+  } catch (e) { $("#licMsg").textContent = e.message || "激活失败"; }
+  $("#licAct").disabled = false;
+};
+$("#licHb").onclick = async () => {
+  $("#licHb").disabled = true;
+  try { await api("/api/license/heartbeat", {method:"POST", body:"{}"}); await loadLicense(); }
+  catch (e) {}
+  $("#licHb").disabled = false;
+};
+
 /* ---------- 启停 ---------- */
 async function boot() {
   try {
@@ -1236,7 +1295,7 @@ async function boot() {
     return;
   }
   await Promise.all([loadOverview(), loadRounds(), loadAccounts(), loadPool(), loadGroup(),
-                     joinAccounts(), loadPlan()]);
+                     joinAccounts(), loadPlan(), loadLicense()]);
   checkRunning();
   // 刷新页面时可能正有一个补入频道在跑（后台线程不受页面影响）—— 接上它的进度
   joinTick().then(d => { if (d && d.running) joinStartPoll(); }).catch(() => {});

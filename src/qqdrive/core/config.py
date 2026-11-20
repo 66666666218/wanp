@@ -393,6 +393,24 @@ DEFAULT_DAILY_KEYWORDS = (
 
 
 @dataclass(frozen=True, slots=True)
+class LicenseConfig:
+    """卡密授权（2026-11-02，复用 wanp.tian1she.xyz 的卡密服务）。
+
+    ⚠️ `LICENSE_ENFORCE=0` 会**整体放行**（开发/自测用）；
+    打包发布版务必保持默认的 1。
+    """
+
+    enabled: bool = field(default_factory=lambda: _env_bool("LICENSE_ENFORCE", True))
+    server: str = field(default_factory=lambda: _env_str(
+        "LICENSE_SERVER_URL", "https://wanp.tian1she.xyz"))
+    product: str = field(default_factory=lambda: _env_str("LICENSE_PRODUCT", "wanp"))
+    state_path: str = field(default_factory=lambda: _env_str(
+        "LICENSE_STATE_PATH", "data/license.json"))
+    grace_days: int = field(default_factory=lambda: _env_int("LICENSE_GRACE_DAYS", 7))
+    timeout_s: float = field(default_factory=lambda: _env_float("LICENSE_TIMEOUT_S", 10.0))
+
+
+@dataclass(frozen=True, slots=True)
 class DailyConfig:
     """每日运营编排的配置。
 
@@ -473,6 +491,7 @@ class AppConfig:
     quark: QuarkConfig = field(default_factory=QuarkConfig)
     publish: PublishConfig = field(default_factory=PublishConfig)
     daily: DailyConfig = field(default_factory=DailyConfig)
+    license: LicenseConfig = field(default_factory=LicenseConfig)
 
 
 def load_config(*, dotenv_path: str | Path = ".env") -> AppConfig:

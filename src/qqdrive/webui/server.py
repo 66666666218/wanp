@@ -46,6 +46,30 @@ _RUNNER = RoundRunner()
 _LOGIN = AccountLogin()
 _JOIN = J.JoinRunner()
 _NOTES: list[str] = []          # 自举提示（首次运行时可能非空）
+#: 卡密授权管理器：main() 里 load_dotenv 之后懒装配（LICENSE_ENFORCE=0 ⇒ None）
+_LICENSE: Any = None
+#: ⚠️ 懒装配必须加锁：看板轮询很密（前端 2s 一次），首屏同时发出
+#: `/api/overview` + `/api/license` + `/api/rounds` 三个请求，都在
+#: `_LICENSE is None` 上撞车 ⇒ 各建一个 LicenseManager。多出来的实例
+#: 带着**各自的**内存状态写同一个 `data/license.json`，可能把
+#: last_ok_server_ts 写回退（触发服务器的签名时间倒流判定 ⇒ 授权失效）。
+_LICENSE_LOCK = threading.Lock()
+
+
+def _license_mgr() -> Any:
+    global _LICENSE
+    if _LICENSE is not None:
+        return _LICENSE
+    with _LICENSE_LOCK:
+        if _LICENSE is None:          # 双重检查：拿到锁后再确认一次
+            from qqdrive.core.config import load_config
+            from qqdrive.services.license import build_from_config
+
+            mgr = build_from_config(load_config())
+            if mgr is not None:
+                mgr.start_background()   # daemon 心跳线程，重复调用有判重
+            _LICENSE = mgr
+    return _LICENSE
 
 
 # ---------- 工具 ----------
@@ -365,6 +389,11 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/join":
                 return self._json({"ok": True,
                                    "data": _JOIN.status(_as_int(q.get("since"), -1))})
+            if u.path == "/api/license":
+                lm = _license_mgr()
+                data = lm.status() if lm is not None else {
+                    "state": "off", "machine": "", "note": "LICENSE_ENFORCE=0，未启用授权"}
+                return self._json({"ok": True, "data": data})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
@@ -437,6 +466,20 @@ class Handler(BaseHTTPRequestHandler):
                 changed = _JOIN.cancel()
                 return self._json({"ok": changed,
                                    "message": "已请求停止" if changed else "没有在跑的补入群"})
+            if u.path == "/api/license/activate":
+                lm = _license_mgr()
+                if lm is None:
+                    return self._json({"ok": False,
+                                       "error": "LICENSE_ENFORCE=0，授权未启用"})
+                ok, msg = lm.activate(str(body.get("card") or ""))
+                return self._json({"ok": ok, "message": msg}, 200 if ok else 400)
+            if u.path == "/api/license/heartbeat":
+                lm = _license_mgr()
+                if lm is None:
+                    return self._json({"ok": False,
+                                       "error": "LICENSE_ENFORCE=0，授权未启用"})
+                ok, msg = lm.heartbeat(force=True)
+                return self._json({"ok": ok, "message": msg})
             return self._err("未知路径", 404)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()

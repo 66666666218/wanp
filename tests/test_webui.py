@@ -307,3 +307,180 @@ def test_round_runner_rejects_concurrent_start() -> None:
         if not r.status()["running"]:
             break
         time.sleep(0.02)
+
+
+# ---------- 卡密授权接口（2026-11-20 补）----------
+#
+# 三个路由此前**零测试**：`/api/license`（读状态）、`/api/license/activate`、
+# `/api/license/heartbeat`。它们是发版后用户唯一能自助激活的入口，
+# 走真 HTTP 打一遍，而不是只测管理器（接口拼错/字段名对不上只有这层能抓到）。
+
+
+@pytest.fixture()
+def ui_server(monkeypatch):
+    """起一个真的本机 HTTP 服务（端口 0 让系统挑），退出时干净关掉。"""
+    import threading
+
+    from qqdrive.webui import server as S
+
+    srv = S._Server(("127.0.0.1", 0), S.Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", S
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _call(base: str, S, path: str, body: dict | None = None):
+    """带 CSRF 令牌发一个请求（写接口不带头会被 403，这正是要顺带验的）。"""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    data = None if body is None else _json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        base + path, data=data,
+        headers={"X-QQ-Token": S._TOKEN,
+                 "Content-Type": "application/json"},
+        method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, _json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        return e.code, _json.loads(e.read().decode("utf-8"))
+
+
+class _FakeLic:
+    """只实现接口用到的那几个方法，行为可注入。"""
+
+    def __init__(self, *, state="active", act=(True, "激活成功"),
+                 hb=(True, "ok")):
+        self._state, self._act, self._hb = state, act, hb
+        self.started = 0
+        self.activate_calls: list[str] = []
+
+    def status(self):
+        return {"state": self._state, "product": "wanp", "machine": "m" * 32}
+
+    def activate(self, card):  # noqa: ANN001
+        self.activate_calls.append(card)
+        return self._act
+
+    def heartbeat(self, *, force=False):  # noqa: ANN001
+        assert force is True, "看板上的『立即续期』必须是强制的"
+        return self._hb
+
+    def start_background(self):
+        self.started += 1
+        return None
+
+
+def test_license_status_route(env, ui_server, monkeypatch) -> None:
+    base, S = ui_server
+    fake = _FakeLic(state="active")
+    monkeypatch.setattr(S, "_LICENSE", fake)
+
+    code, body = _call(base, S, "/api/license")
+    assert code == 200
+    assert body["ok"] is True
+    assert body["data"]["state"] == "active"
+    assert body["data"]["product"] == "wanp"
+
+
+def test_license_disabled_reports_off(env, ui_server, monkeypatch) -> None:
+    """LICENSE_ENFORCE=0（build_from_config 返回 None）时状态要明说『未启用』，
+    而不是报错 —— 前端据此隐藏激活卡片。"""
+    base, S = ui_server
+    monkeypatch.setattr(S, "_LICENSE", None)
+    monkeypatch.setattr(S, "_license_mgr", lambda: None)
+
+    code, body = _call(base, S, "/api/license")
+    assert code == 200
+    assert body["data"]["state"] == "off"
+    assert "未启用" in body["data"]["note"]
+
+
+def test_license_activate_requires_csrf(env, ui_server, monkeypatch) -> None:
+    """没有 X-QQ-Token 的跨站 POST 必须被挡（本机 CSRF 是这条链的唯一门禁）。"""
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    base, S = ui_server
+    fake = _FakeLic()
+    monkeypatch.setattr(S, "_LICENSE", fake)
+
+    req = urllib.request.Request(
+        base + "/api/license/activate",
+        data=_json.dumps({"card": "X"}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with pytest.raises(urllib.error.HTTPError) as ei:
+        urllib.request.urlopen(req, timeout=5)
+    assert ei.value.code == 403
+    assert fake.activate_calls == [], "被挡下来的请求绝不能真的去激活"
+
+
+def test_license_activate_ok_and_rejected(env, ui_server, monkeypatch) -> None:
+    base, S = ui_server
+    fake = _FakeLic(act=(True, "激活成功，到期 2027-01-01"))
+    monkeypatch.setattr(S, "_LICENSE", fake)
+
+    code, body = _call(base, S, "/api/license/activate", {"card": "  ABC-123  "})
+    assert code == 200 and body["ok"] is True
+    assert fake.activate_calls == ["  ABC-123  "], "原文透传，由管理器自己 strip"
+
+    fake._act = (False, "卡密不存在")
+    code, body = _call(base, S, "/api/license/activate", {"card": "BAD"})
+    assert code == 400 and body["ok"] is False
+    assert body["message"] == "卡密不存在"
+
+
+def test_license_heartbeat_route(env, ui_server, monkeypatch) -> None:
+    base, S = ui_server
+    fake = _FakeLic(hb=(True, "ok"))
+    monkeypatch.setattr(S, "_LICENSE", fake)
+
+    code, body = _call(base, S, "/api/license/heartbeat", {})
+    assert code == 200 and body["ok"] is True
+
+
+def test_license_mgr_is_singleton_under_concurrency(monkeypatch) -> None:
+    """首屏多请求并发打进来，只能装配出**一个** LicenseManager。
+
+    ⚠️ 不加锁时每个线程各建一个：多出来的实例带着各自的内存状态写同一个
+    data/license.json，可能把 last_ok_server_ts 写回退 ⇒ 服务器判签名时间
+    倒流 ⇒ 授权失效。这里用「构建时故意慢」把竞态放大到必然发生。
+    """
+    import threading
+    import time
+
+    from qqdrive.webui import server as S
+
+    built: list[object] = []
+
+    class SlowLic(_FakeLic):
+        pass
+
+    def slow_build(_cfg):  # noqa: ANN001
+        time.sleep(0.05)          # 给其它线程撞进临界区的窗口
+        obj = SlowLic()
+        built.append(obj)
+        return obj
+
+    monkeypatch.setattr(S, "_LICENSE", None)
+    monkeypatch.setattr("qqdrive.core.config.load_config", lambda: object())
+    monkeypatch.setattr("qqdrive.services.license.build_from_config", slow_build)
+
+    got: list[object] = []
+    ts = [threading.Thread(target=lambda: got.append(S._license_mgr()))
+          for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+    assert len(built) == 1, f"应只构建一次，实际 {len(built)} 次"
+    assert len({id(g) for g in got}) == 1, "所有线程必须拿到同一个实例"
+    assert built[0].started == 1, "心跳线程只能起一次"

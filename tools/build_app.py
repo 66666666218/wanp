@@ -1,7 +1,8 @@
 """把本地控制台打成单文件 exe（绿色版）。
 
-    python tools/build_app.py            # 打包
+    python tools/build_app.py            # 打包（默认先 Cython 编译授权模块）
     python tools/build_app.py --ascii    # 用 ASCII 文件名（中文名出问题时的退路）
+    python tools/build_app.py --no-cython  # 跳过机器码编译（调试用）
 
 产物：`dist/QQ频道运营台.exe`（约 20~40 MB，双击即用，**开一个窗口，不开浏览器**）。
 
@@ -34,8 +35,32 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ascii", action="store_true", help="用 ASCII 文件名")
     ap.add_argument("--name", default="", help="覆盖 exe 名字（不含 .exe）")
+    ap.add_argument("--no-cython", dest="no_cython", action="store_true",
+                    help="跳过 Cython 机器码编译（调试用）")
     args = ap.parse_args()
 
+    # 🔒 防逆向：把授权闸（license/rollout/publisher）编译成 .pyd 机器码，
+    #    打包期间把 .py 源码临时挪走 —— exe 里只留机器码，没有可反编译的源码。
+    #    finally 保证：PyInstaller 无论成败，.py 都会还原回 src/。
+    sys.path.insert(0, str(ROOT / "tools"))
+    import cythonize_build
+
+    moved: list[tuple[Path, Path]] = []
+    if not args.no_cython:
+        for pyd in cythonize_build.compile_modules():
+            print("  ✓", pyd, flush=True)
+        moved = cythonize_build.stash_sources()
+        if moved:
+            print(f"[cython] 打包期挪走 {len(moved)} 个 .py 源码（打包后自动还原）", flush=True)
+    try:
+        return _run_pyinstaller(args, moved)
+    finally:
+        if moved:
+            cythonize_build.restore_sources(moved)
+            print("[cython] .py 源码已还原", flush=True)
+
+
+def _run_pyinstaller(args: argparse.Namespace, moved: list[tuple[Path, Path]]) -> int:
     name = args.name or ("qqdrive-console" if args.ascii else "QQ频道运营台")
     sep = ";" if sys.platform == "win32" else ":"
 

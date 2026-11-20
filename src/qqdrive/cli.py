@@ -227,6 +227,16 @@ async def _publish(guild_id: str, channel_id: str, limit: int, style: str,
             _err("[失败] 没有可用素材")
             return 1
 
+        # ★ 发帖执行许可（与 rollout 同一道闸）：这条单发路径以前不走
+        #   rollout，是个绕过口 —— 没有有效授权连一条都不许发。
+        lm = app.license
+        if lm is not None and not dry_run:
+            ok, why = lm.action_token("publish")
+            if not ok:
+                _err(f"[授权] ❌ {why} —— 不发（执行许可在授权服务器手里）")
+                return 1
+            _err("[授权] 发帖许可 ok")
+
         ok = fail = 0
         from qqdrive.services.group_invite import resolve as _resolve_invite
 
@@ -295,6 +305,9 @@ async def _daily(stages: str, dry_run: bool, pan: str, style: str,
 
     picked = {s.strip() for s in stages.split(",") if s.strip()} or None
     app = build_app(need_sign_service=True)
+    # ★ 轻量化（2026-11-04）：令牌响应自带心跳签名，拿令牌 = 心跳效果，
+    #   每日任务不再需要独立的心跳请求（每客户端每天 24 → 16 次）。
+    #   （11-04 事故的心跳修复由此替代；_self_heal 仍是宽限用尽的兜底。）
     runner = DailyRunner(app, dry_run=dry_run, log=_err, pan=pan, style=style,
                          rollout_targets=targets, rollout_per=per)
     try:

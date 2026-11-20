@@ -12,6 +12,7 @@
 
 - [一、约定](#一约定)
 - [二、本系统 REST 接口](#二本系统-rest-接口)
+  - [2.0 本机运营台接口（现行实现）](#20-本机运营台接口现行实现)
   - [2.1 频道与版块](#21-频道与版块)
   - [2.2 采集任务](#22-采集任务)
   - [2.3 帖子数据](#23-帖子数据)
@@ -67,7 +68,105 @@
 
 ## 二、本系统 REST 接口
 
-### 2.1 频道与版块
+> ⚠️ **2026-11-20 更正：下面 2.1–2.8 的 `/api/v1/*` 是早期设计稿，代码里没有实现**
+> （`grep -rn "api/v1" src/` 零命中）。当前**唯一在跑**的对外接口是
+> **2.0 本机运营台接口**（`http.server`，只绑 `127.0.0.1`），见下节。
+> 2.1–2.8 保留作未来开放 REST 层时的规格参考。
+
+### 2.0 本机运营台接口（现行实现）
+
+实现在 `src/qqdrive/webui/server.py`（`Handler.do_GET` / `do_POST` / `do_PUT`）。
+
+**通用约定**
+
+| 项 | 约定 |
+| --- | --- |
+| 监听地址 | `127.0.0.1:8765` 起顺延找空位；**不对外** |
+| 响应格式 | `{"ok": true, "data": …}` / `{"ok": false, "error"/"message": …}` |
+| 读接口 | `GET`，无鉴权 |
+| 写接口 | `POST`/`PUT`，必须带 `X-QQ-Token: <页面注入的令牌>` |
+| CSRF 二次校验 | `Origin`/`Referer` 若是本机之外的主机 ⇒ 403 |
+| 状态码 | `200` 成功 / `400` 业务拒绝 / `403` CSRF·令牌失败 / `404` 未知路径 / `409` 互斥占用 / `413` 请求体过大 / `500` 内部错误 |
+
+**读接口（GET）**
+
+| 接口名称 | 路径 | 参数 | 说明 |
+| --- | --- | --- | --- |
+| 健康检查 | `/api/health` | — | 返回数据根目录与自举提示 |
+| 首屏大数字 | `/api/overview` | — | 今日发帖、存活率、池子规模等 |
+| 轮次列表 | `/api/rounds` | `n`（默认 12） | 按 `run.log` 的 `run at` 切轮统计 |
+| 计划任务 | `/api/plan` | — | 调度时间、下一轮、今日进度、可调参数 |
+| 发帖号池 | `/api/accounts` | — | 各号启用/冻结状态 |
+| 频道池 | `/api/pool` | — | `publish_target` 台账 |
+| 黑名单 | `/api/blocklist` | — | 版块级不可发记录 |
+| 投放目标 | `/api/targets` | — | 按存活率排序的目标清单 |
+| 日志尾随 | `/api/log` | `offset`（-1 = 全部） | 增量拉 `run.log` |
+| 日报 | `/api/report` | `name`（空 = 最新） | `data/daily/*.md` |
+| 跑一轮状态 | `/api/run/status` | `since`（行号） | 增量拉本轮日志 + 报告 |
+| 扫码登录 | `/api/account/login` | — | 含 `suggest`（建议别名） |
+| 群引流设置 | `/api/group` | — | 文案、链接、二维码状态 |
+| 补入频道 | `/api/join` | `since` | 补群任务进度 |
+| **卡密状态** | `/api/license` | — | `state` ∈ `unactivated`/`active`/`grace`/`expired`/`clock_tamper`；未启用时为 `off` |
+
+**`/api/license` 响应示例**
+
+```json
+{
+  "ok": true,
+  "data": {
+    "state": "active",
+    "machine": "0123456789abcdef0123456789abcdef",
+    "product": "wanp",
+    "server": "https://wanp.tian1she.xyz",
+    "card": "14f4…58e0",
+    "expires_at": "2027-01-01 00:00:00",
+    "last_ok_server_ts": "2026-11-20 09:00:00",
+    "grace_left_days": 1.0
+  }
+}
+```
+
+> `LICENSE_ENFORCE=0`（`build_from_config` 返回 `None`）时返回
+> `{"state": "off", "machine": "", "note": "LICENSE_ENFORCE=0，未启用授权"}`。
+> `unactivated` 分支只含 `state/machine/product/server` 四个字段。
+
+**写接口（POST/PUT，均需 `X-QQ-Token`）**
+
+| 接口名称 | 方式 | 路径 | 请求体 | 说明 |
+| --- | --- | --- | --- | --- |
+| 跑一轮 | `POST` | `/api/run` | `{dry_run?, targets?, stages?}` | 与补群互斥，占用时 409 |
+| 设频道来源 | `POST` | `/api/pool/source` | `{guild_id, source}` | 台账「来源」备注 |
+| 调运营参数 | `POST` | `/api/plan/params` | 见 `plan.set_params` | 改 `.env` 中的运营参数 |
+| 启动扫码登录 | `POST` | `/api/account/login` | `{label?}` | 返回二维码路径 |
+| 取消扫码 | `POST` | `/api/account/login/cancel` | — | |
+| 撤销黑名单 | `POST` | `/api/unblock` | `{guild_id, channel_id}` | |
+| 存群引流 | `POST` | `/api/group` | `{caption?, url?, drop_qr?}` | 写入 `.env` |
+| 补群预演 | `POST` | `/api/join/plan` | `{label?}` | 只查不写 |
+| 启动补群 | `POST` | `/api/join/start` | `{label?, gap?, limit?}` | 与跑一轮互斥 |
+| 停止补群 | `POST` | `/api/join/cancel` | — | |
+| **激活卡密** | `POST` | `/api/license/activate` | `{card}` | 同机重复激活 = 续期 |
+| **立即心跳** | `POST` | `/api/license/heartbeat` | `{}` | 强制联系服务器续期 |
+| 上传二维码 | `PUT` | `/api/group/qr` | 原始图片字节 | 头 `X-File-Name`；上限 `G.MAX_QR_BYTES` |
+
+**`/api/license/activate` 请求/响应示例**
+
+```json
+// 请求
+{ "card": "ABCD-1234-EFGH-5678" }
+
+// 成功 200
+{ "ok": true, "message": "激活成功，到期 2027-01-01 00:00:00" }
+
+// 失败 400（卡密错 / 已被禁用 / 机器码不符 / 服务器不可达）
+{ "ok": false, "message": "卡密不存在" }
+```
+
+> ⚠️ 写接口的 `X-QQ-Token` 每次启动随机生成并注入页面；**没有它一律 403**。
+> 这是本机服务的唯一门禁（另有 Origin/Referer 校验），不能省。
+
+---
+
+### 2.1 频道与版块（⚠️ 设计稿，未实现）
 
 | 接口名称 | 方式 | 路径 | 说明 |
 | --- | --- | --- | --- |
@@ -946,6 +1045,8 @@ tools/daily.bat                                  执行入口（参数原样透�
 
 | 版本 | 日期 | 变更点 |
 | --- | --- | --- |
+| v0.6.0 | 2026-11-20 | **新增 2.0 本机运营台接口**（现行实现）：15 个 GET + 13 个写接口的真实路径/参数/鉴权口径，含卡密三接口（`/api/license`、`/activate`、`/heartbeat`）；<br>**标注 2.1–2.8 为未实现的设计稿**（代码中无 `/api/v1` 路由），保留作未来开放 REST 层规格；<br>补 `X-QQ-Token` + Origin 双重 CSRF 校验说明与 400/403/409/413 状态码 |
+| v0.5.0 | 2026-11-04 | 补充卡密授权链路（`/activate`、`/heartbeat`、`/action_token`、`/publish/report` 的云端判定口径） |
 | v0.4.0 | 2026-10-12 | **新增每日运营编排**（第五节）：`daily` 命令九个阶段；<br>新增 `publish_target` 台账 —— 发成功一次即进入下一轮白名单，**新频道自动纳入投放**；<br>存活率归零自动退役（样本 <3 条不动手，防过拟合）；<br>新增 Windows 计划任务（`tools/daily.bat` + `install-daily-task.ps1`）；<br>新增 `services/{daily,prospector,rollout}.py`；修 `upsert_channel` 的 `joined` 被搜索结果降级 |
 | v0.3.0 | 2026-10-12 | **新增迅雷网盘通道**（第四节）：`xunlei verify/list/share` 三条命令；<br>复用 `D:\code\redian` 的 `xunlei_transfer`（`refresh_token` 兑一次就轮换，不能自己存一份）；<br>**简介口径**：复制进素材目录再分享目录，失败回退为并进清单，已存在则跳过（幂等） |
 | v0.2.0 | 2026-10-11 | **通道切换**：废弃 QQ 开放平台机器人接口，改为腾讯频道 CLI / MCP 网关；<br>新增「读接口清单 / 写接口清单 / MCP 协议 / CLI 降级通道」；<br>新增采集、分析、Agent、资源链接等本系统接口；<br>新增 `42900`、`50201` 错误码与频道 retCode 表 |

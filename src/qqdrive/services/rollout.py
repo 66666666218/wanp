@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import random
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -172,6 +173,19 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
     stats = RolloutStats(targets=len(targets))
     if not targets:
         return stats
+
+    # ★ 发帖执行许可（2026-11-02 卡密系统）：每轮投放开始前必须从授权
+    #   服务器（wanp.tian1she.xyz）换到一枚服务器私钥签名的短时效令牌。
+    #   启动闸跑在客户端、理论上可被 patch；但「发帖的执行许可」在
+    #   服务器手里 —— 禁卡 / 盗版客户端在这里现行，离线 patch 没用。
+    #   dry_run（测试）与 LICENSE_ENFORCE=0（app.license=None）都放行。
+    lm = getattr(app, "license", None)
+    if lm is not None and not dry_run:
+        ok, why = lm.action_token("publish")
+        if not ok:
+            log(f"[授权] ❌ {why} —— 本轮不发（执行许可在服务器，重启也没用）")
+            return stats
+        log("[授权] 发帖许可 ok")
 
     # ★ 把日志接到 Publisher 上 —— 否则「暂无权限但**不**拉黑」这个判断
     #   在日志里完全看不见，跟版块级拒绝长得一模一样（2026-10-16 就是这样
@@ -360,6 +374,11 @@ async def rollout(app: Any, targets: list[Target], *, per: int = 3,
         f"其它失败 {stats.fail}"
         + (f" · 冻结 {stats.frozen}" if stats.frozen else "")
         + (f" · 替补 {stats.substituted}" if stats.substituted else ""))
+    # ★ 云端记账（2026-11-02）：本轮实际发布数回报授权服务器 —— 用量审计 +
+    #   异常量自动打标。fire-and-forget（回执失败不影响任何业务）。
+    if lm is not None and not dry_run and getattr(stats, "ok", 0) > 0:
+        threading.Thread(target=lm.report_publish, args=(stats.ok,),
+                         name="license-report", daemon=True).start()
     return stats
 
 
