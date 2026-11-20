@@ -381,19 +381,12 @@ def _first_pass_rewrites(plan, *, cd, sw, art, mode, min_images, bench_note,
     return results
 
 
-def process(
-    cd: Candidate,
-    variants: int = 1,
-    style: str = "auto",
-    push: bool = False,
-    extra_instruction: str = "",
-    min_chars: int = 120,
-    theme: str = "auto",
-    force_mode: str = "auto",
-    account_id: int = 0,
-    allow_blocked: bool = False,
-) -> list[Task]:
-    """处理一篇; variants>1 时出多版供挑选(文字风格 + 排版主题双重区分)。返回每版对应的 Task。"""
+def _preflight(cd: Candidate, account_id: int, allow_blocked: bool) -> tuple[int, bool]:
+    """出稿前置闸: 号归一 → 内容红线 → 出口隔离。
+
+    返回 (归一后的 account_id, 是否继续)。False = 这篇不该出稿, 调用方直接 `return []`。
+    ★ 这三道都必须放在**抓 mp 之前**, 否则会白花 token 写一篇注定不能发的稿。
+    """
     # ★ account_id=0(CLI"没指定")归一成默认号的真实 id: 任务归属、防重投登记、
     #   按号进度全部落真号, 不停留影子号 0(与 decider.apply / dispatch 同步归一)。
     if not account_id:
@@ -404,28 +397,25 @@ def process(
     ban = filters.blocked_reason(cd.title)
     if ban and not allow_blocked:
         _log(f"  ✗ 跳过(内容红线): {ban} —— {cd.title[:44]}")
-        return []
+        return account_id, False
     # 0.1) 出口隔离: 多个在用号共用本机 IP 时按 EGRESS_GUARD 决定拦/提示。
     #      ★ 放在这里而不是只放 push_draft: `main.py run` 不投递时也会白花 token
     #        写一篇注定不能发的稿; 出稿前就挡掉更省。
     ok, egress_why = egress.guard(account_id, force=allow_blocked)
     if not ok:
         _log(f"  ✗ 跳过(出口隔离): {egress_why}")
-        return []
+        return account_id, False
     if egress_why and settings.egress_guard != "off":
         _log(f"  ! 出口隔离提示: {egress_why}")
-    # 0.5) 没有我方链接的资源稿直接拒绝 —— 发出去等于替别人引流, 也白花 token。
-    #      ★ decider 已经用 blocks 拦了, 但 `main.py run` / `batch()` 不经过 decider;
-    #        这里必须再兜一道, 而且要在抓 mp 之前就拦, 省一次请求。
-    mine_list = link_swap.mine_links(cd.my_pan_urls)
-    if not mine_list:
-        if cd.my_pan_urls:
-            _log(f"  ! redian 的 my_pan_urls 有值但不是可用链接"
-                 f"({cd.my_pan_urls[0][:40]}), 按无链接处理")
-        raise RuntimeError(
-            "没有我方可用网盘链接(redian 的 my_pan_urls 为空或全是报错文本), "
-            "已拒绝出稿; 请先在 redian 完成转存"
-        )
+    return account_id, True
+
+
+def _load_article(cd: Candidate, min_chars: int) -> tuple[Article, bool, bool]:
+    """抓原文并判定两个安全基准。返回 (art, no_source, basis_ok)。
+
+    no_source: 抓取失败/降级后仍没有正文 —— 提示词必须禁止编造具体细节。
+    basis_ok : 原文是否够长够全(仅 mp 全文且 ≥阈值), 决定 safe 能否自动投放。
+    """
     # 1) 抓全文
     #    ★ 默认实时抓 mp —— 但 redian 已经采集过一次了, 能不能直接吃它的?
     #      实测: wechat_articles.content 2472 篇里 66% 不足 200 字, 是摘要不是全文,
@@ -471,12 +461,17 @@ def process(
         _log(f"  · 原创度基准不可信(来源 {art.source}, {art.word_count} 字): "
              f"只有 mp 全文且 ≥{settings.orig_basis_min_chars} 字, "
              f"判出的 safe 才允许自动投放")
+    return art, no_source, basis_ok
 
-    # 2) 换链 → 占位符
-    #    ★ 我方链接先过一遍"是不是真链接"的筛: redian 的 my_pan_urls 里混着
-    #      "⚠️源分享已被封(41031),未转存" 这类报错文本(实测 23 条), 拿它去替换
-    #      会把别人的链接换成一段报错文字, 稿子直接废掉。
-    # mine_list 已在入口校验并保留(没有我方链接的稿不会走到这里)
+
+def _swap_links(cd: Candidate, art: Article, mine_list: list[str]):
+    """把原文里的网盘链接换成我方占位符。返回 swap 结果(sw)。
+
+    ★ 我方链接先过"是不是真链接"的筛: redian 的 my_pan_urls 里混着
+      "⚠️源分享已被封(41031),未转存" 这类报错文本(实测 23 条), 拿它去替换
+      会把别人的链接换成一段报错文字, 稿子直接废掉。
+    mine_list 已在入口校验并保留(没有我方链接的稿不会走到这里)。
+    """
     sw = link_swap.swap(art.text, art.html, cd.pan_urls, mine_list, use_placeholder=True)
     if not sw.placeholders and mine_list:
         sw.placeholders["[[LINK:0]]"] = mine_list[0]
@@ -491,16 +486,17 @@ def process(
         _log(f"  ! 正文残留 {len(sw.leftover)} 个他人网盘链, 将在出稿前强制换成我方链接")
     if sw.notes:
         _log(f"  · 另有 {len(sw.notes)} 个未登记盘链已被兜底换成我方链接, 建议核对该资源是否对得上")
+    return sw
 
-    # 默认按原文字数自动选模式; 显式指定 force_mode 时以用户为准
-    mode = force_mode if force_mode in ("rewrite", "expand") else (
-        "rewrite" if art.word_count >= 800 else "expand")
-    min_images = target_images(art.text, len(art.images))
-    if min_images != settings.min_images:
-        _log(f"  配图策略: 按选题类型上调 → 目标 {min_images} 张"
-             f"(原文可用 {len(art.images)} 张)")
+
+def _build_context(cd: Candidate, sw, account_id: int, extra_instruction: str) -> dict:
+    """构建洗稿提示词的全部上下文(对标 / 跨平台参考 / 同资源 / 记忆 / 标题工艺)。
+
+    返回 dict, 由 process 解包使用。抽出来只为把"提示词素材收集"与"逐版出稿"
+    两条关注点分开 —— 本函数没有任何写库副作用。
+    """
+    # 默认按原文字数自动选模式由调用方决定, 这里只负责素材。
     # 2.5) 对标画像: 同类内容在市场上是什么标题/多长/几个号在发
-    #      —— 洗稿时把"这类东西长什么样"告诉模型, 而不是只给它这一篇原文
     bprof = benchmark.profile(cd)
     bench_note = benchmark.render(bprof)
     if bprof.enough:
@@ -559,6 +555,120 @@ def process(
             _log(f"  标题规律: {tprof.summary()}")
     base_extra = (extra_instruction + "\n" + same_note + "\n" + mem_hint
                   + "\n" + title_hint).strip()
+    return {"bprof": bprof, "bench_note": bench_note,
+            "refprof": refprof, "ref_note": ref_note,
+            "tcore": tcore, "tprof": tprof, "is_resource": is_resource,
+            "base_extra": base_extra}
+
+
+def _resolve_cover(*, art, cookie_acct, can_local_img, cd, no, tcore, is_resource,
+                   out, d, slug) -> str:
+    """出稿封面: 只允许"能和本文对应"的来源。
+
+      ① 原文封面（mp 页 msg_cdn_url，天然就是这篇文章的封面）
+      ①.5 原文封面裁成 2.35:1 后重新上传（去边、统一比例）
+      ② 同资源 / 高相似文章封面（不跨类目）
+      ③ 本地按标题生成封面并上传 CDN
+    ★ 不再从成品 HTML 抠"正文首图"当封面：实测首图常是关注横幅/网盘二维码/
+      从别处借来的配图，和文章对不上。
+    """
+    cover = art.cover
+    if (cover.startswith(("http://", "https://")) and cookie_acct
+            and "qlogo.cn" not in cover):
+        from pipeline import image_pick
+        prepared = image_pick.prepare_cover(cookie_acct, cover)
+        if prepared:
+            cover = prepared
+            _log(f"  · v{no} 封面已按 2.35:1 裁切并上传")
+    if cover and not cover.startswith(("http://", "https://")) and not can_local_img:
+        _log(f"  · v{no} 本地封面无法上传, 改为借同题材 CDN 封面")
+        cover = ""
+    if not cover and settings.cover_borrow:
+        picked = cover_pick.best_cover(
+            cd, days=settings.cover_borrow_days,
+            limit=settings.cover_borrow_limit,
+            min_read=settings.cover_borrow_min_read,
+            allow_category=False)
+        if picked.ok:
+            cover = picked.url
+            _log(f"  · v{no} 封面: {picked.note}")
+    if not cover:
+        # 最后兜底：本地生成一张 2.35:1 的品牌封面；cookie 路线先传 CDN。
+        # 标题用**资源名**而不是整句标题 —— 900x383 的封面上塞不下 30 个字，
+        # 塞满的结果是把 "WinDynamicDesktop" 和 "Tiny11 Builder" 拦腰截断。
+        from core.cover import make_cover
+        cover_title = (tcore if is_resource and 3 <= len(tcore) <= 18
+                       else out.title) or out.title
+        cp = make_cover(cover_title, d / f"{slug}_cover.jpg", out.digest[:20])
+        if cp and cookie_acct:
+            try:
+                data = Path(cp).read_bytes()
+            except Exception:  # noqa: BLE001
+                data = b""
+            r = mp_draft.upload_cdn_image(cookie_acct, data, Path(cp).name) if data else None
+            if r and r.ok:
+                cover = r.media_id
+                _log(f"  · v{no} 已生成并上传封面（2.35:1）")
+            else:
+                _log(f"  · v{no} 封面生成成功但上传失败 → 投放时会借同号已有封面")
+        elif cp:
+            cover = str(cp)
+            _log(f"  · v{no} 已生成封面: {Path(cp).name}")
+    return cover
+
+
+def process(
+    cd: Candidate,
+    variants: int = 1,
+    style: str = "auto",
+    push: bool = False,
+    extra_instruction: str = "",
+    min_chars: int = 120,
+    theme: str = "auto",
+    force_mode: str = "auto",
+    account_id: int = 0,
+    allow_blocked: bool = False,
+) -> list[Task]:
+    """处理一篇; variants>1 时出多版供挑选(文字风格 + 排版主题双重区分)。返回每版对应的 Task。"""
+    # 0) 前置闸: 号归一 / 内容红线 / 出口隔离
+    account_id, keep = _preflight(cd, account_id, allow_blocked)
+    if not keep:
+        return []
+    # 0.5) 没有我方链接的资源稿直接拒绝 —— 发出去等于替别人引流, 也白花 token。
+    #      ★ decider 已经用 blocks 拦了, 但 `main.py run` / `batch()` 不经过 decider;
+    #        这里必须再兜一道, 而且要在抓 mp 之前就拦, 省一次请求。
+    mine_list = link_swap.mine_links(cd.my_pan_urls)
+    if not mine_list:
+        if cd.my_pan_urls:
+            _log(f"  ! redian 的 my_pan_urls 有值但不是可用链接"
+                 f"({cd.my_pan_urls[0][:40]}), 按无链接处理")
+        raise RuntimeError(
+            "没有我方可用网盘链接(redian 的 my_pan_urls 为空或全是报错文本), "
+            "已拒绝出稿; 请先在 redian 完成转存"
+        )
+    # 1) 抓全文 + 原文可信度判定
+    art, no_source, basis_ok = _load_article(cd, min_chars)
+
+    # 2) 换链 → 占位符
+    sw = _swap_links(cd, art, mine_list)
+
+    # 默认按原文字数自动选模式; 显式指定 force_mode 时以用户为准
+    mode = force_mode if force_mode in ("rewrite", "expand") else (
+        "rewrite" if art.word_count >= 800 else "expand")
+    min_images = target_images(art.text, len(art.images))
+    if min_images != settings.min_images:
+        _log(f"  配图策略: 按选题类型上调 → 目标 {min_images} 张"
+             f"(原文可用 {len(art.images)} 张)")
+    # 2.5~2.7) 提示词上下文: 对标 / 跨平台参考 / 同资源 / 记忆 / 标题工艺
+    ctx = _build_context(cd, sw, account_id, extra_instruction)
+    bprof = ctx["bprof"]
+    bench_note = ctx["bench_note"]
+    refprof = ctx["refprof"]
+    ref_note = ctx["ref_note"]
+    tcore = ctx["tcore"]
+    tprof = ctx["tprof"]
+    is_resource = ctx["is_resource"]
+    base_extra = ctx["base_extra"]
 
     plan = variant_plan(variants, lead=style) if variants > 1 else [(style, None)]
     tplan = theme_plan(len(plan), theme)
@@ -871,54 +981,10 @@ def process(
             (d / f"{slug}_preview.html").write_text(prev, encoding="utf-8")
 
             # ---- 封面: 只允许"能和本文对应"的来源 ----
-            #  ① 原文封面（mp 页 msg_cdn_url，天然就是这篇文章的封面）
-            #  ①.5 原文封面裁成 2.35:1 后重新上传（去边、统一比例）
-            #  ② 同资源 / 高相似文章封面（不跨类目）
-            #  ③ 本地按标题生成封面并上传 CDN
-            # ★ 不再从成品 HTML 抠"正文首图"当封面：实测首图常是关注横幅/
-            #   网盘二维码/从别处借来的配图，和文章对不上。
-            cover = art.cover
-            if (cover.startswith(("http://", "https://")) and cookie_acct
-                    and "qlogo.cn" not in cover):
-                from pipeline import image_pick
-                prepared = image_pick.prepare_cover(cookie_acct, cover)
-                if prepared:
-                    cover = prepared
-                    _log(f"  · v{no} 封面已按 2.35:1 裁切并上传")
-            if cover and not cover.startswith(("http://", "https://")) and not can_local_img:
-                _log(f"  · v{no} 本地封面无法上传, 改为借同题材 CDN 封面")
-                cover = ""
-            if not cover and settings.cover_borrow:
-                picked = cover_pick.best_cover(
-                    cd, days=settings.cover_borrow_days,
-                    limit=settings.cover_borrow_limit,
-                    min_read=settings.cover_borrow_min_read,
-                    allow_category=False)
-                if picked.ok:
-                    cover = picked.url
-                    _log(f"  · v{no} 封面: {picked.note}")
-            if not cover:
-                # 最后兜底：本地生成一张 2.35:1 的品牌封面；cookie 路线先传 CDN。
-                # 标题用**资源名**而不是整句标题 —— 900x383 的封面上塞不下 30 个字，
-                # 塞满的结果是把 "WinDynamicDesktop" 和 "Tiny11 Builder" 拦腰截断。
-                from core.cover import make_cover
-                cover_title = (tcore if is_resource and 3 <= len(tcore) <= 18
-                               else out.title) or out.title
-                cp = make_cover(cover_title, d / f"{slug}_cover.jpg", out.digest[:20])
-                if cp and cookie_acct:
-                    try:
-                        data = Path(cp).read_bytes()
-                    except Exception:  # noqa: BLE001
-                        data = b""
-                    r = mp_draft.upload_cdn_image(cookie_acct, data, Path(cp).name) if data else None
-                    if r and r.ok:
-                        cover = r.media_id
-                        _log(f"  · v{no} 已生成并上传封面（2.35:1）")
-                    else:
-                        _log(f"  · v{no} 封面生成成功但上传失败 → 投放时会借同号已有封面")
-                elif cp:
-                    cover = str(cp)
-                    _log(f"  · v{no} 已生成封面: {Path(cp).name}")
+            cover = _resolve_cover(
+                art=art, cookie_acct=cookie_acct, can_local_img=can_local_img,
+                cd=cd, no=no, tcore=tcore, is_resource=is_resource,
+                out=out, d=d, slug=slug)
 
             t.new_title = out.title
             t.digest = out.digest
