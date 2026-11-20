@@ -50,12 +50,14 @@ class CloudLicenseScheduler:
                 _log(f"  ! 云端卡密心跳失败: {reason}")
                 self._last_reason = reason
             return {"ok": False, "reason": reason}
-        self._last_ok = time.time()
         if not st.valid:
+            # ★ 不能在无效分支更新 _last_ok —— 它表示"最后一次**成功**心跳",
+            #   服务端明确说卡密过期/吊销时联网是通的, 但授权已经不是成功状态。
             if st.reason != self._last_reason:
                 _log(f"  ! 云端卡密不可用: {st.reason}")
                 self._last_reason = st.reason
             return {"ok": False, "reason": st.reason}
+        self._last_ok = time.time()
         if self._last_reason:
             _log("  ✓ 云端卡密已恢复")
             self._last_reason = ""
