@@ -46,10 +46,10 @@ from server.routers import (
     team,
 )
 from server.routers import (
-    jobs as jobs_router,
+    cloud_license as cloud_license_router,
 )
 from server.routers import (
-    cloud_license as cloud_license_router,
+    jobs as jobs_router,
 )
 from server.routers import (
     license as license_router,

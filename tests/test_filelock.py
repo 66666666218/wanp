@@ -1,8 +1,6 @@
 """跨进程续期锁。"""
 from __future__ import annotations
 
-import pytest
-
 from config.settings import settings
 from core import filelock
 from publishers import mp_renew

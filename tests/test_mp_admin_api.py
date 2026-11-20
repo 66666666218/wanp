@@ -9,7 +9,6 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from config.settings import settings
-from core import db
 from publishers import mp_session, mp_store
 from publishers.mp_session import MPAccount
 from server.main import create_app

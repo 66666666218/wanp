@@ -45,8 +45,7 @@ from core.filelock import try_lock
 from core.log import log as _log
 from publishers import mp_session, mp_store
 from publishers.mp_draft import _fingerprint
-from publishers.mp_session import (MP, MPAccount, _cookies_to_dict, _safe_json,
-                                   cookiejar_from_dict, session_from)
+from publishers.mp_session import MP, MPAccount, _cookies_to_dict, _safe_json, cookiejar_from_dict, session_from
 
 SWITCH_URL = MP + "/cgi-bin/switchacct"
 # 201501 = 未授权使用切换账号能力（permit=0 时服务端固定返回）
@@ -151,9 +150,9 @@ def acct_info(acct: MPAccount, s=None, token: str = "") -> AcctInfo:
     info.permit = str(ctx.get("account_switch_permit") or "0") == "1"
     items = ((j.get("biz_list") or {}).get("list") or [])
     info.visible_accounts = len(items)
-    info.visible_wxa = len(((j.get("wxa_list") or {}).get("list") or []))
-    info.visible_service = len(((j.get("service_biz_list") or {}).get("list") or []))
-    info.visible_products = len(((j.get("wxproduct_list") or {}).get("list") or []))
+    info.visible_wxa = len((j.get("wxa_list") or {}).get("list") or [])
+    info.visible_service = len((j.get("service_biz_list") or {}).get("list") or [])
+    info.visible_products = len((j.get("wxproduct_list") or {}).get("list") or [])
     info.account_names = [str(x.get("nickname") or x.get("username") or "")
                           for x in items if (x.get("nickname") or x.get("username"))]
     info.accounts = [{

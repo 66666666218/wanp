@@ -19,7 +19,7 @@ import pytest
 
 from config.settings import settings
 from core.accounts import Account
-from publishers import dispatch, mp_draft, mp_store
+from publishers import dispatch, mp_draft
 from publishers.mp_session import MPAccount
 from publishers.wechat_draft import DraftError, DraftResult, NotConfigured
 

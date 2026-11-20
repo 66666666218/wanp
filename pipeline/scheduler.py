@@ -11,14 +11,13 @@ from __future__ import annotations
 
 import os
 import signal
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 from config.settings import settings
-from core.log import log as _log
 from core import db
+from core.log import log as _log
 from pipeline import runner
 from sources.redian_source import list_candidates
 
@@ -145,7 +144,6 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
     """
     from pipeline import cover_pick
     from publishers import dispatch as draft_sink
-    from publishers import wechat_draft
 
     # ★ 必须只取**目标号**的记录: 同资源多号分发时, 号A 已投 v1 不代表
     #   号B 也投过。以前不按号过滤, 号B 会看到号A 的 drafted 行直接返回

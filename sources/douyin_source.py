@@ -33,7 +33,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 
 from sources.redian_source import Candidate, connect_redian, resource_key
 
@@ -110,11 +109,6 @@ def clean_title(raw: str, keyword: str = "", limit: int = 60) -> str:
     return t[:limit].strip()
 
 
-def _fmt_shares(n: int) -> str:
-    n = int(n or 0)
-    return f"{n / 10000:.1f} 万" if n >= 10000 else str(n)
-
-
 def _row_to_candidate(r) -> Candidate | None:
     """一行 douyin_leads → Candidate。返回 None 表示这条素材不可用。"""
     (lid, title_raw, author, keyword, our_url, dy_url,
@@ -129,9 +123,6 @@ def _row_to_candidate(r) -> Candidate | None:
 
     # ★ 没有正文（抖音是视频）。把可得的事实做成一段"素材卡"，而不是编一段假正文。
     #   提示词那边也要看到"无原文"这件事，否则模型会自由发挥。
-    summary = (f"这个资源在抖音被 {_fmt_shares(shares)} 次转发"
-               f"（{kind or 'video'} 类内容，作者 {author or '未知'}）。"
-               f"搜索关键词是「{keyword or title}」。")
     content = (
         f"【素材来源】抖音，转发 {int(shares or 0)} 次\n"
         f"【原始标题】{str(title_raw or '').strip()[:300]}\n"

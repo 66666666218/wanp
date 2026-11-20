@@ -23,8 +23,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from publishers.mp_session import MP, UA, session_from  # noqa: E402
 from publishers import mp_store  # noqa: E402
+from publishers.mp_session import MP, UA  # noqa: E402
 
 # 编辑器页面的几种历史形态, 逐个试, 谁能打开算谁
 EDITOR_URLS = [

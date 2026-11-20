@@ -4,13 +4,14 @@ import time
 import pytest
 
 from publishers import mp_session, mp_store
-from publishers.mp_session import MPLoginError, MPAccount
+from publishers.mp_session import MPAccount, MPLoginError
 
 
 @pytest.fixture(autouse=True)
 def _fixed_key(monkeypatch):
     """固定加密密钥: 既保证确定性, 也避免测试往 .env 里自动写 key。"""
     from cryptography.fernet import Fernet
+
     import config.settings as cs
     monkeypatch.setattr(cs.settings, "mp_enc_key", Fernet.generate_key().decode())
     mp_session.reset_key_cache()
@@ -355,6 +356,7 @@ def test_key_falls_back_to_env_file_when_settings_empty(tmp_path, monkeypatch):
     ★ 这是踩过的坑: 生成新 key 会让已存的 cookie 全部解不开, 两个号得重新扫码。
     """
     from cryptography.fernet import Fernet
+
     import config.settings as cs
     good = Fernet.generate_key().decode()
     envf = _fake_root(tmp_path, monkeypatch,
@@ -372,6 +374,7 @@ def test_key_falls_back_to_env_file_when_settings_empty(tmp_path, monkeypatch):
 def test_key_takes_last_occurrence_and_never_duplicates(tmp_path, monkeypatch):
     """一个 .env 里有重复 MP_ENC_KEY 时, 取最后一条(与 python-dotenv 一致)。"""
     from cryptography.fernet import Fernet
+
     import config.settings as cs
     a, b = Fernet.generate_key().decode(), Fernet.generate_key().decode()
     envf = _fake_root(tmp_path, monkeypatch,

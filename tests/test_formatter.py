@@ -7,8 +7,7 @@
 """
 from __future__ import annotations
 
-from pipeline.formatter import (CARD_MARK, CTA_MARK, DEFAULT_THEME, to_html,
-                                to_markdown)
+from pipeline.formatter import CARD_MARK, CTA_MARK, DEFAULT_THEME, to_html, to_markdown
 from pipeline.rewriter import RewriteOutput, Section
 
 

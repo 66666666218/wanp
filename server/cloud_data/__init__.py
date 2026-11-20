@@ -6,7 +6,7 @@ from . import demand as _demand
 from . import heat as _heat
 from . import memory as _memory
 from .candidates import list_candidates
-from .db import health, redian_path, memory_path, data_age_hours
+from .db import data_age_hours, health, memory_path, redian_path
 from .demand import demand_score
 from .heat import measure as heat_measure
 from .memory import score as memory_score

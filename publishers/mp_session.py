@@ -14,16 +14,16 @@
 """
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import re
 import sys
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
-from requests.cookies import cookiejar_from_dict, get_cookie_header
+from requests.cookies import cookiejar_from_dict
 
 try:  # 加密可选: 没装也能跑(退化为 base64 混淆), 但强烈建议装
     from cryptography.fernet import Fernet
@@ -878,6 +878,7 @@ def _print_qr_ascii(png_bytes: bytes, log) -> None:
     """终端里画 ASCII 二维码, 免得为了扫码再开图片查看器。"""
     try:
         import io
+
         from PIL import Image
         im = Image.open(io.BytesIO(png_bytes)).convert("L").resize((40, 20))
         px = im.load()
@@ -1225,7 +1226,6 @@ def refresh_token(acct: MPAccount, s: requests.Session | None = None) -> tuple[s
 
 def _days_left(s: requests.Session) -> float | None:
     """从会话 jar 里读 slave 会话的剩余天数(取最早过期的关键 cookie)。"""
-    import datetime as dt
     exps = [c.expires for c in s.cookies
             if c.name in ("data_ticket", "slave_sid") and c.expires]
     if not exps:

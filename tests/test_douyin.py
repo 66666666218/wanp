@@ -7,8 +7,6 @@
 """
 from __future__ import annotations
 
-import pytest
-
 from sources import douyin_source as dy
 
 

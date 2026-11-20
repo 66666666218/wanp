@@ -12,8 +12,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from publishers.mp_session import MP, UA  # noqa: E402
 from publishers import mp_store  # noqa: E402
+from publishers.mp_session import MP, UA  # noqa: E402
 
 JS = """
 () => {

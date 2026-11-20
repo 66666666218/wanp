@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import requests as _requests
-
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 

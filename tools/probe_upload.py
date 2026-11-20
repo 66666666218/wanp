@@ -21,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from publishers import mp_store                     # noqa: E402
+from publishers import mp_store  # noqa: E402
 from publishers.mp_session import MP, session_from  # noqa: E402
 
 CANDIDATES = [

@@ -11,8 +11,6 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from core import accounts
 from publishers import probe, wechat_draft
 

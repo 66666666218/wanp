@@ -193,7 +193,7 @@ def config(account_id: int | None = Query(None, ge=0,
 def check() -> dict:
     """联网自检 —— 只有主动点"检测连通性"才会走到这里。
 
-    注意: 配了公众号凭证时会真的去取一次 access_token(结果会被缓存), 
+    注意: 配了公众号凭证时会真的去取一次 access_token(结果会被缓存),
     这不是免费的, 所以不放在 /config 里自动执行。
     """
     out: dict = {}

@@ -64,7 +64,7 @@ class Article:
                 "cover": self.cover}
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Article":
+    def from_dict(cls, d: dict) -> Article:
         return cls(**{k: d.get(k) for k in
                       ("url", "title", "author", "publish_at", "html", "text",
                        "images", "pan_links", "source", "word_count",

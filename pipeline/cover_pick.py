@@ -44,7 +44,7 @@ from sources.mp_fetcher import fetch_cover
 from sources.redian_source import Candidate, connect_redian, similar_articles
 
 #: 缓存 (article_id|res_key) → (时间, CoverPick)
-_CACHE: dict[str, tuple[float, "CoverPick"]] = {}
+_CACHE: dict[str, tuple[float, CoverPick]] = {}
 
 
 @dataclass
@@ -235,7 +235,7 @@ def make_cover_file(title: str, subtitle: str = "", key: str = "") -> str:
         return ""
     from core.cover import make_cover
 
-    digest = key or hashlib.sha1(f"{t}|{subtitle}".encode("utf-8")).hexdigest()[:16]
+    digest = key or hashlib.sha1(f"{t}|{subtitle}".encode()).hexdigest()[:16]
     p = Path("outputs/_covers") / digest / "cover.jpg"
     try:
         return make_cover(t, p, _short_subtitle(subtitle))

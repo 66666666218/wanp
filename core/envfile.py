@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """通用 .env 读写。
 
 为什么独立成模块: publishers/mp_session.py 曾经用"无脑追加"的方式写

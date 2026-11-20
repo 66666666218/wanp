@@ -5,8 +5,8 @@
     1) python tools/capture_save.py --html <任意成稿.html> --go
     2) python tools/gen_create_fields.py
 """
-import json
 import glob
+import json
 import re
 
 # 每次请求都必须换掉/清空的字段

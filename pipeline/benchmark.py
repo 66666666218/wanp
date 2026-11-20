@@ -119,8 +119,9 @@ def profile(cd: Candidate, days: int = 60, limit: int = 40) -> Profile:
         p.pct_question = round(100 * sum(("？" in t or "?" in t or "！" in t) for t in titles) / len(titles))
 
     # 最早出现距今多少天 —— 判断是"长尾还在被发"还是"一波流"
-    from core.timeutil import parse_local
     from datetime import datetime
+
+    from core.timeutil import parse_local
 
     olds = [parse_local(x.created_at) for x in peers]
     olds = [d for d in olds if d]

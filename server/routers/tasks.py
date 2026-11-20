@@ -200,7 +200,6 @@ def _push_one(row, variant: int, account_id: int | None = None) -> dict:
     """
     from pipeline import cover_pick
     from publishers import dispatch as draft_sink
-    from publishers import wechat_draft
 
     r = db.get_task(row, variant)
     if r is None:

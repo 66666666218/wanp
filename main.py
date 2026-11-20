@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 
 from config.settings import settings
-from core import db, log as _log
+from core import db
+from core import log as _log
 from sources import redian_source
 
 
@@ -68,7 +69,7 @@ def cmd_push(a: argparse.Namespace) -> int:
     # ★ 走 dispatch 而不是直连 wechat_draft: 官方 API 与 mp 后台 cookie 两条路,
     #   有哪个用哪个。直连官方 API 时, 没配 AppSecret 的号一律失败。
     from pipeline import cover_pick
-    from publishers import dispatch, wechat_draft
+    from publishers import dispatch
 
     # ★ 用 db.session(): sqlite 的 `with conn` 只管事务、不关连接, 会漏 Connections
     with db.session() as c:
@@ -592,6 +593,7 @@ def cmd_memory(a: argparse.Namespace) -> int:
         return 0
     if a.explain:
         import sqlite3
+
         from sources.redian_source import connect_redian
         try:
             with connect_redian() as c:
@@ -725,7 +727,6 @@ def cmd_decide(a: argparse.Namespace) -> int:
 
     sh = [d for d in ds if d.action == "publish"]
     ho = [d for d in ds if d.action == "hold"]
-    sk = [d for d in ds if d.action == "skip"]
 
     if a.verbose:
         for d in ds[:a.limit or 10]:
@@ -773,9 +774,7 @@ def cmd_ref(a: argparse.Namespace) -> int:
 def cmd_cover(a: argparse.Namespace) -> int:
     """研究一篇成稿可以从哪些同行文章借封面（默认只看候选，--fetch 真去抓）。"""
     from pipeline import cover_pick
-    from sources.redian_source import (_split, _split_links, connect_redian,
-                                       resource_key)
-    from sources.redian_source import Candidate
+    from sources.redian_source import Candidate, _split, _split_links, connect_redian, resource_key
 
     try:
         with connect_redian() as c:
@@ -1143,7 +1142,8 @@ def cmd_check(a: argparse.Namespace) -> int:
     # ★ mp 后台登录态号必须单独列 —— 这两张表是两回事(accounts / mp_accounts),
     #   只报前者会让"两个号都能投"看起来像"一个号都没有"。
     try:
-        from publishers import mp_draft as _mpd, mp_store as _mps
+        from publishers import mp_draft as _mpd
+        from publishers import mp_store as _mps
 
         mps = _mps.list_all()
         print(f"  mp后台登录态号: {len(mps)}")
@@ -1780,6 +1780,7 @@ def cmd_image_fix(a: argparse.Namespace) -> int:
 def cmd_mplogin(a: argparse.Namespace) -> int:
     """扫码登录一个公众号, 把登录态加密存起来(只需一次, 运营者身份也够用)。"""
     import os
+
     from publishers import mp_session, mp_store
     print("== 扫码登录公众号 ==")
     name = a.name
@@ -1818,6 +1819,7 @@ def cmd_mplogin(a: argparse.Namespace) -> int:
     # ---- 账号级浏览器身份：UA / 分辨率 / 指纹噪声 / 出口代理 ----
     # 同一账号重登复用旧 profile；新账号按 bizuin/名称稳定生成，避免多号同指纹。
     import json as _json
+
     from core import db as _db
     group = (getattr(a, "group", "") or
              (old_acct.proxy_group if old_acct else ""))
@@ -1992,7 +1994,7 @@ def cmd_cloud_license(a: argparse.Namespace) -> int:
 
 
 def cmd_mpls(a: argparse.Namespace) -> int:
-    from publishers import mp_store, mp_session
+    from publishers import mp_session, mp_store
     accts = mp_store.list_all()
     if not accts:
         print("== mp 登录态 ==")
@@ -2035,7 +2037,7 @@ def cmd_mpls(a: argparse.Namespace) -> int:
 
 
 def cmd_mpprobe(a: argparse.Namespace) -> int:
-    from publishers import mp_renew, mp_store, mp_session
+    from publishers import mp_renew, mp_session, mp_store
     accts = mp_store.list_enabled()
     if not accts:
         print("  还没有登录任何号: python main.py mplogin --name 号A")
@@ -2698,6 +2700,7 @@ def cmd_mprenew_report(a: argparse.Namespace) -> int:
     乐观、switch 成功率高不高、扫码为什么失败，都能看到，而不是靠猜。
     """
     import datetime as _dt
+
     from publishers import mp_renew, mp_store
 
     days = int(getattr(a, "days", 14) or 14)
@@ -2802,6 +2805,7 @@ def cmd_mprefresh_profile(a: argparse.Namespace) -> int:
     """
     import json as _json
     import time as _time
+
     from publishers import mp_session, mp_store
 
     acct = mp_store.get(int(getattr(a, "account", 0) or 0))
@@ -2922,6 +2926,7 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
         return 0
     if action == "check":
         import time as _time
+
         import requests as _rq
         rows = [r for r in db.list_proxies()
                 if not getattr(a, "id", 0) or int(r["id"]) == int(a.id)]
@@ -2983,6 +2988,7 @@ def cmd_mpproxy(a: argparse.Namespace) -> int:
 def cmd_mpidentity(a: argparse.Namespace) -> int:
     """账号身份体检：指纹/UA/代理/屏幕是否齐全，代理是否失败。"""
     import json as _json
+
     from core import db
     from publishers import mp_store
 
@@ -3122,8 +3128,9 @@ def _record_draft_id(html_path, media_id: str, acct) -> None:
 
 def cmd_mpdraft(a: argparse.Namespace) -> int:
     """把一篇 HTML 存进草稿箱。**只建草稿，绝不群发。**"""
-    from publishers import mp_store, mp_draft
     from pathlib import Path
+
+    from publishers import mp_store
     html_path = Path(a.html)
     if not html_path.exists():
         print(f"  ✗ 文件不存在: {html_path}")
@@ -3185,7 +3192,7 @@ def cmd_mpdraft(a: argparse.Namespace) -> int:
     #   ② 账号归一(account_id=0 → 默认号真实 id); ③ 防重复投的单一口径。
     #   手工投单篇是最容易漏闸的场景, 所以它必须和其他入口同一条路。
     from pipeline import cover_pick
-    from publishers import dispatch, wechat_draft
+    from publishers import dispatch
 
     trow = db.task_by_html_path(html_path)
     try:
@@ -3517,7 +3524,8 @@ def cmd_acctbackfill(a: argparse.Namespace) -> int:
 def cmd_mplist(a: argparse.Namespace) -> int:
     """列出草稿箱前几条, 确认稿子真进去了。"""
     import json as _json
-    from publishers import mp_store, mp_draft
+
+    from publishers import mp_draft, mp_store
     acct = mp_store.get(a.account) if a.account else mp_store.default()
     if acct is None:
         print("  ✗ 还没登录任何号")
@@ -3536,7 +3544,7 @@ def cmd_mplist(a: argparse.Namespace) -> int:
 
 
 def cmd_mpdel(a: argparse.Namespace) -> int:
-    from publishers import mp_store, mp_draft
+    from publishers import mp_draft, mp_store
     acct = mp_store.get(a.account) if a.account else mp_store.default()
     if acct is None:
         print("  ✗ 还没登录任何号")

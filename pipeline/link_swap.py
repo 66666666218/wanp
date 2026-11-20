@@ -13,12 +13,18 @@
 from __future__ import annotations
 
 import re
-
 from dataclasses import dataclass, field
 
-from core.constants import (PAN_LINK_RE, clean_url, find_pan_urls,
-                            fold_width, is_pan_url, normalize_pan,
-                            pan_identity, PAN_HOSTS)
+from core.constants import (
+    PAN_HOSTS,
+    PAN_LINK_RE,
+    clean_url,
+    find_pan_urls,
+    fold_width,
+    is_pan_url,
+    normalize_pan,
+    pan_identity,
+)
 
 _PLACEHOLDER = "[[LINK:%d]]"
 

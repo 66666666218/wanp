@@ -21,8 +21,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 
 from core.log import log as _log
-from publishers.mp_session import (MP, MPAccount, _safe_json, fetch_root_token,
-                                   session_from)
+from publishers.mp_session import MP, MPAccount, _safe_json, fetch_root_token, session_from
 
 STATS_URL = MP + "/misc/appmsganalysis"
 

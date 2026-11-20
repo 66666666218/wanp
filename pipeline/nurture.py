@@ -27,8 +27,7 @@ from core import db
 from core.cover import make_cover
 from core.log import log as _log
 from pipeline import aiflavor, compliance, dedup, filters, formatter
-from pipeline.rewriter import (RewriteError, RewriteOutput, Section, _extract_json,
-                               call_llm)
+from pipeline.rewriter import RewriteError, RewriteOutput, Section, _extract_json, call_llm
 from pipeline.runner import theme_plan
 
 
@@ -338,7 +337,7 @@ def generate(
         (d / f"{slug}.md").write_text(md, encoding="utf-8")
         (d / f"{slug}.html").write_text(html, encoding="utf-8")
         (d / f"{slug}_preview.html").write_text(prev, encoding="utf-8")
-        cover = make_cover(art.title, d / f"{slug}_cover.jpg", "原创 · 生活随笔")
+        make_cover(art.title, d / f"{slug}_cover.jpg", "原创 · 生活随笔")
 
         t = db.Task(
             article_id=aid, variant_no=1, account_id=account_id, kind="nurture",
@@ -358,7 +357,6 @@ def generate(
             try:
                 from pipeline import cover_pick
                 from publishers import dispatch as draft_sink
-                from publishers import wechat_draft
                 res = draft_sink.push_draft(
                     title=art.title, html=html, digest=art.digest,
                     # 养号稿没有原文封面 → 按标题生成，保证和图对得上。

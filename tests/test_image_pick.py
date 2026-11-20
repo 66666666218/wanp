@@ -4,8 +4,6 @@ from __future__ import annotations
 import io
 import json
 
-import pytest
-
 from publishers import mp_draft
 from publishers.mp_session import MPAccount
 
@@ -79,7 +77,7 @@ def test_to_jpeg_returns_bytes():
 
 
 def test_borrow_body_images_uploads_cropped(monkeypatch):
-    from pipeline import image_pick, cover_pick
+    from pipeline import cover_pick, image_pick
     from sources import mp_fetcher
 
     monkeypatch.setattr(cover_pick, "candidates", lambda cd, **k: [

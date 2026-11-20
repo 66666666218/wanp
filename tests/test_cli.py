@@ -18,7 +18,6 @@ import pytest
 
 import main
 
-
 #: 命令 → 必填位置参数名(没有就空元组)
 #: ★ 这张表是"对外契约": 改名/删除会让用户的历史命令失效, 只能加不能改。
 COMMANDS: dict[str, tuple[str, ...]] = {

@@ -11,12 +11,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from pipeline import originality as O  # noqa: E402
 from pipeline import link_swap  # noqa: E402
-from pipeline.formatter import (DEFAULT_THEME, count_images, ensure_images,  # noqa: E402
-                                preview_html, theme_names, to_html)
+from pipeline import originality as O  # noqa: E402
+from pipeline.formatter import (  # noqa: E402
+    DEFAULT_THEME,
+    count_images,
+    ensure_images,
+    preview_html,
+    theme_names,
+    to_html,
+)
 from pipeline.rewriter import RewriteOutput, Section, _extract_json, variant_plan  # noqa: E402
-from sources.redian_source import _score, Candidate  # noqa: E402
+from sources.redian_source import Candidate, _score  # noqa: E402
 
 SRC = ("这份PPT模板合集整理了1000套高质量模板，涵盖工作总结、项目汇报、毕业答辩、"
        "产品发布等常见场景，全部支持在线编辑和一键替换文字图表。")
@@ -164,7 +170,7 @@ class TestFormatter(unittest.TestCase):
         self.assertEqual(len({h for h in htmls.values()}), 3)
         # 每个主题都要带自己的强调色, 且链接染成主题色
         for t, h in htmls.items():
-            self.assertIn(f'href="https://pan.quark.cn/s/BBBB"', h)
+            self.assertIn('href="https://pan.quark.cn/s/BBBB"', h)
         self.assertIn("#07c160", htmls["green"])
         self.assertIn("#2f6fd0", htmls["blue"])
         self.assertIn("#e8833a", htmls["warm"])
@@ -302,8 +308,8 @@ class TestPolishGuard(unittest.TestCase):
     """润色是锦上添花, 绝不能把网盘链接弄丢"""
 
     def test_link_losing_rewrite_rejected(self):
-        from pipeline.runner import _apply_polish
         from pipeline.rewriter import RewriteOutput, Section
+        from pipeline.runner import _apply_polish
 
         out = RewriteOutput(title="t", digest="d", sections=[
             Section(type="paragraph", text="资源地址 [[LINK:0]] 自取。"),
@@ -313,8 +319,8 @@ class TestPolishGuard(unittest.TestCase):
         self.assertIn("[[LINK:0]]", out.sections[0].text)
 
     def test_safe_rewrite_applied(self):
-        from pipeline.runner import _apply_polish
         from pipeline.rewriter import RewriteOutput, Section
+        from pipeline.runner import _apply_polish
 
         out = RewriteOutput(title="t", digest="d", sections=[
             Section(type="paragraph", text="值得一提的是，这套模板挺好用。"),
@@ -430,6 +436,7 @@ class TestCover(unittest.TestCase):
 
     def setUp(self):
         import tempfile
+
         from publishers import wechat_draft
 
         self.wd = wechat_draft
@@ -506,6 +513,7 @@ class TestDupCheck(unittest.TestCase):
 
     def setUp(self):
         import tempfile
+
         from core import db as _db
 
         self.db = _db
@@ -834,10 +842,10 @@ class TestDecider(unittest.TestCase):
         self.assertEqual(s, 50.0)
 
     def test_fresh_uses_publish_at(self):
+        import time as _t
+
         from pipeline.decider import _f_fresh
         from sources.redian_source import Candidate
-
-        import time as _t
 
         now = _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime())
         old = _t.strftime("%Y-%m-%d %H:%M:%S", _t.localtime(_t.time() - 90 * 86400))

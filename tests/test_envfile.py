@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """core/envfile —— .env upsert 语义测试。
 
 背景: MP_ENC_KEY 曾因"无脑追加"在 .env 里堆出 3 条同名 key, 顺序一变

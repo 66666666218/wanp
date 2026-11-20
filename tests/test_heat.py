@@ -8,7 +8,6 @@ import pytest
 from pipeline import heat
 from pipeline.heat import Heat, cum_ratio, score_of, stage_of, verdict
 
-
 NOW = datetime(2026, 10, 21, 12, 0, 0)
 
 

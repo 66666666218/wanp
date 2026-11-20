@@ -23,8 +23,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from publishers.mp_session import MP, session_from  # noqa: E402
 from publishers import mp_store  # noqa: E402
+from publishers.mp_session import MP, session_from  # noqa: E402
 
 CREATE_URL = "/cgi-bin/operate_appmsg"
 

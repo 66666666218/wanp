@@ -5,11 +5,11 @@ rewrite_tasks: 每篇选题的每个版本一条记录(article_id + variant_no �
 """
 from __future__ import annotations
 
-import sqlite3
 import hashlib
+import sqlite3
 import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from config.settings import settings

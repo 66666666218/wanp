@@ -436,7 +436,8 @@ def radar(limit: int = 12, days: int = 14) -> list[dict]:
     #   但最新一条是 2021 年 —— 排在最前面会把人引去做一个五年前的冷题材。
     fresh = [x for x in out if x["age_days"] <= 30]
     stale = [x for x in out if x["age_days"] > 30]
-    hot = lambda x: -(x["n_accounts"] * 10 + x["n_titles"])
+    def hot(x):
+        return -(x["n_accounts"] * 10 + x["n_titles"])
     fresh.sort(key=hot)
     stale.sort(key=hot)
     return (fresh + stale)[:limit]

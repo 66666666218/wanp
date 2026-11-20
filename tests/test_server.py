@@ -7,11 +7,9 @@
 
 不联网、不洗稿、不投草稿。
 """
-import types
 import unittest
 from unittest.mock import patch
 
-import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
@@ -320,7 +318,6 @@ def _fake_groups(variants):
 
 def _run_push_all(monkeypatch, groups, min_flavor=60):
     """跑 push_all 的同步部分: 假 _groups、假 job、假 _push_one; 返回 (结果, 被投的版本)。"""
-    from fastapi import HTTPException
     from server import jobs as jobs_mod
     from server.routers import tasks as tm
 

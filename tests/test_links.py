@@ -131,7 +131,7 @@ class TestDecoratedMyPanUrl(unittest.TestCase):
 class TestSwapCoversSchemeless(unittest.TestCase):
     def test_schemeless_foreign_link_is_swapped(self):
         """旧实现: find_urls 看不见无 scheme 写法 → 别人的链原样留在正文里。"""
-        text = f"资源在 pan.quark.cn/s/91ccef84d2fa 提取码 1234 自取"
+        text = "资源在 pan.quark.cn/s/91ccef84d2fa 提取码 1234 自取"
         sw = link_swap.swap(text, "", [], [MINE], use_placeholder=True)
         self.assertIn("[[LINK:0]]", sw.text)
         self.assertNotIn("91ccef84d2fa", sw.text)
@@ -217,7 +217,7 @@ class TestPushAuditCoversTitleAndDigest(unittest.TestCase):
         from publishers.wechat_draft import DraftError
 
         with self.assertRaises(DraftError) as cm:
-            self._push(title=f"看这个 pan.quark.cn/s/91ccef84d2fa",
+            self._push(title="看这个 pan.quark.cn/s/91ccef84d2fa",
                        html="<p>正文</p>", digest="")
         self.assertIn("标题", str(cm.exception))
 
@@ -237,8 +237,8 @@ class TestPushAuditCoversTitleAndDigest(unittest.TestCase):
 
 class TestRunnerEnforce(unittest.TestCase):
     def test_enforce_covers_title_digest_and_items(self):
-        from pipeline.runner import _enforce_links
         from pipeline.rewriter import RewriteOutput, Section
+        from pipeline.runner import _enforce_links
 
         out = RewriteOutput(
             title=f"标题里有 {OTHER}",
@@ -260,8 +260,8 @@ class TestRunnerEnforce(unittest.TestCase):
         self.assertEqual(link_swap.audit(joined, [MINE]), [])
 
     def test_enforce_without_mine_reports_remain(self):
-        from pipeline.runner import _enforce_links
         from pipeline.rewriter import RewriteOutput, Section
+        from pipeline.runner import _enforce_links
 
         out = RewriteOutput(title="t", digest="d",
                             sections=[Section(type="paragraph", text=f"正文 {OTHER}")])
@@ -306,8 +306,8 @@ class TestPlaceholderLeftover(unittest.TestCase):
 class TestEnforceAccumulatesRemain(unittest.TestCase):
     def test_earlier_section_remain_not_lost(self):
         """旧实现每段都覆盖 remain, 第一段有漏网、最后一段干净时会被掩盖。"""
-        from pipeline.runner import _enforce_links
         from pipeline.rewriter import RewriteOutput, Section
+        from pipeline.runner import _enforce_links
 
         out = RewriteOutput(
             title="t", digest="d",
@@ -363,10 +363,11 @@ def _mp_acct(aid: int = 1):
 
 def _prepare(tmp_path, monkeypatch, body: str, my_links: str):
     """造一个 HTML + 一条带 my_links 的任务行, 返回 (路径, mpdraft 参数)。"""
+    from types import SimpleNamespace
+
     from config.settings import settings
     from core import db as _db
     from publishers import mp_store
-    from types import SimpleNamespace
 
     html_path = tmp_path / "v1_1_1.html"
     html_path.write_text(f"<html><body>{body}</body></html>", encoding="utf-8")

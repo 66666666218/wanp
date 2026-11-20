@@ -11,8 +11,8 @@ def _setup(tmp_path, monkeypatch):
 
 def test_pick_proxy_stable_and_grouped(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
-    a = db.add_proxy("A1", "socks5://a1:1", group_name="A")
-    b = db.add_proxy("B1", "socks5://b1:1", group_name="B")
+    db.add_proxy("A1", "socks5://a1:1", group_name="A")
+    db.add_proxy("B1", "socks5://b1:1", group_name="B")
     # 同 seed 稳定
     assert db.pick_proxy("seed-1", "A") == db.pick_proxy("seed-1", "A")
     assert db.pick_proxy("seed-1", "A") == "socks5://a1:1"

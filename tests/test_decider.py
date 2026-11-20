@@ -12,9 +12,18 @@ from datetime import datetime, timedelta
 import pytest
 
 from config.settings import settings
-from pipeline.decider import (CAT_OTHER, Decision, age_block, allocate,
-                              cat_distribution, cat_slot, category,
-                              combined_score, Factor, tail_block)
+from pipeline.decider import (
+    CAT_OTHER,
+    Decision,
+    Factor,
+    age_block,
+    allocate,
+    cat_distribution,
+    cat_slot,
+    category,
+    combined_score,
+    tail_block,
+)
 from pipeline.heat import Heat
 from sources.redian_source import Candidate
 

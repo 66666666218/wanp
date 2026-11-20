@@ -6,19 +6,31 @@ import time
 from pathlib import Path
 
 from config.settings import settings
-from core.log import log as _log
 from core import db
 from core.constants import MIN_DRAFT_CHARS
 from core.db import Task
-from pipeline import formatter, link_swap
-from pipeline import (aiflavor, benchmark, compliance, cover_pick, dedup, egress,
-                      facts, filters, originality, quality, reference, titlecraft)
+from core.log import log as _log
+from pipeline import (
+    aiflavor,
+    benchmark,
+    compliance,
+    cover_pick,
+    dedup,
+    egress,
+    facts,
+    filters,
+    formatter,
+    link_swap,
+    originality,
+    quality,
+    reference,
+    titlecraft,
+)
 from pipeline.formatter import DEFAULT_THEME, count_images, ensure_images, theme_names
-from pipeline.rewriter import deai_polish, variant_plan, rewrite
+from pipeline.rewriter import Section, deai_polish, rewrite, variant_plan
 from publishers import dispatch as draft_sink
-from publishers import mp_draft, wechat_draft
+from publishers import mp_draft
 from sources.mp_fetcher import Article, FetchError, fetch_article
-from pipeline.rewriter import Section
 from sources.redian_source import Candidate, list_candidates
 
 

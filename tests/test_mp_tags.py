@@ -7,7 +7,6 @@ from cryptography.fernet import Fernet
 from config.settings import settings
 from core import db
 from publishers import mp_session, mp_store
-from publishers.mp_session import MPAccount
 
 
 @pytest.fixture()

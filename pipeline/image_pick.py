@@ -21,8 +21,6 @@ import re
 import time
 from pathlib import Path
 
-import requests
-
 from core.log import log as _log
 from sources.redian_source import Candidate
 

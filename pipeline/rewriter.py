@@ -16,8 +16,7 @@ from config.settings import settings
 from core import metrics
 from core.log import log as _log
 from pipeline import skeleton
-from prompts.rewrite import (DEAI_POLISH_SYSTEM, DEAI_POLISH_USER, SYSTEM,
-                             build_user_prompt)
+from prompts.rewrite import DEAI_POLISH_SYSTEM, DEAI_POLISH_USER, SYSTEM, build_user_prompt
 
 
 @dataclass

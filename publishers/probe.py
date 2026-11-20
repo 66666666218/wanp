@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from core import accounts
-from publishers import wechat_draft, wx_errors
+from publishers import wechat_draft
 
 
 @dataclass

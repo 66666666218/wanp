@@ -49,7 +49,7 @@ _GRAM = 4
 _PRICE_RE = re.compile(r"(\d+(?:\.\d+)?)")
 _TTL = 600
 _LOCK = threading.Lock()
-_INDEX: "_Index | None" = None
+_INDEX: _Index | None = None
 _INDEX_KEY: tuple = ()
 
 

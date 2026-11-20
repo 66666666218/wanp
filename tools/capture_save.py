@@ -30,8 +30,8 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from publishers.mp_session import MP, UA  # noqa: E402
 from publishers import mp_store  # noqa: E402
+from publishers.mp_session import MP, UA  # noqa: E402
 
 EDITOR = "/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=10"
 

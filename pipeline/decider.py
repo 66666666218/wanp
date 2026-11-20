@@ -58,8 +58,7 @@ from core.log import log as _log
 from pipeline import compliance
 from pipeline.filters import blocked_reason as content_block
 from sources import demand
-from sources.redian_source import (Candidate, list_candidates, norm_title,
-                                   resource_map)
+from sources.redian_source import Candidate, list_candidates, norm_title, resource_map
 
 # 因子权重(和为 1.0)
 W_DEMAND = 0.26
@@ -170,7 +169,7 @@ def category(title: str) -> str:
     return best
 
 
-def cat_slot(d: "Decision") -> str:
+def cat_slot(d: Decision) -> str:
     """类目多样性约束里用的"坑位"标识。
 
     ★ 「其它」是兜底桶, 里面装的是一堆互不相关的标题(无法归类 ≠ 同一类目)。
@@ -181,7 +180,7 @@ def cat_slot(d: "Decision") -> str:
     return c if c != CAT_OTHER else f"{CAT_OTHER}#{d.cd.article_id}"
 
 
-def cat_distribution(ds: list["Decision"]) -> str:
+def cat_distribution(ds: list[Decision]) -> str:
     """一行说明当前建议发的稿子在类目上的分布 —— 扎堆要看得见。"""
     pub = [d for d in ds if d.action == "publish"]
     if not pub:
@@ -1317,7 +1316,7 @@ def detail(d: Decision) -> str:
 
 
 # ---------------------------------------------------------------- 落库
-def _same_decision(d: "Decision", p) -> bool:
+def _same_decision(d: Decision, p) -> bool:
     """这轮结论与库里最新一条是否**完全没变**。
 
     比较 action / 分数(容差 0.05) / blocks / 版本规划 / 风格 / 排版。

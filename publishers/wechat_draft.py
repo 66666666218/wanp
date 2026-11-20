@@ -21,10 +21,9 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import requests
-
-from typing import Any
 
 from config.settings import settings
 from core import accounts, metrics

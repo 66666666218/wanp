@@ -27,8 +27,8 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 from config.settings import settings
 from core.log import log as _log
