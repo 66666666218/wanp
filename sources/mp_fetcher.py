@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -221,6 +222,8 @@ def _clean_html(soup: BeautifulSoup) -> tuple[str, list[str]]:
 
 
 _COVER_CACHE: dict[str, tuple[float, str]] = {}
+#: 批量借封面时多个线程会并发写
+_lock = threading.Lock()
 
 
 def fetch_cover(url: str, ttl: int = 3600, timeout: int | None = None) -> str:
@@ -236,7 +239,8 @@ def fetch_cover(url: str, ttl: int = 3600, timeout: int | None = None) -> str:
     if not url:
         return ""
     u = assert_mp_url(url)
-    hit = _COVER_CACHE.get(u)
+    with _lock:
+        hit = _COVER_CACHE.get(u)
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
 
@@ -251,14 +255,16 @@ def fetch_cover(url: str, ttl: int = 3600, timeout: int | None = None) -> str:
                 html = r.content.decode("utf-8", errors="ignore")
             metrics.bump("fetch")
             cover = _extract_cover(html)
-            _COVER_CACHE[u] = (_t.time(), cover)
+            with _lock:
+                _COVER_CACHE[u] = (_t.time(), cover)
             return cover
         except Exception as e:  # noqa: BLE001
             last_err = e
             metrics.bump("fetch", ok=False)
             _t.sleep(min(2 ** attempt, 3))
     _log(f"  · 抓封面失败 {u[:60]}: {last_err}")
-    _COVER_CACHE[u] = (_t.time(), "")
+    with _lock:
+        _COVER_CACHE[u] = (_t.time(), "")
     return ""
 
 

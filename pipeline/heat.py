@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -203,11 +204,14 @@ def _parse(s: str) -> datetime | None:
 
 
 _CACHE: dict[str, tuple[float, dict]] = {}
+#: 全库索引可能被后台线程与请求线程同时重建
+_lock = threading.Lock()
 
 
 def _post_index(ttl: int = 300) -> dict[str, list]:
     """res_key → [(publish_time, author)]。一次扫全库, 5 分钟内复用。"""
-    hit = _CACHE.get("idx")
+    with _lock:
+        hit = _CACHE.get("idx")
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
 
@@ -233,14 +237,16 @@ def _post_index(ttl: int = 300) -> dict[str, list]:
             out[k].append((t, au))
             all_times.append(t)
     data = dict(out)
-    _CACHE["idx"] = (time.time(), data)
-    _CACHE["all"] = (time.time(), all_times)
+    with _lock:
+        _CACHE["idx"] = (time.time(), data)
+        _CACHE["all"] = (time.time(), all_times)
     return data
 
 
 def clear_cache() -> None:
     """清掉全库索引缓存(测试与手动重算时用)。"""
-    _CACHE.clear()
+    with _lock:
+        _CACHE.clear()
 
 
 def _corpus(now: datetime) -> tuple[list[datetime], int, float]:
@@ -253,7 +259,8 @@ def _corpus(now: datetime) -> tuple[list[datetime], int, float]:
       拿 8 月的稀疏期平均会给出一个偏低的门槛, 等于检测不出停摆。
     """
     _post_index()
-    hit = _CACHE.get("all")
+    with _lock:
+        hit = _CACHE.get("all")
     times: list[datetime] = hit[1] if hit else []
     if not times:
         return [], 0, 0.0

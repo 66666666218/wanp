@@ -22,10 +22,40 @@ let quitting = false;
 const isDev = !app.isPackaged || process.env.GZHZDFW_DEV === "1";
 const iconPath = path.join(__dirname, "build", "icon.png");
 
+// ---------------------------------------------------------------- 日志
+// 安装版没有控制台：从终端启动后关掉终端，stdout 管道断开，
+// 后端的 uvicorn access log 会继续打进来 → console.log 抛 EPIPE → 主进程崩溃弹框。
+// 因此：①console 输出必须包 try/catch；②过滤轮询噪音；③按大小轮转。
+const LOG_MAX_BYTES = 5 * 1024 * 1024;
+
+// 前端 JobProvider 每 4 秒轮询一次 /api/jobs?limit=1，健康检查也高频，
+// 这些成功响应进日志只会把文件撑大，没有排障价值（4xx/5xx 仍保留）。
+const NOISE_RE = /"(GET|HEAD) \/api\/(jobs|health)[^"]*" [23]\d{2}/;
+
+let logSize = -1; // 惰性初始化：避免每行都 statSync
+
+function rotateLogIfNeeded(nextLen) {
+  if (logSize < 0) {
+    try { logSize = fs.statSync(LOG).size; } catch (_) { logSize = 0; }
+  }
+  if (logSize + nextLen < LOG_MAX_BYTES) return;
+  try {
+    fs.renameSync(LOG, `${LOG}.1`); // Windows 上 rename 会覆盖旧的 .1
+    logSize = 0;
+  } catch (_) { /* 文件不存在或占用中，下次再试 */ }
+}
+
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
-  try { fs.appendFileSync(LOG, line); } catch (_) { /* ignore */ }
-  console.log(msg);
+  // 噪音行只写内存（控制台），不落盘
+  if (!NOISE_RE.test(msg)) {
+    rotateLogIfNeeded(Buffer.byteLength(line));
+    try {
+      fs.appendFileSync(LOG, line);
+      logSize += Buffer.byteLength(line);
+    } catch (_) { /* ignore */ }
+  }
+  try { console.log(msg); } catch (_) { /* EPIPE: 控制台已关闭，忽略 */ }
 }
 
 function ensureHome() {
@@ -566,4 +596,19 @@ app.on("before-quit", () => {
   quitting = true;
   stopServer();
   try { proxyBridge.closeAll(); } catch (_) { /* ignore */ }
+});
+
+// ---------------------------------------------------------------- 进程级兜底
+// stdout/stderr 管道断开（关掉启动终端）时 Node 会异步 emit EPIPE；
+// 不监听的话同样会弹「A JavaScript error occurred in the main process」。
+process.stdout.on("error", (e) => { if (e && e.code !== "EPIPE") log("stdout 错误: " + e); });
+process.stderr.on("error", (e) => { if (e && e.code !== "EPIPE") log("stderr 错误: " + e); });
+
+// 最后一道兜底：托盘应用不该因为未捕获异常整个崩掉。
+process.on("uncaughtException", (e) => {
+  if (e && e.code === "EPIPE") return;
+  log("未捕获异常: " + (e && e.stack ? e.stack : e));
+});
+process.on("unhandledRejection", (e) => {
+  log("未处理的 Promise 拒绝: " + (e && e.stack ? e.stack : e));
 });

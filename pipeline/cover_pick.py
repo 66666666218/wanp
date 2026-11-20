@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,7 +45,9 @@ from sources.mp_fetcher import fetch_cover
 from sources.redian_source import Candidate, connect_redian, similar_articles
 
 #: 缓存 (article_id|res_key) → (时间, CoverPick)
+#: 后台线程(投放/续期)与请求线程会同时调 best_cover，读写都要加锁。
 _CACHE: dict[str, tuple[float, CoverPick]] = {}
+_lock = threading.Lock()
 
 
 @dataclass
@@ -155,7 +158,8 @@ def best_cover(cd: Candidate, days: int = 60, limit: int = 4,
                allow_category: bool | None = None) -> CoverPick:
     """挑一张可用的 CDN 封面；没有就返回空 CoverPick。"""
     key = f"{cd.article_id}|{cd.res_key}"
-    hit = _CACHE.get(key)
+    with _lock:
+        hit = _CACHE.get(key)
     if hit and time.time() - hit[0] < ttl:
         return hit[1]
 
@@ -186,7 +190,8 @@ def best_cover(cd: Candidate, days: int = 60, limit: int = 4,
                       f"(阅读 {c.read_num})「{c.source_title[:24]}」")
         else:
             c.note = f"借自同类文章 #{c.source_article_id}「{c.source_title[:24]}」"
-        _CACHE[key] = (time.time(), c)
+        with _lock:
+            _CACHE[key] = (time.time(), c)
         return c
 
     # 同类/同资源都没有可用封面 → 同类目高阅读兜底（可在 .env 关掉）
@@ -195,16 +200,19 @@ def best_cover(cd: Candidate, days: int = 60, limit: int = 4,
     if use_cat:
         c = _category_cover(cd, settings.cover_borrow_category_days, limit, high_th)
         if c.ok:
-            _CACHE[key] = (time.time(), c)
+            with _lock:
+                _CACHE[key] = (time.time(), c)
             return c
 
     # 抓不到就缓存 10 分钟，别每次出稿都重复试同一批
-    _CACHE[key] = (time.time() + ttl - 600, CoverPick())
+    with _lock:
+        _CACHE[key] = (time.time() + ttl - 600, CoverPick())
     return CoverPick()
 
 
 def clear_cache() -> None:
-    _CACHE.clear()
+    with _lock:
+        _CACHE.clear()
 
 
 def origin_cover(candidate_url: str) -> str:

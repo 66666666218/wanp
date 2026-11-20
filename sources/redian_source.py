@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -79,6 +80,10 @@ _RES_CACHE: dict[str, tuple[float, dict[str, str], dict[str, int]]] = {}
 
 _READ_CACHE: dict[str, tuple[float, dict[str, int], dict[str, int]]] = {}
 
+#: 本模块 4 份进程内缓存（资源/阅读/封面/转发/同行）共用一把锁：
+#: 后台投放线程与请求线程都会并发重建，它们都只做字典读写、不持锁做 IO。
+_lock = threading.Lock()
+
 
 def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str, int]]:
     """同标题 / 同资源里各自**最高**的阅读数。
@@ -89,7 +94,8 @@ def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str,
     """
     import time as _t
 
-    hit = _READ_CACHE.get("m")
+    with _lock:
+        hit = _READ_CACHE.get("m")
     if hit and _t.time() - hit[0] < ttl:
         return hit[1], hit[2]
 
@@ -115,12 +121,14 @@ def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str,
         _log(f"读同题/同资源阅读数失败: {e}")
         return {}, {}
 
-    _READ_CACHE["m"] = (_t.time(), by_title, by_res)
+    with _lock:
+        _READ_CACHE["m"] = (_t.time(), by_title, by_res)
     return by_title, by_res
 
 
 def clear_read_cache() -> None:
-    _READ_CACHE.clear()
+    with _lock:
+        _READ_CACHE.clear()
 
 
 def resource_map(ttl: int = 300) -> tuple[dict[int, str], dict[str, int]]:
@@ -131,7 +139,8 @@ def resource_map(ttl: int = 300) -> tuple[dict[int, str], dict[str, int]]:
     """
     import time as _t
 
-    hit = _RES_CACHE.get("m")
+    with _lock:
+        hit = _RES_CACHE.get("m")
     if hit and _t.time() - hit[0] < ttl:
         return hit[1], hit[2]
 
@@ -151,7 +160,8 @@ def resource_map(ttl: int = 300) -> tuple[dict[int, str], dict[str, int]]:
             seen_article.add(aid)
             per_article[aid] = k
         count[k] = count.get(k, 0) + 1
-    _RES_CACHE["m"] = (_t.time(), per_article, count)
+    with _lock:
+        _RES_CACHE["m"] = (_t.time(), per_article, count)
     return per_article, count
 
 
@@ -177,7 +187,8 @@ def sibling_cover(article_id: int, res_key: str = "", limit: int = 3,
     import time as _t
 
     key = f"{article_id}|{res_key}"
-    hit = _COVER_CACHE.get(key)
+    with _lock:
+        hit = _COVER_CACHE.get(key)
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
 
@@ -212,10 +223,12 @@ def sibling_cover(article_id: int, res_key: str = "", limit: int = 3,
             continue
         if a.cover:
             _log(f"  · 封面借自同资源文章 #{aid}(原文 #{article_id} 无可用图)")
-            _COVER_CACHE[key] = (_t.time(), a.cover)
+            with _lock:
+                _COVER_CACHE[key] = (_t.time(), a.cover)
             return a.cover
 
-    _COVER_CACHE[key] = (_t.time(), "")
+    with _lock:
+        _COVER_CACHE[key] = (_t.time(), "")
     return ""
 
 
@@ -231,7 +244,8 @@ def title_repost_map(days: int = 30, ttl: int = 300) -> dict[str, int]:
     """
     import time as _t
 
-    hit = _REPOST_CACHE.get("m")
+    with _lock:
+        hit = _REPOST_CACHE.get("m")
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
 
@@ -256,7 +270,8 @@ def title_repost_map(days: int = 30, ttl: int = 300) -> dict[str, int]:
     except Exception:  # noqa: BLE001
         return {}
     m = {k: len(v) for k, v in buckets.items()}
-    _REPOST_CACHE["m"] = (_t.time(), m)
+    with _lock:
+        _REPOST_CACHE["m"] = (_t.time(), m)
     return m
 
 
@@ -844,7 +859,8 @@ def similar_articles(cd: Candidate, days: int = 60, limit: int = 40,
     import time as _t
 
     key = f"{cd.res_key}|{norm_title(cd.title)}|{days}|{limit}"
-    hit = _PEER_CACHE.get(key)
+    with _lock:
+        hit = _PEER_CACHE.get(key)
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
 
@@ -879,7 +895,8 @@ def similar_articles(cd: Candidate, days: int = 60, limit: int = 40,
 
     out.sort(key=lambda p: (-p.sim, -p.read_num))
     out = out[:limit]
-    _PEER_CACHE[key] = (_t.time(), out)
+    with _lock:
+        _PEER_CACHE[key] = (_t.time(), out)
     return out
 
 

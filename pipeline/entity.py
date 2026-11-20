@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -138,6 +139,8 @@ class Ledger:
 #: 台账缓存：每小时每号都会调 evaluate，不能每次都全表扫描 memory.db。
 _CACHE: dict[str, object] = {}
 _TTL = 300.0
+#: 投放/决策后台线程与请求线程会同时建台账
+_lock = threading.Lock()
 
 
 def memory_db_path() -> Path:
@@ -199,16 +202,19 @@ def build(path: Path | None = None) -> Ledger:
 
 
 def ledger(ttl: float = _TTL) -> Ledger:
-    hit = _CACHE.get("lg")
+    with _lock:
+        hit = _CACHE.get("lg")
     if isinstance(hit, Ledger) and time.time() - hit.built_at < ttl:
         return hit
     lg = build()
-    _CACHE["lg"] = lg
+    with _lock:
+        _CACHE["lg"] = lg
     return lg
 
 
 def clear_cache() -> None:
-    _CACHE.clear()
+    with _lock:
+        _CACHE.clear()
 
 
 # ---------------------------------------------------------------- 判定

@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from dataclasses import dataclass, field
 
 # ---- 事实抽取正则 ------------------------------------------------------------
@@ -106,6 +107,8 @@ def extract(text: str) -> Skeleton:
 
 _CACHE: dict[tuple, list[str]] = {}
 _CACHE_MAX = 200
+#: 批量出稿时多个请求线程会同时查/写这份 LLM 结果缓存
+_lock = threading.Lock()
 
 
 def cache_key(title: str, text: str) -> tuple:
@@ -113,18 +116,21 @@ def cache_key(title: str, text: str) -> tuple:
 
 
 def cached(key: tuple) -> list[str] | None:
-    v = _CACHE.get(key)
+    with _lock:
+        v = _CACHE.get(key)
     return list(v) if v else None
 
 
 def remember(key: tuple, points: list[str]) -> None:
-    if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.clear()
-    _CACHE[key] = list(points)
+    with _lock:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = list(points)
 
 
 def clear_cache() -> None:
-    _CACHE.clear()
+    with _lock:
+        _CACHE.clear()
 
 
 def render_brief(skel: Skeleton, points: list[str], title: str = "") -> str:

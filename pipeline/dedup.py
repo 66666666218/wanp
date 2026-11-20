@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -75,6 +76,8 @@ def _title_sim(a: str, b: str) -> float:
 # 读文本的缓存: 一次出多版会反复比对同一批历史稿, 每次都读盘浪费
 _TXT: dict[str, tuple[float, str]] = {}
 _TXT_MAX = 1200
+#: 后台请求线程可能同时触发查重
+_lock = threading.Lock()
 
 
 def _load_text(path: str) -> str:
@@ -82,16 +85,18 @@ def _load_text(path: str) -> str:
         m = Path(path).stat().st_mtime
     except OSError:
         return ""
-    hit = _TXT.get(path)
+    with _lock:
+        hit = _TXT.get(path)
     if hit and hit[0] == m:
         return hit[1]
     try:
         t = Path(path).read_text(encoding="utf-8")
     except Exception:  # noqa: BLE001
         return ""
-    if len(_TXT) > _TXT_MAX:
-        _TXT.clear()
-    _TXT[path] = (m, t)
+    with _lock:
+        if len(_TXT) > _TXT_MAX:
+            _TXT.clear()
+        _TXT[path] = (m, t)
     return t
 
 
@@ -192,4 +197,5 @@ def find(
 
 
 def clear_cache() -> None:
-    _TXT.clear()
+    with _lock:
+        _TXT.clear()
