@@ -257,6 +257,116 @@ def scan(days: int = 7, pool: int = 0, account_id: int = 0,
     return out[:max(1, limit)]
 
 
+# ---------------------------------------------------------------- 热点信号
+def alert_hotspot_ready(rep) -> list[str]:
+    """把热点桥里「已带我方链」的题材转成加急信号并提醒。
+
+    ★ 这条路**不替代**阅读阈值, 而是并列: 阅读还没破千、但题材已经冲上多平台
+      热榜时, 提前告知"现在就有现成带链的稿子可以加急"。真正出稿仍走 `generate`,
+      受全部名额/配额/停铺约束 —— 这里只负责"发现 + 通知", 不绕闸。
+
+    返回人话结果, 供命令/调度打印。
+    """
+    if not rep or not rep.ready:
+        return []
+    fresh = _hotspot_new("hot", [m.article_id for m in rep.ready])
+    out: list[str] = []
+    for m in rep.ready:
+        if m.article_id not in fresh:
+            continue
+        text = (f"【热点加急】#{m.article_id}「{m.title[:36]}」\n"
+                f"{m.reason} · 成品已带我方链, 可立即加急出稿\n"
+                f"命令: python main.py burst --generate --id {m.article_id}")
+        _log("🟠 " + text.replace("\n", " | "))
+        _write_alert({"kind": "hotspot", "article_id": m.article_id,
+                      "title": m.title, "reason": m.reason,
+                      "event": m.event.title, "platforms": m.event.platforms})
+        _post_webhook(text)
+        out.append(f"[热点] #{m.article_id} {m.title[:30]} → {m.reason}")
+    return out
+
+
+def alert_hotspot_pending(rep) -> list[str]:
+    """「别人发了带盘链、我方尚未转存」的题材 —— 只能提醒, 不能替它转存。
+
+    ★ 本仓库没有转存能力(见 sources/hotspot.py 顶部边界说明)。转存由上游 redian
+      完成; 这里把清单推给人, 让人去 redian 侧确认转存, 或等 redian 采到
+      `my_pan_urls` 后自动进候选池。
+    """
+    from sources import hotspot
+
+    if not rep or not rep.pending:
+        return []
+    fresh = _hotspot_new("pending", [m.article_id for m in rep.pending])
+    if not fresh:
+        return []
+    lines = hotspot.pending_lines(rep)
+    # 只保留今天还没提醒过的条目, 避免每 10 分钟重复刷同一条
+    lines = [ln for ln, m in zip(lines, rep.pending) if m.article_id in fresh]
+    text = ("【热点待转存】以下题材正在热榜爆发, 有人已发带盘链文章, 但我方还没转存:\n"
+            + "\n".join(lines)
+            + "\n转存由 redian 侧完成, 转好后会自动进入候选池; 本工具不自行转存。")
+    _log("🟡 " + text.replace("\n", " | "))
+    _write_alert({"kind": "hotspot_pending",
+                  "items": [{"article_id": m.article_id, "title": m.title,
+                             "event": m.event.title, "pan_urls": m.pan_urls[:200]}
+                            for m in rep.pending]})
+    _post_webhook(text)
+    return [x for x in lines]
+
+
+def _hotspot_new(bucket: str, ids: list[int]) -> set[int]:
+    """返回今天还没在 `bucket` 里提醒过的 article_id, 并记账。
+
+    ★ 热点扫描跑在 10 分钟一次的循环里, 热点本身会持续几小时。不记当日已提醒,
+      同一条会每 10 分钟推一次 webhook, 一上午能刷几十条。与 `alert()` 的
+      "同一篇一天一次"口径对齐。
+    """
+    if not ids:
+        return set()
+    fresh: set[int] = set()
+    with _lock:
+        st = _load_state()
+        seen = st.setdefault("hotspot_alerted", {}).setdefault(bucket, [])
+        seen_set = {int(x) for x in seen}
+        for i in ids:
+            if int(i) not in seen_set:
+                fresh.add(int(i))
+                seen.append(int(i))
+        _save_state(st)
+    return fresh
+
+
+def _write_alert(rec: dict) -> None:
+    """追加一条提醒到 burst_alerts.jsonl(与 alert() 共用同一个文件)。"""
+    rec = {"ts": time.time(),
+           "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), **rec}
+    try:
+        p = _alerts_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 热点提醒写入失败: {e}")
+
+
+def hotspot_tick(days: int = 3) -> list[str]:
+    """调度器每轮调用: 扫热点 → 已带链的提醒可加急, 未转存的列清单。"""
+    if not (settings.burst_enabled and settings.hotspot_bridge):
+        return []
+    from sources import hotspot
+
+    try:
+        rep = hotspot.scan(days=days)
+    except Exception as e:  # noqa: BLE001 - 热点桥失败绝不能拖垮主调度
+        _log(f"  ! 热点桥扫描失败: {e}")
+        return []
+    if not rep:
+        return []
+    _log("  " + hotspot.report_text(rep))
+    return alert_hotspot_ready(rep) + alert_hotspot_pending(rep)
+
+
 # ---------------------------------------------------------------- 提醒
 def _post_webhook(text: str) -> bool:
     url = (settings.burst_alert_webhook or "").strip()

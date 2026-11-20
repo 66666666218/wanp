@@ -12,7 +12,7 @@ from core.constants import MIN_DRAFT_CHARS
 from core.db import Task
 from pipeline import formatter, link_swap
 from pipeline import (aiflavor, benchmark, compliance, cover_pick, dedup, egress,
-                      facts, filters, originality, reference, titlecraft)
+                      facts, filters, originality, quality, reference, titlecraft)
 from pipeline.formatter import DEFAULT_THEME, count_images, ensure_images, theme_names
 from pipeline.rewriter import deai_polish, variant_plan, rewrite
 from publishers import dispatch as draft_sink
@@ -814,6 +814,9 @@ def process(
                     _log(f"  ! v{no} {facts.report(fc)} —— 投草稿前请人工确认")
             if flavor.level == "heavy":
                 _log(f"  ! v{no} AI 味偏重, 建议人工润色后再发")
+            qn = quality.check(out)
+            if qn:
+                _log(f"  ! v{no} 结构提示: {quality.report(qn)}")
             if not comp.ok:
                 _log(f"  ! v{no} 合规提醒(发布前必须处理): {compliance.report(comp)}")
             n_img = count_images(out)
@@ -850,7 +853,10 @@ def process(
             missing = [u for u in sw.placeholders.values()
                        if u and link_swap.pan_identity(u) not in present]
             if missing:
-                out.sections.append(Section(type="paragraph", text="获取地址：" + " ".join(missing)))
+                # 用 `[获取]` 前缀走 CTA 卡, 与模型正常写出的获取方式视觉一致;
+                # 否则同一篇里会出现"一张醒目卡 + 一行裸链接"两种样式。
+                out.sections.append(Section(
+                    type="paragraph", text="[获取] 获取地址：" + " ".join(missing)))
                 _log(f"  ! v{no} {len(missing)} 个链接未出现, 已补文末")
 
             md = formatter.to_markdown(out, vimages)

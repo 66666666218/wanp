@@ -12,8 +12,15 @@ redian 的**供给侧**(什么文章在发)已经有了, 但决定"该发什么"
 | 迅雷群分享 | `xunlei_group_shares` | 资源群在批量分发 → 流通热 | 0.35 |
 | B站网盘榜 | `hot_source_items` | 视频带网盘资源且上榜 → 有外溢需求 | 0.20 |
 
-已停更的源(`hotspot_events` 停于 16 天前、`baidu_hot_items` / `weibo_hot_items` 同样)
-会在 `sources_report()` 里标为 stale 并**自动剔除**, 不让死数据污染决策。
+★ 2026-11-20 更正一条过期结论: 早期注释写「`hotspot_events` 停于 16 天前、
+  `baidu_hot_items` / `weibo_hot_items` 同样」——实测已不成立。redian 现在
+  `hotspot_events` 有 4600+ 行、`last_seen` 就是当前小时; `hot_source_items`
+  5 万行、40+ 热榜源实时更新。`weibo_hot_items`(52 行)/ `baidu_hot_items`(0 行)
+  确实旧, 但热点已经从 `hotspot_events` 拿到了, 不依赖这两张。
+  **热点信号**已单独接进 `sources/hotspot.py`(热榜爆发 → 同题材带链文章 →
+  加急/待转存), 需求侧这里仍然只用下面三个源做"有没有人想要"的量化。
+
+仍会停更的源会在 `sources_report()` 里标为 stale 并**自动剔除**, 不让死数据污染决策。
 
 匹配方式: 对标题做 **4-gram 倒排索引**, 用 idf 加权算重合度。
 不用整句相似度 —— 两侧都是营销短标题, 整句永远不相似; 而"刺绣打字机"这样的

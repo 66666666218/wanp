@@ -283,6 +283,12 @@ class Settings:
     #   提醒/日志里会标注 review, 发布前仍需人工确认。
     auto_push_review: bool = field(
         default_factory=lambda: _get("AUTO_PUSH_REVIEW", "0") == "1")
+    # 自动投放的文风下限(AI 味检测分, 100=自然)。
+    # ★ 默认 60 = 只投 clean/mild, **heavy 档(一眼 AI)不自动投**, 留给人工润色。
+    #   依据: aiflavor 把 <60 判 heavy(硬伤词多/句长过于齐整), 这类稿子投出去
+    #   读者和平台都会当营销稿。设 0 可关闭该闸。
+    auto_push_min_flavor: int = field(
+        default_factory=lambda: max(0, int(_get("AUTO_PUSH_MIN_FLAVOR", "60"))))
 
     # ---- 智能决策(agent) ----
     # 每天最多自动推进几篇(防刷屏)
@@ -401,6 +407,26 @@ class Settings:
         default_factory=lambda: _get("BURST_ALERT_WEBHOOK", ""))
     burst_alert_kind: str = field(
         default_factory=lambda: _get("BURST_ALERT_KIND", "generic"))
+
+    # ---- 热点桥（热榜爆发 → 同题材带盘链文章 → 加急/待转存） ----
+    # 热榜数据来自 redian 的 hotspot_events / hot_source_items(只读)。
+    # 开 = 调度器每轮顺带跑一次热点扫描, 把"热点命中 + 已带我方链"的文章
+    # 送进爆款加急通道; "别人发了带盘链、但我方还没转存"的进待转存清单提醒。
+    hotspot_bridge: bool = field(
+        default_factory=lambda: _get("HOTSPOT_BRIDGE", "1") == "1")
+    # 只看最近 N 小时内的热点(热榜变化快, 半天前的已经不算"大瓜")。
+    hotspot_window_hours: int = field(
+        default_factory=lambda: max(1, int(_get("HOTSPOT_WINDOW_HOURS", "24"))))
+    # 热点要同时出现在几个平台才算"真的火"(单平台头条多是编辑置顶, 噪声大)。
+    hotspot_min_platforms: int = field(
+        default_factory=lambda: max(1, int(_get("HOTSPOT_MIN_PLATFORMS", "2"))))
+    # 与已带我方链文章的匹配门槛(0-1)。4-gram 命中比例, 越高越严。
+    hotspot_match_ratio: float = field(
+        default_factory=lambda: min(1.0, max(0.2, float(_get("HOTSPOT_MATCH_RATIO", "0.34")))))
+    # 同一轮最多把几条热点送进加急/待转存提醒(防一次刷屏)。
+    hotspot_max_events: int = field(
+        default_factory=lambda: max(1, int(_get("HOTSPOT_MAX_EVENTS", "5"))))
+
     # 同一轮出稿里同一类目最多几篇。
     # ★ 踩到的现实: 某天新增候选前 5 条全是「XX省事业单位招聘公告」,
     #   一天 3 篇全发这类, 账号画像会立刻变成"招聘公告搬运号"。

@@ -571,6 +571,53 @@ python main.py burst --test-alert   # 配好后先发一条测试消息
 也支持 ServerChan（`BURST_ALERT_KIND=serverchan`）和通用 webhook（`generic`，POST `{"text": ...}`）。
 没配 webhook 时仍然写 `data/burst_alerts.jsonl` + 日志。
 
+### 热点桥：热榜爆发 → 同题材带链文章
+
+加急通道只看**阅读数**，等某篇对标文破千往往已经是第二天。热点桥
+（`sources/hotspot.py`）把 redian 已采好的热榜数据接进来，在阅读爆发**之前**
+就发现机会：
+
+1. 从 `hotspot_events` 取近 `HOTSPOT_WINDOW_HOURS`（默认 24h）内、至少出现在
+   `HOTSPOT_MIN_PLATFORMS`（默认 2）个平台的热点事件；
+2. 用 4-gram（复用 `sources/demand.py` 的分词）与近期带盘链的文章
+   （`wechat_articles`）匹配，重合率 ≥ `HOTSPOT_MATCH_RATIO`（默认 0.34）即命中；
+3. 命中结果分两条出口：
+   - **已带我方链** → 提醒"可立即加急出稿"，附 `burst --generate --id` 命令；
+   - **别人发了带盘链、我方未转存** → 列进「待转存清单」提醒。
+4. 同一热点当天只提醒一次（与爆款提醒口径一致，避免每 10 分钟刷屏）。
+
+```bash
+python main.py burst --hotspot            # 只打印: 活跃热点 / 可加急 / 待转存
+python main.py burst --hotspot --notify   # 同时写提醒(webhook/jsonl)
+```
+
+调度器的 `_burst_tick` 每轮（10 分钟）会自动跑一次热点扫描，结果进日志与提醒。
+
+> ★ **本项目不做转存**。转存发生在上游 redian（`quark_link_pull` 等），成果写回
+> `wechat_articles.my_pan_urls`，本仓库只读。所以「待转存清单」只是**提醒**
+> "这几篇值得转存"；转存完成后 redian 补上 `my_pan_urls`，文章自然进入下一轮
+> 可出稿候选。热点桥**不绕过**任何名额/配额/停铺闸，只负责发现与通知。
+
+| 配置 | 默认 | 含义 |
+|---|---|---|
+| `HOTSPOT_BRIDGE` | 1 | 开关热点桥 |
+| `HOTSPOT_WINDOW_HOURS` | 24 | 只看最近 N 小时的热点 |
+| `HOTSPOT_MIN_PLATFORMS` | 2 | 至少几个平台同爆才算热点 |
+| `HOTSPOT_MATCH_RATIO` | 0.34 | 标题 4-gram 重合门槛（越高越严） |
+| `HOTSPOT_MAX_EVENTS` | 5 | 单轮最多提醒几条 |
+
+### 质量闸：AI 味重的版本不自动投
+
+`pipeline/aiflavor.py` 会把成稿按 AI 味打分（100 = 自然，<60 = heavy 一眼 AI）。
+自动投放选版（`scheduler.auto_pick_best`）现在：
+
+- 排序键为 **合规 clean > 事实干净 > 文风分 > 原创分 > 配图数**（以前完全没有
+  文风分，原创分高但 AI 味重的版本会被自动投出去）；
+- 文风分低于 `AUTO_PUSH_MIN_FLAVOR`（默认 60 = heavy 档）的版本**不自动投**，
+  留人工润色；设 0 关闭该闸。
+- 出稿时另有 `pipeline/quality.py` 做结构自检（开头复述标题 / 缺小标题 /
+  清单体占比过高 / 段落过短），只打提示、不拦稿。
+
 ### 时效性：四道闸 + 一条硬上限
 
 | 闸 | 依据 | 默认 | 作用 |

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import re
 from html import escape
 
 from pipeline.rewriter import RewriteOutput, Section
@@ -83,7 +84,26 @@ def _styles(theme: str) -> dict[str, str]:
                   f"font-size:15px;color:{t['quote_text']};line-height:1.8;"),
         "a": (f"color:{t['accent']};text-decoration:none;font-weight:bold;word-break:break-all;"),
         "cap": f"margin:8px 0 20px;text-align:center;font-size:13px;color:{t['cap']};",
+        # 加粗: 不换字号, 只加重字重并染主题色, 避免把整段读成"满屏重点"
+        "strong": f"font-weight:bold;color:{t['accent']};",
+        # 信息卡: 一句话结论/关键参数。左侧色条 + 浅底 + 圆角, 和普通段落拉开层次
+        "card": (f"margin:22px 0;padding:16px 18px;background:{t['quote_bg']};"
+                 f"border-left:4px solid {t['accent']};border-radius:8px;"
+                 f"font-size:16px;color:{t['head']};line-height:1.8;"),
+        # 获取方式卡: 变现入口, 需要比正文更醒目 —— 实心底色 + 居中
+        "cta": (f"margin:26px 0;padding:18px 16px;background:{t['accent']};"
+                f"border-radius:10px;text-align:center;font-size:16px;"
+                f"color:#fff;line-height:1.9;"),
+        "cta_a": "color:#fff;text-decoration:underline;font-weight:bold;word-break:break-all;",
+        "cta_h": "display:block;font-size:13px;letter-spacing:2px;opacity:.9;margin-bottom:8px;",
+        "hr": f"border:none;border-top:1px dashed {t['cap']};margin:26px 0;",
     }
+
+
+#: 卡片段落的前缀标记。正文里以 `[卡片]` 开头的段落渲染成信息卡,
+#: 以 `[获取]` 开头的渲染成获取方式 CTA 卡 —— 纯文本约定, 模型能写, 也不用改 JSON 结构。
+CARD_MARK = "[卡片]"
+CTA_MARK = "[获取]"
 
 
 def _linkify(text: str, a_style: str) -> str:
@@ -101,6 +121,30 @@ def _linkify(text: str, a_style: str) -> str:
         return f'<a href="{u}" style="{a_style}">{u}</a>{tail}'
 
     return URL_RE.sub(rep, text)
+
+
+#: `**重点**` 的成对标记。先配对, 落单的 `**` 在最后统一丢掉。
+_BOLD_RE = re.compile(r"\*\*(.+?)\*\*", re.S)
+
+
+def _inline(text: str, st: dict[str, str], a_style: str) -> str:
+    """段落内联渲染: 转义 → 加粗 → 链接。
+
+    ★ 顺序不能反: 必须先 `escape()` 再做 `**`/链接替换, 否则正文里写个 `<script>`
+      会被当成真标签渲染出去。先转义后, `<` 已变 `&lt;`, 后续只处理我们自己
+      生成的标签, 注入面收窄到 0。
+    """
+    raw = escape(text)
+    parts: list[str] = []
+    pos = 0
+    for m in _BOLD_RE.finditer(raw):
+        parts.append(_linkify(raw[pos:m.start()], a_style))
+        parts.append(f'<strong style="{st["strong"]}">'
+                     f'{_linkify(m.group(1), a_style)}</strong>')
+        pos = m.end()
+    parts.append(_linkify(raw[pos:], a_style))
+    # 落单的 `**`(模型只写了一半)不留在正文里, 否则读者会看到两个星号
+    return "".join(parts).replace("**", "")
 
 
 def ensure_images(
@@ -187,6 +231,21 @@ def count_images(out: RewriteOutput) -> int:
     return len([s for s in out.sections if s.type == "image_slot"])
 
 
+def _para_html(text: str, st: dict[str, str], which: str) -> str:
+    """把一段文字渲染成卡片 / CTA 卡 / 普通段落。
+
+    ★ `[获取]` 卡里链接用白字下划线: 卡片底色就是主题色, 再用主题色写链接
+      等于隐形 —— 这是获取入口, 必须一眼看见才能点/复制。
+    """
+    if which == "cta":
+        return (f'<section style="{st["cta"]}">'
+                f'<span style="{st["cta_h"]}">获取方式</span>'
+                f'{_inline(text, st, st["cta_a"])}</section>')
+    if which == "card":
+        return f'<section style="{st["card"]}">{_inline(text, st, st["a"])}</section>'
+    return f'<p style="{st["p"]}">{_inline(text, st, st["a"])}</p>'
+
+
 def to_html(out: RewriteOutput, images: list[str] | None = None,
             theme: str = DEFAULT_THEME) -> str:
     """渲染成微信正文 HTML(图片用原文外链, 投草稿时会被替换为微信 CDN)。"""
@@ -198,12 +257,14 @@ def to_html(out: RewriteOutput, images: list[str] | None = None,
         if s.type == "heading":
             lv = min(max(s.level, 2), 3)
             style = st["h2"] if lv == 2 else st["h3"]
-            parts.append(f'<h{lv} style="{style}">{escape(s.text)}</h{lv}>')
+            parts.append(f'<h{lv} style="{style}">{_inline(s.text, st, st["a"])}</h{lv}>')
         elif s.type == "list":
-            items = "".join(f'<li style="{st["li"]}">{escape(i)}</li>' for i in s.items)
+            items = "".join(f'<li style="{st["li"]}">{_inline(i, st, st["a"])}</li>'
+                            for i in s.items)
             parts.append(f'<ul style="margin:0 0 18px;padding-left:22px;">{items}</ul>')
         elif s.type == "quote":
-            parts.append(f'<blockquote style="{st["quote"]}">{escape(s.text)}</blockquote>')
+            parts.append(f'<blockquote style="{st["quote"]}">'
+                         f'{_inline(s.text, st, st["a"])}</blockquote>')
         elif s.type == "image_slot":
             if s.index < len(images):
                 src = images[s.index]
@@ -211,9 +272,15 @@ def to_html(out: RewriteOutput, images: list[str] | None = None,
                 if s.caption:
                     parts.append(f'<p style="{st["cap"]}">{escape(s.caption)}</p>')
         else:
-            if not s.text.strip():
+            text = s.text.strip()
+            if not text:
                 continue
-            parts.append(f'<p style="{st["p"]}">{_linkify(escape(s.text), st["a"])}</p>')
+            if text.startswith(CTA_MARK):
+                parts.append(_para_html(text[len(CTA_MARK):].strip(), st, "cta"))
+            elif text.startswith(CARD_MARK):
+                parts.append(_para_html(text[len(CARD_MARK):].strip(), st, "card"))
+            else:
+                parts.append(_para_html(text, st, "p"))
 
     body = "\n".join(parts)
     return f'<section style="{S_WRAP}">{body}</section>'
@@ -235,8 +302,17 @@ def to_markdown(out: RewriteOutput, images: list[str] | None = None) -> str:
             if s.index < len(images):
                 lines += [f"![{s.caption}]({images[s.index]})", ""]
         else:
-            if s.text.strip():
-                lines += [s.text, ""]
+            text = s.text.strip()
+            if not text:
+                continue
+            # 卡片标记在 HTML 里变成卡片, 在 Markdown 里变成引用块/加粗, 但**不能**
+            # 把 `[卡片]` 这种内部标记漏进成品文本。
+            if text.startswith(CTA_MARK):
+                lines += [f"**获取方式**: {text[len(CTA_MARK):].strip()}", ""]
+            elif text.startswith(CARD_MARK):
+                lines += [f"> {text[len(CARD_MARK):].strip()}", ""]
+            else:
+                lines += [text, ""]
     return "\n".join(lines).strip() + "\n"
 
 

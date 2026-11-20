@@ -820,6 +820,27 @@ def cmd_burst(a: argparse.Namespace) -> int:
     if getattr(a, "test_alert", False):
         return 0 if burst.send_test() else 1
 
+    # 热点桥: 热榜爆发 → 同题材文章(已带链可加急 / 未转存列清单)。默认只打印。
+    if getattr(a, "hotspot", False):
+        from sources import hotspot as _hs
+
+        rep = _hs.scan(days=a.days)
+        print(f"  {_hs.report_text(rep) or '当前没有活跃热点'}")
+        if rep.ready:
+            print(f"\n可加急(已带我方链, {len(rep.ready)} 篇):")
+            for m in rep.ready:
+                print(f"  #{m.article_id:>6} {m.reason} {m.title[:40]}")
+                print(f"          python main.py burst --generate --id {m.article_id}")
+        if rep.pending:
+            print(f"\n待转存(别人已发带盘链, {len(rep.pending)} 篇):")
+            for line in _hs.pending_lines(rep):
+                print("  " + line)
+            print("  → 转存由 redian 侧完成, 本工具不自行转存; 转好后自动进候选池。")
+        if getattr(a, "notify", False):
+            msgs = burst.alert_hotspot_ready(rep) + burst.alert_hotspot_pending(rep)
+            print(f"\n已发送 {len(msgs)} 条提醒")
+        return 0
+
     if getattr(a, "force", False) and not getattr(a, "id", 0):
         print("  --force 需要配合 --id 指定具体爆款，避免一次放行全部候选")
         return 1
@@ -3732,6 +3753,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="立即出稿并写提醒(默认只扫描)")
     p.add_argument("--test-alert", dest="test_alert", action="store_true",
                    help="发一条测试提醒, 验证飞书/ServerChan webhook")
+    p.add_argument("--hotspot", action="store_true",
+                   help="跑一次热点桥扫描: 热榜爆发 → 已带链文章(可加急)/待转存清单")
+    p.add_argument("--notify", action="store_true",
+                   help="配合 --hotspot: 结果写提醒(webhook/jsonl), 默认只打印")
     p.set_defaults(fn=cmd_burst)
 
     p = sub.add_parser("cache", help="查看/清理抓取缓存")

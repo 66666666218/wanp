@@ -103,6 +103,23 @@ def _install_signal():
             pass
 
 
+def _rank_key(r) -> tuple:
+    """同一篇多版之间的排序键(从高到低)。
+
+    顺序: 合规 clean > 事实干净 > 文风分 > 原创分 > 配图数。
+
+    ★ 文风分(flavor_score)以前完全不在排序里 —— 原创分高但 AI 味重的版本会
+      因为"原创度高"被选中自动投出去。文风分排到原创分之前, 是因为原创度只保证
+      不照搬原文, 读者真正先感知到的是"读着像不像人写的"。缺值(老数据为 0)按
+      中性偏下处理, 不会压过同批正常稿。
+    """
+    return (1 if (r["compliance"] or "clean") == "clean" else 0,
+            1 if not (r["facts"] or r["facts_missing"]) else 0,
+            int(r["flavor_score"] or 0),
+            r["orig_score"] or 0,
+            r["image_count"] or 0)
+
+
 def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -> str:
     """从该篇各版里挑最优的一版投草稿: 原创度 safe 且分数最高。
 
@@ -152,7 +169,19 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
     push_clean = [r for r in pushable if (r["compliance"] or "clean") == "clean"]
     if push and pushable and not push_clean:
         return "跳过: 全部版本含合规提醒(极限词), 等人工处理"
+    # ★ AI 味闸: 文风分低于下限(默认 60, 即 heavy 档)的版本不自动投。
+    #   以前选版排序里根本没有 flavor_score, 结果是"原创分高但一眼 AI"的版本
+    #   被自动投出去 —— 原创度只保证不照搬原文, 不保证读起来像人写的。
+    min_flavor = int(settings.auto_push_min_flavor or 0)
+    if min_flavor and push:
+        natural = [r for r in push_clean if int(r["flavor_score"] or 0) >= min_flavor]
+        if push_clean and not natural:
+            return (f"跳过: 全部版本 AI 味偏重(文风分 < {min_flavor}), "
+                    f"建议人工润色后再发")
+        push_clean = natural
     safe_push = [r for r in safe_ok if (r["compliance"] or "clean") == "clean"]
+    if min_flavor:
+        safe_push = [r for r in safe_push if int(r["flavor_score"] or 0) >= min_flavor]
     if not push:
         # 只选定不投放: safe 优先, 没有 safe 也选 review 的最优版供人工确认
         pool = safe_ok or nodup or safe or clean
@@ -165,15 +194,13 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
         pool = push_clean
         is_review = True
     else:
-        best0 = max(clean, key=lambda r: (1 if (r["compliance"] or "clean") == "clean" else 0,
-                                          r["orig_score"] or 0, r["image_count"] or 0))
+        best0 = max(clean, key=lambda r: _rank_key(r))
         return f"跳过: 最优版原创度 {best0['orig_score']} 分({best0['orig_level']}), 等人工确认"
 
     # 同篇多版时优先投"合规通过 + 事实干净"的那版: 极限词稿虽然能发, 但没必要自动发出去;
     # 事实待核的版本哪怕原创度更高, 也不该优先于没有事实风险的版本。
-    best = max(pool, key=lambda r: (1 if (r["compliance"] or "clean") == "clean" else 0,
-                                    1 if not (r["facts"] or r["facts_missing"]) else 0,
-                                    r["orig_score"] or 0, r["image_count"] or 0))
+    # ★ 文风分(readability)排在原创分之前: 同等的原创度下, 读起来像人写的优先。
+    best = max(pool, key=lambda r: _rank_key(r))
     if not push:
         pick_acct = (target_hint if target_hint is not None
                      else int(best["account_id"] or 0))
@@ -380,6 +407,10 @@ def _burst_tick(targets: list[int]) -> None:
         for aid in burst.order_targets(targets):
             for msg in burst.tick(account_id=aid):
                 _log(f"  🔴 爆款加急: {msg}")
+        # 热点桥: 热榜爆发 → 已带链的提醒可加急 / 未转存的列清单。
+        # 放在爆款之后、同一个 tick 里, 共用它的 10 分钟节奏。
+        for msg in burst.hotspot_tick():
+            _log(f"  🟠 热点桥: {msg}")
     except Exception as e:  # noqa: BLE001
         _log(f"  ! 爆款检查失败: {e}")
 

@@ -30,9 +30,12 @@ def env(tmp_path, monkeypatch):
 
 
 def make_task(html="<p>正文</p>", **kw):
+    # flavor_score 默认 90(=自然): 真实库里所有稿件都是 100, 造数据时给个高分,
+    # 免得 AI 味闸把与它无关的用例误拦。
     t = db.Task(article_id=555, variant_no=1, style="practical", theme="green",
                 mode="rewrite", account_id=1, kind="resource",
-                src_title="原文标题", new_title="成稿标题", src_url="")
+                src_title="原文标题", new_title="成稿标题", src_url="",
+                flavor_score=90)
     t.html_path = ""
     db.upsert_task(t)
     row = db.get_task(555, 1)
@@ -140,12 +143,16 @@ def test_test_mode_does_not_write(env):
 #   于是 `cron --push` 每轮都查不到"已投过" —— 同一篇会被反复投进同一个号草稿箱。
 #   这类 bug 不会报错、不会崩, 只会让草稿箱悄悄堆重复稿, 所以必须有测试钉住。
 
-def _seed_rewritten(env):
-    """造一条 status=rewritten、原创度 safe、有 html 的任务, 返回 article_id。"""
+def _seed_rewritten(env, flavor: int = 90):
+    """造一条 status=rewritten、原创度 safe、有 html 的任务, 返回 article_id。
+
+    flavor: 文风分。多数用例给 90(自然), 单独测 AI 味闸时传低分。
+    """
     p = make_task()
     with db.session() as c:
         c.execute("UPDATE rewrite_tasks SET status='rewritten', orig_level='safe', "
-                  "orig_score=90, compliance='clean', dup='' WHERE article_id=555")
+                  "orig_score=90, flavor_score=?, compliance='clean', dup='' "
+                  "WHERE article_id=555", (flavor,))
     return 555, p
 
 
@@ -174,8 +181,9 @@ def test_auto_pick_is_per_account(env, monkeypatch):
     t2 = db.Task(article_id=555, variant_no=2, account_id=2, kind="resource",
                  style="hype", theme="blue", mode="rewrite",
                  src_title="原文标题", new_title="成稿标题2", src_url="",
-                 orig_level="safe", orig_score=90, compliance="clean",
-                 status="rewritten", md_path=str(p), html_path=str(p))
+                 orig_level="safe", orig_score=90, flavor_score=90,
+                 compliance="clean", status="rewritten",
+                 md_path=str(p), html_path=str(p))
     db.upsert_task(t2)
     with patch("publishers.dispatch.push_draft", return_value=Result()):
         msg = scheduler.auto_pick_best(555, push=True, account_id=2)
@@ -316,3 +324,60 @@ def test_auto_pick_never_pushes_warn(env, monkeypatch):
     assert "极限词" in msg and "跳过" in msg, msg
     assert p.called is False
     assert db.get_task(555, 1)["status"] != "drafted"
+
+
+def test_auto_pick_refuses_heavy_flavor(env, monkeypatch):
+    """AI 味重(文风分低于下限)的版本不许自动投 —— 原创分再高也不行。"""
+    from pipeline import scheduler
+
+    monkeypatch.setattr(settings, "auto_push_min_flavor", 60)
+    aid, _ = _seed_rewritten(env, flavor=30)   # heavy 档
+    with patch("publishers.dispatch.push_draft", return_value=Result()) as p:
+        msg = scheduler.auto_pick_best(aid, push=True, account_id=1)
+    assert "跳过" in msg and "AI 味" in msg, msg
+    assert p.called is False, "heavy 版本绝不能自动投"
+    assert db.get_task(555, 1)["status"] == "rewritten"
+
+
+def test_auto_pick_allows_natural_flavor(env, monkeypatch):
+    from pipeline import scheduler
+
+    monkeypatch.setattr(settings, "auto_push_min_flavor", 60)
+    aid, _ = _seed_rewritten(env, flavor=90)
+    with patch("publishers.dispatch.push_draft", return_value=Result()):
+        msg = scheduler.auto_pick_best(aid, push=True, account_id=1)
+    assert "已投草稿" in msg, msg
+
+
+def test_flavor_gate_can_be_disabled(env, monkeypatch):
+    """AUTO_PUSH_MIN_FLAVOR=0 时关闭该闸(保留给想手动控制的人)。"""
+    from pipeline import scheduler
+
+    monkeypatch.setattr(settings, "auto_push_min_flavor", 0)
+    aid, _ = _seed_rewritten(env, flavor=10)
+    with patch("publishers.dispatch.push_draft", return_value=Result()):
+        msg = scheduler.auto_pick_best(aid, push=True, account_id=1)
+    assert "已投草稿" in msg, msg
+
+
+def test_rank_prefers_natural_over_original(env):
+    """多版同分时, 文风分高的优先于原创分高但 AI 味重的。"""
+    from pipeline import scheduler
+
+    # v1: 原创 95 / 文风 40; v2: 原创 80 / 文风 95
+    make_task()
+    with db.session() as c:
+        c.execute("UPDATE rewrite_tasks SET status='rewritten', orig_level='safe', "
+                  "orig_score=95, flavor_score=40, compliance='clean', dup='' "
+                  "WHERE article_id=555 AND variant_no=1")
+    from pathlib import Path
+    p = Path(settings.output_dir) / "v2.html"
+    p.write_text("<p>正文2</p>", encoding="utf-8")
+    db.upsert_task(db.Task(article_id=555, variant_no=2, account_id=1, kind="resource",
+                           style="hype", theme="blue", mode="rewrite",
+                           src_title="原文", new_title="成稿2", src_url="",
+                           orig_level="safe", orig_score=80, flavor_score=95,
+                           compliance="clean", status="rewritten",
+                           md_path=str(p), html_path=str(p)))
+    msg = scheduler.auto_pick_best(555, push=False, account_id=1)
+    assert "已自动选定 v2" in msg, msg
