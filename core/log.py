@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 import threading
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parent.parent
@@ -36,11 +36,44 @@ def _safe_console(msg: str) -> str:
         return msg.encode(enc, errors="replace").decode(enc, errors="replace")
 
 
+def _prune_old_logs(keep_days: int) -> int:
+    """删掉 keep_days 天前的 `YYYY-MM-DD.log`。返回删除数量。
+
+    ★ 只认日期命名的文件，`server.log` 这类非日期文件一律不动 ——
+      那是别的东西写的，不该被日志清理逻辑误删。
+    """
+    if keep_days <= 0:
+        return 0
+    cutoff = datetime.now().date() - timedelta(days=keep_days)
+    removed = 0
+    for p in _LOG_DIR.glob("*.log"):
+        try:
+            day = datetime.strptime(p.stem, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if day >= cutoff:
+            continue
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def setup(verbose: bool = True) -> Path:
     """启用文件日志(重复调用安全)"""
     global _enabled
     _LOG_DIR.mkdir(parents=True, exist_ok=True)
     _enabled = True
+    try:
+        from config.settings import settings
+
+        removed = _prune_old_logs(int(settings.log_keep_days))
+        if removed:
+            print(f"[日志] 已清理 {removed} 个超过 {settings.log_keep_days} 天的旧日志")
+    except Exception:  # noqa: BLE001 - 清理失败绝不能挡住启动
+        pass
     return _LOG_DIR / f"{datetime.now():%Y-%m-%d}.log"
 
 

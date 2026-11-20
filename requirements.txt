@@ -5,9 +5,16 @@ lxml>=5.1.0
 jinja2>=3.1.4
 python-dotenv>=1.0.0
 cryptography>=42.0
+# 封面裁剪/水印与配图处理 (core/cover.py, pipeline/image_pick.py)。
+# 之前靠本机环境里已有，全新环境会直接 ModuleNotFoundError。
+Pillow>=10.0.0
 
 # 网站后端(server/)。flask 只给已废弃的 web/app.py 做回退, 不再新增功能
 fastapi>=0.110
 uvicorn>=0.29
 pydantic>=2.6
 flask>=3.0.0
+# 测试用 starlette.testclient 的硬依赖；缺了会让 5 个测试文件在收集阶段就报错。
+# 运行时不需要，但 CI 是 `pip install -r requirements.txt` 后直接跑测试，
+# 所以必须写在这里，否则 CI 全红。
+httpx>=0.27

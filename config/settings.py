@@ -582,6 +582,8 @@ class Settings:
         "GZH_OUTPUT_DIR", str(HOME / "outputs")))
     db_path: str = field(default_factory=lambda: _get(
         "GZH_DB", str(HOME / "data" / "gzhzdfw.db")))
+    #: 日志保留天数。0 = 不清理。实测一天最多 616KB，30 天约 18MB，够排查用。
+    log_keep_days: int = field(default_factory=lambda: int(_get("LOG_KEEP_DAYS", "30")))
 
     # ---- 内容红线(影视/短剧/文档搬运一律不发, 见 pipeline/filters.py) ----
     block_content: bool = field(
