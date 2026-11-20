@@ -714,22 +714,39 @@ def last_candidate_error() -> str:
     return str(getattr(_TLS, "candidate_error", "") or "")
 
 
-def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
-             include_processed: bool = False, quota: int | None = None,
-             account_id: int = 0) -> list[Decision]:
-    """对候选池做一次完整决策, 按分数从高到低返回。
+@dataclass
+class _EvalCtx:
+    """一轮决策内**跨候选共享**的只读上下文。
 
-    quota: 覆盖每日配额(默认取配置)。人工强制出稿时传一个大值。
-    account_id: 按哪个号的视角评估 —— 进度、配额、自有标题、冷却都跟它走。
-                多账号下这是必须的: 否则 A 号发过的资源 B 号永远排不上,
-                配额也会被 A 号吃掉。
+    ★ 里面每个集合都是"一次读库"的结果: evaluate 每小时每号跑一轮,
+      放进候选循环里逐条读会把调度拖垮(而且对同一轮决策毫无信息增量)。
     """
-    _TLS.candidate_error = ""
-    pool = pool or settings.decide_pool
-    # 跨账号还是按号算进度, 由 PER_ACCOUNT_PROGRESS 决定(None = 全局视角)
-    acct = int(account_id) if settings.per_account_progress else None
+    account_id: int              # 原始入参: res_self / 实体台账用它判号
+    acct: int | None             # 进度口径: None = 全局视角(见 PER_ACCOUNT_PROGRESS)
+    demand_days: int             # 需求因子的回看窗口(settings.demand_days)
+    done: set[int]               # 已试过/已拉黑的 article_id
+    hist: list[str]
+    cool_keys: set[str]
+    cool_titles: set[str]
+    res_accounts: dict[str, set[int]]
+    ent_today: dict[str, set[int]]
+    ent_enabled: set[int] | None
+    used: int
+    cap: int
+    seed: list[str]
+    topic_titles: list[str]
+
+
+def _load_pool(*, days: int, pool: int, only_swapped: bool,
+               include_processed: bool, acct: int | None
+               ) -> tuple[list[Candidate], set[int]]:
+    """取候选池 = redian 主源 + 其它项目的外部源, 同时返回"已试过"集合。
+
+    ★ 两路各自吞异常, 互不拖累: redian 库不存在/被锁时看板仍要能打开并说明原因;
+      外部源的价值是"多一份料", 它挂了不能拖垮整个决策。
+    """
     # 撞车作废的也算"已经花钱试过"，否则 cron 每小时会重洗同一篇、再撞一次
-    done = set() if include_processed else db.attempted_ids(acct)
+    done: set[int] = set() if include_processed else db.attempted_ids(acct)
     if not include_processed:
         # 内容红线失败的稿子全局拉黑: failed 本身允许重试(网络抖动),
         # 但"成稿标题命中内容红线"重试多少次都一样, 5 个号会轮流烧 token。
@@ -746,7 +763,6 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         _TLS.candidate_error = str(e)
         _log(f"取候选失败: {e}")
     # 第二数据源: 其它项目(举报监控/爬虫/资源监控)攒的文章也能进选题池。
-    # ★ 单个外部源出错不能拖垮整个决策 —— 它的价值是"多一份料", 不是"命脉"。
     try:
         from sources import extra as _extra
 
@@ -759,14 +775,17 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
                 cds += add
     except Exception as e:  # noqa: BLE001
         _log(f"外部数据源跳过: {e}")
-    if not cds:
-        return []
+    return cds, done
 
-    ddays = settings.demand_days
+
+def _build_eval_ctx(*, account_id: int, acct: int | None,
+                    done: set[int], quota: int | None) -> _EvalCtx:
+    """一次性读齐本轮要用的历史/配额/台账, 避免在候选循环里逐条读库。"""
     hist = db.own_titles(account_id=acct)
     # 冷却默认跨账号: 同一个资源两个号都发, 平台侧就是自己抢自己流量
-    cool_keys, cool_titles = cooldown_sets(settings.cooldown_days,
-                                           account_id=None if settings.cross_account_cooldown else acct)
+    cool_keys, cool_titles = cooldown_sets(
+        settings.cooldown_days,
+        account_id=None if settings.cross_account_cooldown else acct)
     used = db.advanced_today(acct)
     cap = quota if quota is not None else settings.quota_for(acct)
     # 今天已经发出去的类目也要占坑位 —— 否则每小时一轮调度里
@@ -777,13 +796,14 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
         # ★ 题材上限必须**跨号**统计: 只看当前号, 6 个号各 6 篇 = 36 篇。
         topic_titles = db.today_titles(None)
     except Exception:  # noqa: BLE001
-        today_titles, topic_titles, seed = [], [], []
+        topic_titles, seed = [], []
     # 今天每个资源已经铺到哪些号 —— "每资源每天最多 N 个号"的统计基础。
     # 只统计、不在这里拦截: 已经铺过的号要放行, 只有**新号**才受上限约束。
     res_accounts = today_resource_accounts()
-    # 今天每个词已经被哪些号打过（"一词一天一个号"的统计基础，见 allocate._entity_blocked）。
-    ent_today = today_entity_accounts() if getattr(settings, "decide_entity_guard", True) else {}
-    # 实体维度的历史成绩（一次取全量，避免每个候选读一次 memory.db）。
+    # 今天每个词已经被哪些号打过("一词一天一个号"的统计基础, 见 allocate)。
+    ent_today = (today_entity_accounts()
+                 if getattr(settings, "decide_entity_guard", True) else {})
+    # 实体维度的历史成绩(一次取全量, 避免每个候选读一次 memory.db)。
     ent_enabled: set[int] | None = None
     if getattr(settings, "decide_entity_guard", True):
         try:
@@ -792,271 +812,328 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
             ent_enabled = _ent.enabled_account_ids()
         except Exception:  # noqa: BLE001
             ent_enabled = None
+    return _EvalCtx(
+        account_id=int(account_id or 0), acct=acct,
+        demand_days=settings.demand_days, done=done,
+        hist=hist, cool_keys=cool_keys, cool_titles=cool_titles,
+        res_accounts=res_accounts, ent_today=ent_today,
+        ent_enabled=ent_enabled, used=used, cap=cap, seed=seed,
+        topic_titles=topic_titles)
 
+
+def _score_one(cd: Candidate, ctx: _EvalCtx, seen_res: set[str],
+               seen_title: set[str]) -> Decision:
+    """给单个候选算完全部分数 + 拦截理由, 返回一条 Decision。
+
+    ★ blocks 与 notes 的边界: blocks = "真的不该发"(配额填不满时也不放出来);
+      notes = "这轮先让一让"。写错一边会让红线稿在配额不足时被二次放行。
+    """
+    dem_score, dem_note, dem, dem_conf = _f_demand(cd, ctx.demand_days)
+    factors = [Factor("demand", "需求强度", dem_score, W_DEMAND, dem_note, dem_conf)]
+
+    sp, sp_note = _f_supply(cd)
+    factors.append(Factor("supply", "供给热度", sp, W_SUPPLY, sp_note))
+    be, be_note, be_conf = _f_bench(cd)
+    factors.append(Factor("bench", "对标验证", be, W_BENCH, be_note, be_conf))
+    mo, mo_note = _f_money(cd, dem)
+    factors.append(Factor("money", "变现力", mo, W_MONEY, mo_note))
+    fr, fr_note = _f_fresh(cd)
+    factors.append(Factor("fresh", "时效", fr, W_FRESH, fr_note))
+    fi, fi_note = _f_fit(cd, ctx.hist)
+    factors.append(Factor("fit", "账号匹配", fi, W_FIT, fi_note))
+    mm, mm_note, mm_conf = _f_memory(cd, account_id=ctx.acct if ctx.acct else None)
+    factors.append(Factor("memory", "数据记忆", mm, W_MEMORY, mm_note, mm_conf))
+    rk, rk_note, hard = _f_risk(cd)
+    factors.append(Factor("risk", "风险", rk, W_RISK, rk_note))
+
+    # 热度窗口: 现在发还能不能吃到起势期(见 pipeline/heat.py)。
+    # ★ conf 跟着采集状况走: 数据够 → 满权; 采集塌方但仍有样本 → 0.35 降级参考;
+    #   样本太少 → 0 完全让位。降权而不是一刀切归零, 否则采集一抖这模块就废了。
+    heat_h = None
+    try:
+        from pipeline import heat as _heat
+
+        # ★ 闲鱼信号关闭时, 不要传 0: 0 的含义是"确认没人要",
+        #   而关闭数据源的含义是"没有这个信号"。用中性 0.5, 避免热度的
+        #   D 项被无理由地从 1.0 压到 0.6(所有候选一起变冷, 阈值失真)。
+        xy = int(dem.paid_n or 0) if settings.demand_xianyu else 0
+        neutral = None if settings.demand_xianyu else 0.5
+        h = _heat.measure(cd.res_key, xianyu=xy, demand_n=neutral)
+        if h:
+            heat_h = h
+            if h.conf > 0:
+                factors.append(Factor("heat", "热度窗口", h.score, W_HEAT, h.note,
+                                      h.conf))
+    except Exception:  # noqa: BLE001 - 热度算不出来不能拖垮决策
+        pass
+
+    score = combined_score(factors)
+    nt = norm_title(cd.title)
+    blocks: list[str] = []
+    stale = age_block(cd)
+    if stale:
+        blocks.append(stale)
+    if cd.article_id in ctx.done:
+        blocks.append("已出过稿")
+    if not cd.my_pan_urls:
+        blocks.append("未换取我方网盘链接(发了就是替别人引流)")
+    # 内容红线: 影视/短剧/文档搬运一律不发(见 pipeline/filters.py)。
+    # ★ 写 blocks 而不是 notes —— 这类是"真的不该发"(侵权投诉重灾区),
+    #   不是"这轮先让一让"。写 notes 的话配额填不满时还会被放出来。
+    ban = content_block(cd.title)
+    if ban:
+        blocks.append(ban)
+    # ★ 资源维度与标题维度必须**分别**判断:
+    #   实测存在"同一标题、不同盘链"(不同号各转存一次, share id 不同)的情况,
+    #   只按 res_key 判会漏掉, 同一个号连发两条一模一样标题的稿, 数据上很难看。
+    # ★ 爆款豁免(2026-11-13): 运营决策是「可以发重复的, 只要是爆款文章就行」。
+    #   同资源/同标题 N 天冷却只拦非爆款; 还在传播的爆款(见 is_burst)放行,
+    #   但**本批去重仍然保留** —— 一轮里同资源只出分数最高的一篇,
+    #   否则一次任务就会在 13 个号上同时铺同一个资源, 平台侧一眼看出批量搬运。
+    repeat_ok = is_burst(cd)
+    if repeat_ok and ((cd.res_key and cd.res_key in ctx.cool_keys) or
+                      (nt and nt in ctx.cool_titles)):
+        _log(f"  爆款豁免冷却: {(cd.title or '')[:28]} "
+             f"(旁证阅读 {burst_evidence(cd)} ≥ {settings.burst_read})")
+    if cd.res_key and cd.res_key in ctx.cool_keys and not repeat_ok:
+        blocks.append(f"同资源 {settings.cooldown_days} 天内发过")
+    elif cd.res_key and cd.res_key in seen_res:
+        blocks.append("本批已有同一资源, 取分数更高的那篇")
+    if nt and nt in ctx.cool_titles and not repeat_ok:
+        blocks.append(f"同标题 {settings.cooldown_days} 天内发过")
+    elif nt and nt in seen_title:
+        blocks.append("本批已有同一标题")
+    # 每资源每天最多铺到几个号 —— 分散风险用的软上限, 不是"这稿不该发"。
+    # ★ 统计今天铺过该资源的**全部号**; 本号在内就放行(见 _res_blocked),
+    #   不光拦爆款, 普通稿同样受限。
+    res_cov = 0
+    res_self = False
+    if cd.res_key:
+        who = ctx.res_accounts.get(cd.res_key, set())
+        res_self = ctx.account_id in who
+        res_cov = len(who)
+    # 生命周期已走完 → 直接拦掉。这不是"建议", 是这个资源真的没流量了。
+    tail = tail_block(heat_h)
+    if tail:
+        blocks.append(tail)
+    blocks += hard
+
+    d = Decision(cd=cd, score=score, factors=factors, blocks=blocks, dem=dem)
+    d.res_cov, d.res_self = res_cov, res_self
+    # 实体台账: 这个词有没有人搜、历史上是哪个号吃到的量。
+    # ★ 这是"要不要铺"的判断，不是分数的一部分 —— 词没人搜时分数再高也是 0 流量，
+    #   分数模型里没有"用户会不会去搜"这个维度（bench 只看对标号有没有量，
+    #   拼豆/壁纸这类对标号自己也 0 阅读，于是给的是"无阅读数"的中性分）。
+    ek, ev, eowner, etop = entity_status(cd, ctx.account_id, ctx.ent_enabled)
+    d.entity, d.entity_live = ek, (ev == "live")
+    d.entity_owner, d.entity_owner_src7 = eowner, etop
+    if ev == "dead":
+        # ★ 写 blocks 而不是 notes: "这个词我们发过 N 篇、一篇都没进搜一搜"
+        #   是这个选题真的没有需求，不是"这轮先让一让"。写 notes 的话配额
+        #   填不满时第二遍还会把它放出来，等于罚了又赦。
+        blocks.append(
+            f"实体「{ek}」已发 {getattr(settings, 'decide_entity_min_posts', 3)} 篇以上"
+            f"但搜一搜单篇最高 < {settings.decide_entity_dead_src7} → 这个词没人搜"
+            f"(铺多少号都是 0, 想放行设 DECIDE_ENTITY_DEAD_SRC7=0)")
+    elif ev == "live" and eowner and ctx.account_id != eowner:
+        d.notes.append(
+            f"这个词的历史赢家是号{eowner}(搜一搜合计 {etop}) → 建议让它连续打，"
+            f"而不是换号摊量")
+    if cd.res_key:
+        seen_res.add(cd.res_key)
+    if nt:
+        seen_title.add(nt)
+    return d
+
+
+def _apply_cloud_scores(out: list[Decision], *, acct: int | None,
+                        hist: list[str]) -> None:
+    """云端权威打分: 客户端只上传因子分数, 服务端用它的权重/阈值定 score/action。
+
+    本地 allocate 仍负责配额/类目/题材等运营约束, 但分数与红线以服务端为准。
+    """
+    if not out:
+        return
+    from core import cloud_license
+
+    def _sig(dec, key):
+        for f in dec.factors:
+            if f.key == key:
+                return {"score": f.score, "conf": f.conf, "note": f.note}
+        return None
+
+    payload = {
+        "account_id": int(acct or 0),
+        "candidates": [
+            {
+                "article_id": int(d.cd.article_id),
+                "title": d.cd.title,
+                "blocks": list(d.blocks),
+                # 2.1.3：原始字段上云，服务端重算 supply/bench/money/fresh/fit/risk；
+                # demand/memory/heat 依赖本地 redian/记忆库，只能带上提炼后的信号。
+                "raw": {
+                    "title": d.cd.title,
+                    "content": (d.cd.content or "")[:2000],
+                    "res_repost": int(getattr(d.cd, "res_repost", 0) or 0),
+                    "repost": int(getattr(d.cd, "repost", 0) or 0),
+                    "read_num": int(getattr(d.cd, "read_num", 0) or 0),
+                    "peer_read": int(getattr(d.cd, "peer_read", 0) or 0),
+                    "my_pan_urls": list(d.cd.my_pan_urls or []),
+                    "pan_urls": list(getattr(d.cd, "pan_urls", []) or []),
+                    "res_key": str(getattr(d.cd, "res_key", "") or ""),
+                    "account_id": int(acct or 0),
+                    "demand_xianyu": bool(getattr(settings, "demand_xianyu", True)),
+                    "publish_at": str(getattr(d.cd, "publish_at", "") or ""),
+                    "created_at": str(getattr(d.cd, "created_at", "") or ""),
+                    "history_titles": list(hist)[:120],
+                    "signals": {
+                        **({"demand": {
+                            **_sig(d, "demand"),
+                            "paid": bool(getattr(d.dem, "paid", False)),
+                            "price_p50": float(getattr(d.dem, "price_p50", 0) or 0),
+                        }} if _sig(d, "demand") else {}),
+                        **({"memory": _sig(d, "memory")} if _sig(d, "memory") else {}),
+                        **({"heat": _sig(d, "heat")} if _sig(d, "heat") else {}),
+                    },
+                },
+                "factors": [
+                    {"key": f.key, "score": f.score, "conf": f.conf}
+                    for f in d.factors
+                ],
+            }
+            for d in out
+        ],
+    }
+    try:
+        cloud = cloud_license.decide(payload)
+    except cloud_license.CloudLicenseError as exc:
+        raise RuntimeError(f"云端选题打分失败: {exc}") from exc
+    weights = cloud.get("weights") or {}
+    by_id = {int(x.get("article_id") or 0): x
+             for x in (cloud.get("items") or [])}
+    for d in out:
+        item = by_id.get(int(d.cd.article_id))
+        if not item:
+            continue
+        d.score = float(item.get("score") or 0)
+        d.action = str(item.get("action") or "skip")
+        for b in item.get("blocks") or []:
+            if b and b not in d.blocks:
+                d.blocks.append(str(b))
+        for n in item.get("notes") or []:
+            d.notes.append(str(n))
+        # 服务端重算后的因子覆盖本地值；本地没有的（例如无本地 redian 时的
+        # heat）也要补进列表，否则界面显示与最终 score 对不上。
+        for sf in item.get("factors") or []:
+            key = str(sf.get("key") or "")
+            if key not in weights:
+                continue
+            target = next((f for f in d.factors if f.key == key), None)
+            if target is None:
+                d.factors.append(Factor(
+                    key, str(sf.get("label") or key),
+                    float(sf.get("score") or 0), float(weights[key]),
+                    str(sf.get("note") or ""),
+                    float(sf.get("conf", 1.0))))
+            else:
+                target.score = float(sf.get("score") or 0)
+                target.note = str(sf.get("note") or target.note)
+                target.conf = float(sf.get("conf", target.conf))
+        for f in d.factors:
+            if f.key in weights:
+                f.weight = float(weights[f.key])
+
+
+def _assign_topics(out: list[Decision], topic_titles: list[str]) -> Counter:
+    """同题材簇: 用 4-gram 把"同一题材换皮"聚起来, 返回各类目已占坑数。
+
+    ★ 类目多样性只看大类, 抓不到 2026-10-25 那种"一天 14/19 篇都是演唱会
+      座位模拟器" —— 所以这一层必须单独做。
+    """
+    topic_seed: Counter = Counter()
+    if settings.decide_max_per_topic <= 0 or not out:
+        return topic_seed
+    from sources.demand import grams as _grams
+
+    gram_articles: dict[str, set] = {}
+    for i, t in enumerate(topic_titles):
+        for g in set(_grams(t or "")):
+            gram_articles.setdefault(g, set()).add(("s", i))
+    for d in out:
+        for g in set(_grams(d.cd.title or "")):
+            gram_articles.setdefault(g, set()).add(("b", d.cd.article_id))
+
+    _cache: dict[str, str] = {}
+
+    def _topic_of(t: str) -> str:
+        if t in _cache:
+            return _cache[t]
+        gs = set(_grams(t or ""))
+        if not gs:
+            _cache[t] = ""
+            return ""
+        best = max(len(gram_articles.get(x, ())) for x in gs)
+        if best < 2:
+            _cache[t] = ""
+            return ""
+        # 同一簇里多个 4-gram 的负载相同; 用字典序取一个固定代表,
+        # 否则 set 的迭代顺序会让同一簇被拆成多个 key, 上限形同虚设。
+        v = min(x for x in gs if len(gram_articles.get(x, ())) == best)
+        _cache[t] = v
+        return v
+
+    for t in topic_titles:
+        k = _topic_of(t)
+        if k:
+            topic_seed[k] += 1
+    for d in out:
+        d.topic_key = _topic_of(d.cd.title)
+        d.topic_load = len(gram_articles.get(d.topic_key, ()))
+    return topic_seed
+
+
+def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
+             include_processed: bool = False, quota: int | None = None,
+             account_id: int = 0) -> list[Decision]:
+    """对候选池做一次完整决策, 按分数从高到低返回。
+
+    quota: 覆盖每日配额(默认取配置)。人工强制出稿时传一个大值。
+    account_id: 按哪个号的视角评估 —— 进度、配额、自有标题、冷却都跟它走。
+                多账号下这是必须的: 否则 A 号发过的资源 B 号永远排不上,
+                配额也会被 A 号吃掉。
+    """
+    _TLS.candidate_error = ""
+    pool = pool or settings.decide_pool
+    # 跨账号还是按号算进度, 由 PER_ACCOUNT_PROGRESS 决定(None = 全局视角)
+    acct = int(account_id) if settings.per_account_progress else None
+    cds, done = _load_pool(days=days, pool=pool, only_swapped=only_swapped,
+                           include_processed=include_processed, acct=acct)
+    if not cds:
+        return []
+
+    ctx = _build_eval_ctx(account_id=account_id, acct=acct, done=done,
+                          quota=quota)
     out: list[Decision] = []
     seen_res: set[str] = set()
     seen_title: set[str] = set()
     for cd in cds:
-        dem_score, dem_note, dem, dem_conf = _f_demand(cd, ddays)
-        factors = [Factor("demand", "需求强度", dem_score, W_DEMAND, dem_note,
-                          dem_conf)]
+        out.append(_score_one(cd, ctx, seen_res, seen_title))
 
-        sp, sp_note = _f_supply(cd)
-        factors.append(Factor("supply", "供给热度", sp, W_SUPPLY, sp_note))
-        be, be_note, be_conf = _f_bench(cd)
-        factors.append(Factor("bench", "对标验证", be, W_BENCH, be_note, be_conf))
-        mo, mo_note = _f_money(cd, dem)
-        factors.append(Factor("money", "变现力", mo, W_MONEY, mo_note))
-        fr, fr_note = _f_fresh(cd)
-        factors.append(Factor("fresh", "时效", fr, W_FRESH, fr_note))
-        fi, fi_note = _f_fit(cd, hist)
-        factors.append(Factor("fit", "账号匹配", fi, W_FIT, fi_note))
-        mm, mm_note, mm_conf = _f_memory(cd, account_id=acct if acct else None)
-        factors.append(Factor("memory", "数据记忆", mm, W_MEMORY, mm_note, mm_conf))
-        rk, rk_note, hard = _f_risk(cd)
-        factors.append(Factor("risk", "风险", rk, W_RISK, rk_note))
-
-        # 热度窗口: 现在发还能不能吃到起势期(见 pipeline/heat.py)。
-        # ★ conf 跟着采集状况走: 数据够 → 满权; 采集塌方但仍有样本 → 0.35 降级参考;
-        #   样本太少 → 0 完全让位。降权而不是一刀切归零, 否则采集一抖这模块就废了。
-        heat_h = None
-        try:
-            from pipeline import heat as _heat
-
-            # ★ 闲鱼信号关闭时, 不要传 0: 0 的含义是"确认没人要",
-            #   而关闭数据源的含义是"没有这个信号"。用中性 0.5, 避免热度的
-            #   D 项被无理由地从 1.0 压到 0.6(所有候选一起变冷, 阈值失真)。
-            xy = int(dem.paid_n or 0) if settings.demand_xianyu else 0
-            neutral = None if settings.demand_xianyu else 0.5
-            h = _heat.measure(cd.res_key, xianyu=xy, demand_n=neutral)
-            if h:
-                heat_h = h
-                if h.conf > 0:
-                    factors.append(Factor("heat", "热度窗口", h.score, W_HEAT, h.note,
-                                          h.conf))
-        except Exception:  # noqa: BLE001 - 热度算不出来不能拖垮决策
-            pass
-
-        score = combined_score(factors)
-        nt = norm_title(cd.title)
-        blocks: list[str] = []
-        stale = age_block(cd)
-        if stale:
-            blocks.append(stale)
-        if cd.article_id in done:
-            blocks.append("已出过稿")
-        if not cd.my_pan_urls:
-            blocks.append("未换取我方网盘链接(发了就是替别人引流)")
-        # 内容红线: 影视/短剧/文档搬运一律不发(见 pipeline/filters.py)。
-        # ★ 写 blocks 而不是 notes —— 这类是"真的不该发"(侵权投诉重灾区),
-        #   不是"这轮先让一让"。写 notes 的话配额填不满时还会被放出来。
-        ban = content_block(cd.title)
-        if ban:
-            blocks.append(ban)
-        # ★ 资源维度与标题维度必须**分别**判断:
-        #   实测存在"同一标题、不同盘链"(不同号各转存一次, share id 不同)的情况,
-        #   只按 res_key 判会漏掉, 同一个号连发两条一模一样标题的稿, 数据上很难看。
-        # ★ 爆款豁免(2026-11-13): 运营决策是「可以发重复的, 只要是爆款文章就行」。
-        #   同资源/同标题 N 天冷却只拦非爆款; 还在传播的爆款(见 is_burst)放行,
-        #   但**本批去重仍然保留** —— 一轮里同资源只出分数最高的一篇,
-        #   否则一次任务就会在 13 个号上同时铺同一个资源, 平台侧一眼看出批量搬运。
-        repeat_ok = is_burst(cd)
-        if repeat_ok and ((cd.res_key and cd.res_key in cool_keys) or
-                          (nt and nt in cool_titles)):
-            _log(f"  爆款豁免冷却: {(cd.title or '')[:28]} "
-                 f"(旁证阅读 {burst_evidence(cd)} ≥ {settings.burst_read})")
-        if cd.res_key and cd.res_key in cool_keys and not repeat_ok:
-            blocks.append(f"同资源 {settings.cooldown_days} 天内发过")
-        elif cd.res_key and cd.res_key in seen_res:
-            blocks.append("本批已有同一资源, 取分数更高的那篇")
-        if nt and nt in cool_titles and not repeat_ok:
-            blocks.append(f"同标题 {settings.cooldown_days} 天内发过")
-        elif nt and nt in seen_title:
-            blocks.append("本批已有同一标题")
-        # 每资源每天最多铺到几个号 —— 分散风险用的软上限, 不是"这稿不该发"。
-        # ★ 统计今天铺过该资源的**全部号**; 本号在内就放行(见 _res_blocked),
-        #   不光拦爆款, 普通稿同样受限。
-        res_cov = 0
-        res_self = False
-        if cd.res_key:
-            who = res_accounts.get(cd.res_key, set())
-            res_self = int(account_id or 0) in who
-            res_cov = len(who)
-        # 生命周期已走完 → 直接拦掉。这不是"建议", 是这个资源真的没流量了。
-        tail = tail_block(heat_h)
-        if tail:
-            blocks.append(tail)
-        blocks += hard
-
-        d = Decision(cd=cd, score=score, factors=factors, blocks=blocks, dem=dem)
-        d.res_cov, d.res_self = res_cov, res_self
-        # 实体台账: 这个词有没有人搜、历史上是哪个号吃到的量。
-        # ★ 这是"要不要铺"的判断，不是分数的一部分 —— 词没人搜时分数再高也是 0 流量，
-        #   分数模型里没有"用户会不会去搜"这个维度（bench 只看对标号有没有量，
-        #   拼豆/壁纸这类对标号自己也 0 阅读，于是给的是"无阅读数"的中性分）。
-        ek, ev, eowner, etop = entity_status(cd, account_id, ent_enabled)
-        d.entity, d.entity_live = ek, (ev == "live")
-        d.entity_owner, d.entity_owner_src7 = eowner, etop
-        if ev == "dead":
-            # ★ 写 blocks 而不是 notes: "这个词我们发过 N 篇、一篇都没进搜一搜"
-            #   是这个选题真的没有需求，不是"这轮先让一让"。写 notes 的话配额
-            #   填不满时第二遍还会把它放出来，等于罚了又赦。
-            blocks.append(
-                f"实体「{ek}」已发 {getattr(settings, 'decide_entity_min_posts', 3)} 篇以上"
-                f"但搜一搜单篇最高 < {settings.decide_entity_dead_src7} → 这个词没人搜"
-                f"(铺多少号都是 0, 想放行设 DECIDE_ENTITY_DEAD_SRC7=0)")
-        elif ev == "live" and eowner and int(account_id or 0) != eowner:
-            d.notes.append(
-                f"这个词的历史赢家是号{eowner}(搜一搜合计 {etop}) → 建议让它连续打，"
-                f"而不是换号摊量")
-        out.append(d)
-        if cd.res_key:
-            seen_res.add(cd.res_key)
-        if nt:
-            seen_title.add(nt)
-
-    # 云端权威打分：客户端只上传因子分数，服务端用它的权重/阈值给 score/action。
-    # 本地 allocate 仍负责配额/类目/题材等运营约束，但分数与红线以服务端为准。
+    # 云端权威打分(可选): 分数/红线以服务端为准, 本地只上传因子。
     if settings.decide_via_license_server and out:
-        from core import cloud_license
-
-        def _sig(dec, key):
-            for f in dec.factors:
-                if f.key == key:
-                    return {"score": f.score, "conf": f.conf, "note": f.note}
-            return None
-
-        payload = {
-            "account_id": int(acct or 0),
-            "candidates": [
-                {
-                    "article_id": int(d.cd.article_id),
-                    "title": d.cd.title,
-                    "blocks": list(d.blocks),
-                    # 2.1.3：原始字段上云，服务端重算 supply/bench/money/fresh/fit/risk；
-                    # demand/memory/heat 依赖本地 redian/记忆库，只能带上提炼后的信号。
-                    "raw": {
-                        "title": d.cd.title,
-                        "content": (d.cd.content or "")[:2000],
-                        "res_repost": int(getattr(d.cd, "res_repost", 0) or 0),
-                        "repost": int(getattr(d.cd, "repost", 0) or 0),
-                        "read_num": int(getattr(d.cd, "read_num", 0) or 0),
-                        "peer_read": int(getattr(d.cd, "peer_read", 0) or 0),
-                        "my_pan_urls": list(d.cd.my_pan_urls or []),
-                        "pan_urls": list(getattr(d.cd, "pan_urls", []) or []),
-                        "res_key": str(getattr(d.cd, "res_key", "") or ""),
-                        "account_id": int(acct or 0),
-                        "demand_xianyu": bool(getattr(settings, "demand_xianyu", True)),
-                        "publish_at": str(getattr(d.cd, "publish_at", "") or ""),
-                        "created_at": str(getattr(d.cd, "created_at", "") or ""),
-                        "history_titles": list(hist)[:120],
-                        "signals": {
-                            **({"demand": {
-                                **_sig(d, "demand"),
-                                "paid": bool(getattr(d.dem, "paid", False)),
-                                "price_p50": float(getattr(d.dem, "price_p50", 0) or 0),
-                            }} if _sig(d, "demand") else {}),
-                            **({"memory": _sig(d, "memory")} if _sig(d, "memory") else {}),
-                            **({"heat": _sig(d, "heat")} if _sig(d, "heat") else {}),
-                        },
-                    },
-                    "factors": [
-                        {"key": f.key, "score": f.score, "conf": f.conf}
-                        for f in d.factors
-                    ],
-                }
-                for d in out
-            ],
-        }
-        try:
-            cloud = cloud_license.decide(payload)
-        except cloud_license.CloudLicenseError as exc:
-            raise RuntimeError(f"云端选题打分失败: {exc}") from exc
-        weights = cloud.get("weights") or {}
-        by_id = {int(x.get("article_id") or 0): x
-                 for x in (cloud.get("items") or [])}
-        for d in out:
-            item = by_id.get(int(d.cd.article_id))
-            if not item:
-                continue
-            d.score = float(item.get("score") or 0)
-            d.action = str(item.get("action") or "skip")
-            for b in item.get("blocks") or []:
-                if b and b not in d.blocks:
-                    d.blocks.append(str(b))
-            for n in item.get("notes") or []:
-                d.notes.append(str(n))
-            # 服务端重算后的因子覆盖本地值；本地没有的（例如无本地 redian 时的
-            # heat）也要补进列表，否则界面显示与最终 score 对不上。
-            for sf in item.get("factors") or []:
-                key = str(sf.get("key") or "")
-                if key not in weights:
-                    continue
-                target = next((f for f in d.factors if f.key == key), None)
-                if target is None:
-                    d.factors.append(Factor(
-                        key, str(sf.get("label") or key),
-                        float(sf.get("score") or 0), float(weights[key]),
-                        str(sf.get("note") or ""),
-                        float(sf.get("conf", 1.0))))
-                else:
-                    target.score = float(sf.get("score") or 0)
-                    target.note = str(sf.get("note") or target.note)
-                    target.conf = float(sf.get("conf", target.conf))
-            for f in d.factors:
-                if f.key in weights:
-                    f.weight = float(weights[f.key])
+        _apply_cloud_scores(out, acct=acct, hist=ctx.hist)
 
     # 分档 + 配额(必须在定档之后才能规划版本数 —— 拦掉的稿不该占洗稿预算)
-    # 同题材簇: 用 4-gram 把"同一题材换皮"聚起来。类目多样性只看大类,
-    # 抓不到 2026-10-25 那种"一天 14/19 篇都是演唱会座位模拟器"。
-    topic_seed: Counter = Counter()
-    if settings.decide_max_per_topic > 0 and out:
-        from sources.demand import grams as _grams
-
-        gram_articles: dict[str, set] = {}
-        for i, t in enumerate(topic_titles):
-            for g in set(_grams(t or "")):
-                gram_articles.setdefault(g, set()).add(("s", i))
-        for d in out:
-            for g in set(_grams(d.cd.title or "")):
-                gram_articles.setdefault(g, set()).add(("b", d.cd.article_id))
-
-        _cache: dict[str, str] = {}
-
-        def _topic_of(t: str) -> str:
-            if t in _cache:
-                return _cache[t]
-            gs = set(_grams(t or ""))
-            if not gs:
-                _cache[t] = ""
-                return ""
-            best = max(len(gram_articles.get(x, ())) for x in gs)
-            if best < 2:
-                _cache[t] = ""
-                return ""
-            # 同一簇里多个 4-gram 的负载相同; 用字典序取一个固定代表,
-            # 否则 set 的迭代顺序会让同一簇被拆成多个 key, 上限形同虚设。
-            v = min(x for x in gs if len(gram_articles.get(x, ())) == best)
-            _cache[t] = v
-            return v
-
-        for t in topic_titles:
-            k = _topic_of(t)
-            if k:
-                topic_seed[k] += 1
-        for d in out:
-            d.topic_key = _topic_of(d.cd.title)
-            d.topic_load = len(gram_articles.get(d.topic_key, ()))
-
+    topic_seed = _assign_topics(out, ctx.topic_titles)
     out.sort(key=lambda x: (bool(x.blocks), -x.score))   # 无拦截的排前面
-    allocate(out, used=used, cap=cap, max_cat=settings.decide_max_per_cat, seed=seed,
+    allocate(out, used=ctx.used, cap=ctx.cap, max_cat=settings.decide_max_per_cat,
+             seed=ctx.seed,
              proven_read=settings.decide_proven_read,
              proven_max=settings.decide_proven_max,
              max_topic=settings.decide_max_per_topic,
              topic_seed=topic_seed,
              max_res_acc=settings.decide_max_accounts_per_res,
-             entity_seed=ent_today, account_id=account_id)
+             entity_seed=ctx.ent_today, account_id=account_id)
     for d in out:
         d.variants, d.style, d.theme = _plan_for(d)
     out.sort(key=lambda x: -x.score)
