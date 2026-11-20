@@ -853,6 +853,21 @@ def today_resource_accounts() -> list[tuple[str, int, int]]:
             "AND COALESCE(updated_at,0) >= ?", (today_start(),))]
 
 
+def today_account_targets() -> list[tuple[int, str, int]]:
+    """今天已推进的 (account_id, src_title, article_id) —— 供"每实体每天几个号"判断。
+
+    ★ 与 today_resource_accounts 的区别: 那个按**盘链**统计(一个资源 = 一条盘链),
+      这个按**源标题**统计。同一篇资源在不同号上转存会得到不同 share id ——
+      盘链层面看着是几个资源, 在搜一搜里却是**同一个词**在互相抢排名, 那才是要限的东西。
+    """
+    with closing(connect()) as c:
+        return [(int(r[0] or 0), str(r[1] or ""), int(r[2] or 0)) for r in c.execute(
+            "SELECT COALESCE(account_id,0), COALESCE(src_title,''), "
+            "COALESCE(article_id,0) FROM rewrite_tasks "
+            "WHERE status IN ('rewritten','drafted') AND COALESCE(updated_at,0) >= ?",
+            (today_start(),))]
+
+
 def own_titles(limit: int = 300, account_id: int | None = None) -> list[str]:
     """已出过稿的源标题(用于"账号匹配"因子 —— 判断类目垂直度)。"""
     cond, args = _acct_clause(account_id)

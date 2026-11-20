@@ -543,3 +543,179 @@ def test_res_cap_hits_non_burst_too():
     allocate([d], used=0, cap=10, max_cat=0, max_res_acc=8)
     assert d.action == "hold"
 
+
+
+# ---------------------------------------------------------------- 一词一号
+def test_entity_lock_holds_second_account(monkeypatch):
+    """已跑出过量的词, 当天只能交给一个号。
+
+    ★ 依据 2026-11-20: 同实体同日多号 73 组里, 赢家占该组搜一搜中位 72.7%;
+      刺绣打字机 号5=1272 / 号6=101 / 号2=75, 换号摊量几乎不增加总量。
+    """
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 1)
+    ds = [_d(1, "刺绣打字机直达链接入口", 70), _d(2, "刺绣打字机直链", 69)]
+    for d in ds:
+        d.action = "hold"
+        d.entity, d.entity_live = "刺绣打字机", True
+        d.entity_owner = 5
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, account_id=6)
+    assert ds[0].action == "publish"
+    assert ds[1].action == "hold"
+    assert any("这个词" in n for d in ds for n in d.notes)
+
+
+def test_entity_lock_lets_owner_through(monkeypatch):
+    """赢家号优先: 即使词已经被别的号占了, 历史上吃到量的那个号仍可发。"""
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 1)
+    d = _d(1, "刺绣打字机直达链接入口", 70)
+    d.action = "hold"
+    d.entity, d.entity_live, d.entity_owner = "刺绣打字机", True, 5
+    allocate([d], used=0, cap=10, max_cat=0,
+             entity_seed={"刺绣打字机": {6}}, account_id=5)
+    assert d.action == "publish"
+
+
+def test_entity_lock_does_not_touch_unknown_words(monkeypatch):
+    """没跑出过量的词(unlive)照样可以多号试探, 否则永远发现不了新赢家。"""
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 1)
+    ds = [_d(1, "新资源A入口", 70), _d(2, "新资源B入口", 69)]
+    for d in ds:
+        d.action = "hold"
+        d.entity, d.entity_live = "新资源", False
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, account_id=6)
+    assert all(d.action == "publish" for d in ds)
+
+
+def test_entity_lock_respects_today_seed(monkeypatch):
+    """今天早几轮别的号已经打过这个词 → 这一轮顺延。"""
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 1)
+    d = _d(1, "七宗罪VS七美德测试入口", 70)
+    d.action = "hold"
+    d.entity, d.entity_live, d.entity_owner = "七宗罪vs七美德测试", True, 15
+    allocate([d], used=0, cap=10, max_cat=0,
+             entity_seed={"七宗罪vs七美德测试": {15}}, account_id=9)
+    assert d.action == "hold"
+
+
+def test_entity_lock_disabled_by_zero(monkeypatch):
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 0)
+    ds = [_d(1, "刺绣打字机直达链接入口", 70), _d(2, "刺绣打字机直链", 69)]
+    for d in ds:
+        d.action = "hold"
+        d.entity, d.entity_live = "刺绣打字机", True
+    allocate(_sorted(ds), used=0, cap=10, max_cat=0, account_id=6)
+    assert all(d.action == "publish" for d in ds)
+
+
+def test_entity_block_is_not_released_by_cat_deferred(monkeypatch):
+    """词锁不能被第二遍"宁可同类目也不断更"的破例勾销。"""
+    monkeypatch.setattr(settings, "decide_entity_max_accounts", 1)
+    d = _d(1, "刺绣打字机直达链接入口", 70)
+    d.action = "hold"
+    d.entity, d.entity_live = "刺绣打字机", True
+    allocate([d], used=0, cap=10, max_cat=1,
+             entity_seed={"刺绣打字机": {5}}, account_id=6)
+    assert d.action == "hold"
+
+
+# ------------------------------------------------ 实体台账接入 evaluate
+def _inject_ledger(monkeypatch, stats: dict[str, dict[int, int]], enabled=None,
+                   key_of=None):
+    """把一份假台账塞进 entity 缓存，让 evaluate→entity_status 读到它。
+
+    stats: {entity_key: {account_id: 单篇最高 src7}}
+    enabled: 在用号集合（只影响 dead 判定用哪些号的成绩）
+    key_of: 固定 entity_key 抽取结果，绕开对原标题的解析
+    """
+    from pipeline import entity as ent
+
+    if key_of is not None:
+        monkeypatch.setattr(ent, "entity_key", lambda t: key_of)
+    lg = ent.Ledger()
+    for key, per_acct in stats.items():
+        st = ent.EntityStat(key=key)
+        for aid, top in per_acct.items():
+            st.posts += 1
+            st.src7_sum += top
+            st.src7_max = max(st.src7_max, top)
+            st.by_account[aid] = top
+        lg.stats[key] = st
+    monkeypatch.setattr(ent, "ledger", lambda ttl=0: lg, raising=False)
+    if enabled is not None:
+        monkeypatch.setattr(ent, "enabled_account_ids", lambda: set(enabled))
+
+
+def _cand(title: str, res_key: str = "") -> Candidate:
+    return Candidate(article_id=abs(hash(title)) % 900000 + 1000, title=title,
+                     url="https://mp.weixin.qq.com/s/x", author="a",
+                     content="正文" * 300, publish_at="",
+                     pan_urls=["https://pan.quark.cn/s/orig"],
+                     my_pan_urls=["https://pan.quark.cn/s/mine"],
+                     res_key=res_key or ("k" + str(abs(hash(title)) % 99999)),
+                     score=90.0, origin="redian")
+
+
+def test_evaluate_blocks_dead_entity(tmp_path, monkeypatch):
+    """发够篇数、单篇最高都 <20 的词 → 写 blocks 硬拦。
+
+    依据 2026-11-20: 拼豆速拼图纸 9 篇最高 15、出生那天的月亮 7 篇最高 14，
+    继续铺号是 100% 的 0 流量。分数再高也不该发。
+    """
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "decide_entity_min_posts", 3)
+    monkeypatch.setattr(settings, "decide_entity_dead_src7", 20)
+    from pipeline import decider as D
+
+    cd = _cand("拼豆速拼图纸入口")
+    monkeypatch.setattr(D, "list_candidates", lambda **kw: [cd])
+    from sources import extra
+    monkeypatch.setattr(extra, "list_candidates", lambda **kw: [])
+    _inject_ledger(monkeypatch, {"拼豆速拼图纸": {6: 12, 9: 3, 10: 15}},
+                   enabled={6, 9, 10}, key_of="拼豆速拼图纸")
+
+    ds = D.evaluate(days=7, pool=10, account_id=6)
+    assert len(ds) == 1
+    assert ds[0].entity == "拼豆速拼图纸"
+    assert ds[0].entity_live is False
+    assert any("这个词没人搜" in b for b in ds[0].blocks), ds[0].blocks
+    assert ds[0].action == "skip"
+
+
+def test_evaluate_notes_live_entity_owner(tmp_path, monkeypatch):
+    """跑出过量、但本号不是赢家 → 提示让赢家号连续打（软提示，不硬拦）。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "decide_entity_min_posts", 3)
+    monkeypatch.setattr(settings, "decide_entity_dead_src7", 20)
+    from pipeline import decider as D
+
+    cd = _cand("刺绣打字机直达链接入口")
+    monkeypatch.setattr(D, "list_candidates", lambda **kw: [cd])
+    from sources import extra
+    monkeypatch.setattr(extra, "list_candidates", lambda **kw: [])
+    _inject_ledger(monkeypatch, {"刺绣打字机": {5: 1272, 6: 101, 2: 75}},
+                   enabled={5, 6, 2}, key_of="刺绣打字机")
+
+    ds = D.evaluate(days=7, pool=10, account_id=6)
+    assert len(ds) == 1
+    assert ds[0].entity_live is True
+    assert ds[0].entity_owner == 5
+    assert not any("没人搜" in b for b in ds[0].blocks)
+    assert any("号5" in n and "连续打" in n for n in ds[0].notes), ds[0].notes
+
+
+def test_evaluate_does_not_punish_unknown_entity(tmp_path, monkeypatch):
+    """样本不足的词不惩罚 —— "没测到"不等于"确认没人搜"。"""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "t.db"))
+    monkeypatch.setattr(settings, "decide_entity_min_posts", 3)
+    from pipeline import decider as D
+
+    cd = _cand("全新资源入口")
+    monkeypatch.setattr(D, "list_candidates", lambda **kw: [cd])
+    from sources import extra
+    monkeypatch.setattr(extra, "list_candidates", lambda **kw: [])
+    _inject_ledger(monkeypatch, {}, enabled={6}, key_of="全新资源")
+
+    ds = D.evaluate(days=7, pool=10, account_id=6)
+    assert len(ds) == 1
+    assert ds[0].entity_live is False
+    assert not any("没人搜" in b for b in ds[0].blocks)

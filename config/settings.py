@@ -431,6 +431,30 @@ class Settings:
     decide_max_accounts_per_res: int = field(
         default_factory=lambda: max(0, int(_get("DECIDE_MAX_ACCOUNTS_PER_RES", "8"))))
 
+    # ---- 实体台账（见 pipeline/entity.py，2026-11-20 阅读归因落地）----
+    # 1(默认)=按"标题里那个词有没有人搜"做拦截，并把已经跑出过量的词锁给赢家号。
+    # 0 = 关闭（退回只按分数 + 资源/类目配额的老行为）。
+    decide_entity_guard: bool = field(
+        default_factory=lambda: _get("DECIDE_ENTITY_GUARD", "1") == "1")
+    # 判定"没人搜"前至少要发过几篇。样本不足一律按 unknown 处理，不惩罚。
+    # ★ 定 3: 实测 n>=3 时死词 13 个（拼豆速拼图纸 9 篇 s7 最高 15、出生那天的月亮
+    #   7 篇最高 14、奶蛙快跑 5 篇恒 0），这些词继续铺 100% 是 0 流量；
+    #   n>=2 会把只发过两次的样本也算死，误伤偏大。
+    decide_entity_min_posts: int = field(
+        default_factory=lambda: max(1, int(_get("DECIDE_ENTITY_MIN_POSTS", "3"))))
+    # 这个词历史上单篇搜一搜阅读最高到多少才算"有人搜"。低于它且发够篇数 = dead。
+    # ★ 定 20: 搜一搜分布的中位是 6-20 档，20 以下是"第 10 屏开外"的量级；
+    #   实测 set 20 时死词 62 篇（占 451 篇的 13.7%），收益 <20 的占位稿明确是浪费。
+    #   0 = 关闭 dead 判定（仍然做词锁给赢家号）。
+    decide_entity_dead_src7: int = field(
+        default_factory=lambda: max(0, int(_get("DECIDE_ENTITY_DEAD_SRC7", "20"))))
+    # 同一个（已跑出过量的）词每天最多交给几个号。
+    # ★ 定 1: 同实体同日多号 73 组里赢家占该组搜一搜中位 72.7%，全周期最大号
+    #   占比中位 100%（85/102 个 ≥80%）。换号摊量几乎不增加总量，只是把同一个
+    #   词的排名机会拆散。0 = 不限制（退回"一个爆款铺 8 个号"）。
+    decide_entity_max_accounts: int = field(
+        default_factory=lambda: max(0, int(_get("DECIDE_ENTITY_MAX_ACCOUNTS", "1"))))
+
     # 同一资源铺到多个号时, 跨号成稿标题的近似度上限(bigram Jaccard)。
     # 归一后完全相同的标题一定拦(那是硬撞车)。近似则看这个阈值:
     # ★ 实测 2026-11-17: 13 个号铺同一个 lovei 资源, 27 对成稿标题归一后完全一致,

@@ -302,6 +302,13 @@ class Decision:
     # 几个号"的软上限。res_self=True 时本号今天已发过它，不受上限约束。
     res_cov: int = 0
     res_self: bool = False
+    # 实体台账（见 pipeline/entity.py）：这个词历史上有没有搜一搜需求、哪个号吃过量。
+    # entity_live=True 且 entity_owner 指向别的号时，本号不该再摊一份
+    # （同实体同日多号组里赢家占中位 72.7%，换号摊量是把同一份额度浪费 N-1 次）。
+    entity: str = ""
+    entity_live: bool = False
+    entity_owner: int = 0
+    entity_owner_src7: int = 0
 
     # ---------------- 展示 ----------------
     @property
@@ -585,6 +592,30 @@ def tail_block(h) -> str | None:
             f"剩余窗口 {h.remaining:.0%}), 现在发是吃尾巴")
 
 
+def today_entity_accounts() -> dict[str, set[int]]:
+    """今天每个**词**已经交给了哪些号 —— 供"一词一天一个号"判断。
+
+    ★ 为什么不能只看 `decider.evaluate` 本批: 调度每小时一轮、每个号各自 evaluate,
+      只看本批等于没约束 —— 号5 09:00 铺了刺绣打字机, 号6 10:00 那一轮又会从 0 开始数。
+    ★ 为什么不能复用 `today_resource_accounts`: 那按盘链统计, 同一资源换号转存后
+      share id 不同, 一个词在盘链层面会散成好几条, 统计不到一起。
+    """
+    out: dict[str, set[int]] = {}
+    try:
+        rows = db.today_account_targets()
+    except Exception:  # noqa: BLE001 - 统计失败退化成"不限制", 不能拖垮决策
+        return out
+    try:
+        from pipeline import entity as ent
+    except Exception:  # noqa: BLE001
+        return out
+    for aid, title, _aid_article in rows:
+        key = ent.entity_key(title or "")
+        if key:
+            out.setdefault(key, set()).add(int(aid))
+    return out
+
+
 def today_resource_accounts() -> dict[str, set[int]]:
     """今天每个资源已经铺到了哪些号 —— 供"每资源每天最多几个号"判断。
 
@@ -639,6 +670,38 @@ def cooldown_sets(days: int, account_id: int | None = None) -> tuple[set[str], s
     except Exception:  # noqa: BLE001
         pass
     return keys, titles
+
+
+# ---------------------------------------------------------------- 实体台账
+def entity_status(cd: Candidate, account_id: int = 0,
+                  enabled: set[int] | None = None) -> tuple[str, str, int, int]:
+    """这个词在搜一搜里的历史结论 → (entity_key, verdict, owner, owner_src7)。
+
+    verdict 只有三态，见 pipeline/entity.verdict：
+      live    历史上跑出过 ≥ DEAD_SRC7 的搜一搜阅读 → 值得发，且优先给赢家号
+      dead    我们自己发够多篇但一篇都没流量 → 这个词没人搜，铺多少号都是 0
+      unknown 样本不足 → **不惩罚**（"没测到"不等于"确认没人搜"）
+
+    ★ 这里必须只读台账、不做任何写操作：evaluate 每小时每号跑一次，
+      写库会拖垮调度。台账本身有 5 分钟缓存。
+    """
+    if not getattr(settings, "decide_entity_guard", True):
+        return "", "off", 0, 0
+    try:
+        from pipeline import entity as ent
+
+        key = ent.entity_key(cd.title or "")
+        if not key:
+            return "", "unknown", 0, 0
+        en = enabled if enabled is not None else ent.enabled_account_ids()
+        v = ent.verdict(key, en,
+                        min_posts=settings.decide_entity_min_posts,
+                        dead_src7=settings.decide_entity_dead_src7)
+        owner, top = ent.ledger().owner(key, en)
+        return key, v, owner, top
+    except Exception as e:  # noqa: BLE001 - 台账坏了不能拦掉所有候选
+        _log(f"  实体台账跳过: {type(e).__name__}: {e}")
+        return "", "off", 0, 0
 
 
 # ---------------------------------------------------------------- 主流程
@@ -719,6 +782,17 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
     # 今天每个资源已经铺到哪些号 —— "每资源每天最多 N 个号"的统计基础。
     # 只统计、不在这里拦截: 已经铺过的号要放行, 只有**新号**才受上限约束。
     res_accounts = today_resource_accounts()
+    # 今天每个词已经被哪些号打过（"一词一天一个号"的统计基础，见 allocate._entity_blocked）。
+    ent_today = today_entity_accounts() if getattr(settings, "decide_entity_guard", True) else {}
+    # 实体维度的历史成绩（一次取全量，避免每个候选读一次 memory.db）。
+    ent_enabled: set[int] | None = None
+    if getattr(settings, "decide_entity_guard", True):
+        try:
+            from pipeline import entity as _ent
+
+            ent_enabled = _ent.enabled_account_ids()
+        except Exception:  # noqa: BLE001
+            ent_enabled = None
 
     out: list[Decision] = []
     seen_res: set[str] = set()
@@ -817,6 +891,25 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
 
         d = Decision(cd=cd, score=score, factors=factors, blocks=blocks, dem=dem)
         d.res_cov, d.res_self = res_cov, res_self
+        # 实体台账: 这个词有没有人搜、历史上是哪个号吃到的量。
+        # ★ 这是"要不要铺"的判断，不是分数的一部分 —— 词没人搜时分数再高也是 0 流量，
+        #   分数模型里没有"用户会不会去搜"这个维度（bench 只看对标号有没有量，
+        #   拼豆/壁纸这类对标号自己也 0 阅读，于是给的是"无阅读数"的中性分）。
+        ek, ev, eowner, etop = entity_status(cd, account_id, ent_enabled)
+        d.entity, d.entity_live = ek, (ev == "live")
+        d.entity_owner, d.entity_owner_src7 = eowner, etop
+        if ev == "dead":
+            # ★ 写 blocks 而不是 notes: "这个词我们发过 N 篇、一篇都没进搜一搜"
+            #   是这个选题真的没有需求，不是"这轮先让一让"。写 notes 的话配额
+            #   填不满时第二遍还会把它放出来，等于罚了又赦。
+            blocks.append(
+                f"实体「{ek}」已发 {getattr(settings, 'decide_entity_min_posts', 3)} 篇以上"
+                f"但搜一搜单篇最高 < {settings.decide_entity_dead_src7} → 这个词没人搜"
+                f"(铺多少号都是 0, 想放行设 DECIDE_ENTITY_DEAD_SRC7=0)")
+        elif ev == "live" and eowner and int(account_id or 0) != eowner:
+            d.notes.append(
+                f"这个词的历史赢家是号{eowner}(搜一搜合计 {etop}) → 建议让它连续打，"
+                f"而不是换号摊量")
         out.append(d)
         if cd.res_key:
             seen_res.add(cd.res_key)
@@ -963,7 +1056,8 @@ def evaluate(days: int = 7, pool: int = 0, only_swapped: bool = True,
              proven_max=settings.decide_proven_max,
              max_topic=settings.decide_max_per_topic,
              topic_seed=topic_seed,
-             max_res_acc=settings.decide_max_accounts_per_res)
+             max_res_acc=settings.decide_max_accounts_per_res,
+             entity_seed=ent_today, account_id=account_id)
     for d in out:
         d.variants, d.style, d.theme = _plan_for(d)
     out.sort(key=lambda x: -x.score)
@@ -974,7 +1068,9 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
              seed: list[str] | None = None, proven_read: int = 0,
              proven_max: int = 0, max_topic: int = 0,
              topic_seed: Counter | None = None,
-             max_res_acc: int = 0) -> None:
+             max_res_acc: int = 0,
+             entity_seed: dict[str, set[int]] | None = None,
+             account_id: int = 0) -> None:
     """分档 + 配额 + 类目多样性(就地改 ds，不涉及数据库，便于单测)。
 
     入参 ds 必须已按 (有拦截, -score) 排好序 —— 即"能发的高分优先"。
@@ -995,10 +1091,51 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
     room = max(0, cap - used)
     max_cat = max(0, max_cat)
     max_res_acc = max(0, int(max_res_acc or 0))
+    max_entity = max(0, int(getattr(settings, "decide_entity_max_accounts", 1) or 0))
     granted = 0
     slots: Counter = Counter(seed or [])
     topic_slots: Counter = Counter(topic_seed or {})
+    acct = int(account_id or 0)
+    # 词 → 今天已经打过它的号。预置今天早几轮已经推进的（跨号统计）。
+    # ★ seed(早几轮) 和 batch(本轮) 必须分开记:
+    #   seed 里的本号要放行（否则每小时一轮会把早上发过的号重判成顺延）,
+    #   但本轮同一个号不能因为"它已经在 seed 里"就把同一个词发第二遍。
+    entity_seed_today: dict[str, set[int]] = {
+        str(k): set(v) for k, v in (entity_seed or {}).items()}
+    entity_batch: dict[str, set[int]] = {}
     deferred: list[Decision] = []
+
+    def _entity_blocked(d: Decision) -> bool:
+        """这个词今天已经由别的号在打了, 本号不该再摊一份。
+
+        ★ 依据（2026-11-20 归因）：同实体同日多号 73 组里，赢家占该组搜一搜的
+          中位 **72.7%**；按实体全周期看最大号占比中位 **100%**（85/102 个 ≥80%）。
+          刺绣打字机：号5=1272 / 号6=101 / 其余 1-3；七宗罪：号15=1249 / 号16=112。
+          换号摊量不是"多一次机会", 是把同一份额度重复浪费。
+        ★ 只约束**已经吃到过量**的词(live)。unknown 的词照样铺多个号去试探 ——
+          没试过就锁一个号, 等于永远发现不了新的赢家。
+        ★ 今天已经打过它的号要放行: 否则调度每小时一轮, 会把早上发过的号
+          重新判成"顺延", 面板上前后矛盾。
+        ★ 赢家号优先: 本号就是历史上吃到量最多的那个号时直接放行,
+          让"一词一号"真的落在会跑量的号上, 而不是先到先得把词判给弱号。
+        """
+        if not max_entity or not d.entity or not d.entity_live:
+            return False
+        # 本轮这个号已经为同一个词出过一篇 —— 再出就是自己跟自己抢排名
+        if acct and acct in entity_batch.get(d.entity, set()):
+            return True
+        # 赢家号直接放行（让它连续打, 而不是把词判给先到先得的弱号）
+        if d.entity_owner and acct == int(d.entity_owner):
+            return False
+        taken = entity_seed_today.get(d.entity, set()) | entity_batch.get(d.entity, set())
+        # 今天已经打过它的号要放行, 否则每小时一轮会把早上发过的号重判成顺延
+        if acct and acct in taken:
+            return False
+        return len(taken) >= max_entity
+
+    def _take_entity(d: Decision) -> None:
+        if max_entity and d.entity:
+            entity_batch.setdefault(d.entity, set()).add(acct)
 
     def _topic_blocked(d: Decision) -> bool:
         if not max_topic or not d.topic_key:
@@ -1050,6 +1187,17 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
                     f"该资源今天已铺 {d.res_cov} 个号(上限 {max_res_acc}) → 本轮顺延"
                     f"(一个资源占满所有号, 一旦被投诉/限流会全号连坐; "
                     f"想放宽设 DECIDE_MAX_ACCOUNTS_PER_RES=0)")
+            elif _entity_blocked(d):
+                # ★ 不放进 deferred: "一词一号"存在的目的就是停止摊量,
+                #   第二遍"宁可同类目也不断更"的破例会把它一笔勾销。
+                d.action = "hold"
+                who = "、".join(f"号{a}" for a in sorted(
+                    entity_seed_today.get(d.entity, set())
+                    | entity_batch.get(d.entity, set())))
+                d.notes.append(
+                    f"这个词「{d.entity}」今天已交给 {who} → 本号顺延"
+                    f"(同词多号摊量: 赢家吃走中位 72.7% 的搜一搜量, 其余基本是 0; "
+                    f"想放宽设 DECIDE_ENTITY_MAX_ACCOUNTS=0)")
             elif max_cat and slots[cat_slot(d)] >= max_cat:
                 d.action = "hold"
                 d.notes.append(
@@ -1060,6 +1208,7 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
                 d.action = "publish"
                 granted += 1
                 slots[cat_slot(d)] += 1
+                _take_entity(d)
                 if d.topic_key:
                     topic_slots[d.topic_key] += 1
         elif d.score >= settings.decide_hold:
@@ -1071,12 +1220,13 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
         for d in deferred:
             if granted >= room:
                 break
-            if _topic_blocked(d):
+            if _topic_blocked(d) or _entity_blocked(d):
                 continue
             d.action = "publish"
             d.notes.append("够分的候选全挤在同一类目 → 破例放出(宁可同类目, 也不让今天断更)")
             granted += 1
             slots[cat_slot(d)] += 1
+            _take_entity(d)
             if d.topic_key:
                 topic_slots[d.topic_key] += 1
 
@@ -1099,12 +1249,15 @@ def allocate(ds: list[Decision], used: int, cap: int, max_cat: int,
                 continue
             if _res_blocked(d):
                 continue
+            if _entity_blocked(d):
+                continue
             if max_cat and slots[cat_slot(d)] >= max_cat:
                 continue
             d.action = "publish"
             d.notes.append(f"同题/同资源最高阅读 {n} → 爆款例外放出(配额剩余)")
             granted += 1
             proven += 1
+            _take_entity(d)
             slots[cat_slot(d)] += 1
             if d.topic_key:
                 topic_slots[d.topic_key] += 1
