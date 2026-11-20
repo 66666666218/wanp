@@ -98,13 +98,13 @@ rem ============================================================
 :try_py
 if defined PY goto :eof
 if not exist "%~1" if not "%~1"=="python" goto :eof
-"%~1" -c "import fastapi, uvicorn, requests, bs4, jinja2" >nul 2>&1
+"%~1" -c "import fastapi, uvicorn, requests, bs4" >nul 2>&1
 if not errorlevel 1 set "PY=%~1"
 goto :eof
 
 :no_python
 echo.
-echo   [X] 没找到可用的 Python 环境(需要 fastapi / uvicorn / requests / bs4 / jinja2)
+echo   [X] 没找到可用的 Python 环境(需要 fastapi / uvicorn / requests / bs4)
 echo       装一下: pip install -r requirements.txt
 echo.
 pause

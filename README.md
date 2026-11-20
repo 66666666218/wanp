@@ -48,7 +48,7 @@ python -m server.main       # http://127.0.0.1:8787     加 --dev 开热重载
 ```
 
 > 首次跑网站: `cd frontend && npm install && npm run build`（`启动网站.bat` 会自动做）
-> 只想用命令行、不想装 Node: 上面第 4~6 步照旧全能用——网站只是替代原来 `web.app` 那个界面。
+> 只想用命令行、不想装 Node: 上面第 4~6 步照旧全能用——网站只是一个可视化外壳。
 
 ## 网站（前端 + 后端）
 
