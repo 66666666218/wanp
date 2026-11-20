@@ -19,18 +19,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from bs4 import BeautifulSoup  # noqa: E402
 
 from config.settings import settings
+from core.timeutil import local_cutoff
 from sources.mp_fetcher import fetch_article
 
 
 def _top_articles(n: int, days: int = 90) -> list[tuple]:
     c = sqlite3.connect(f"file:{settings.redian_db}?mode=ro", uri=True)
     # ★ 只取"带网盘链接"的资源稿 —— 这才是本项目的同行，不是泛新闻大号。
+    # ★ 时间边界必须用 Python 侧算好的本地时间：redian 的 created_at 是本地时间，
+    #   而 SQLite 的 datetime('now') 是 UTC，两者差 8 小时，窗口会多出 8 小时。
     rows = c.execute(
         "SELECT id, title, url, author, read_num, publish_at FROM wechat_articles "
         "WHERE read_num>200 AND url LIKE 'https://mp.weixin.qq.com/%' "
-        "AND COALESCE(pan_urls,'')<>'' AND created_at >= datetime('now', ?) "
+        "AND COALESCE(pan_urls,'')<>'' AND created_at >= ? "
         "ORDER BY read_num DESC LIMIT ?",
-        (f"-{int(days)} day", int(n) * 6)).fetchall()
+        (local_cutoff(days), int(n) * 6)).fetchall()
     c.close()
     out, per, seen = [], {}, set()
     for r in rows:

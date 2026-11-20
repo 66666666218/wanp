@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import re
 
+from core.timeutil import local_cutoff
 from sources.redian_source import Candidate, connect_redian, resource_key
 
 #: 号段偏移 —— 见模块 docstring
@@ -181,16 +182,18 @@ def list_candidates(min_shares: int = MIN_SHARES, days: int = 14,
                     limit: int = 20, only_swapped: bool = True,
                     exclude_ids: set[int] | None = None) -> list[Candidate]:
     """按转发数从高到低取抖音素材（去重规则见 `dedupe`）。"""
+    # ★ found_at 是本地时间，date('now') 是 UTC，差 8 小时 —— 与 reference.py
+    #   读同一张表的口径必须一致，否则两个模块给出的窗口不一样。
     sql = ("SELECT id, title, author, keyword, our_url, url, share_count, "
            "found_at, publish_at, kind FROM douyin_leads "
-           "WHERE share_count >= ? AND found_at >= date('now', ?)")
+           "WHERE share_count >= ? AND found_at >= ?")
     if only_swapped:
         sql += " AND our_url <> '' AND our_url IS NOT NULL"
     sql += " ORDER BY share_count DESC"
 
     try:
         with connect_redian() as c:
-            rows = list(c.execute(sql, (int(min_shares), f"-{int(days)} day")))
+            rows = list(c.execute(sql, (int(min_shares), local_cutoff(days))))
     except Exception:  # noqa: BLE001 - 读不到就是没有候选, 不能把调用方打挂
         return []
     return dedupe(rows, exclude_ids=exclude_ids, limit=limit)
