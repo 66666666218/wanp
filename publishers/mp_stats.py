@@ -132,6 +132,212 @@ def channel_summary(rows: list[dict]) -> dict[int, int]:
     return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
+# ---------------------------------------------------------------------------
+# 互动数据（点赞 / 在看 / 分享 / 留言）+ 单篇每日阅读序列
+#
+# ★ 2026-11-23 实测确认（号1，msg 2247483713_1，125KB HTML）：
+#   这四项**没有 JSON 接口**，只在单篇详情页 `action=detailpage` 的 SSR HTML 里。
+#   页面结构（`window.wx.cgiData` 是**JS 对象字面量**，key 不带引号，
+#   但每个值都是严格 JSON，所以按 `名字:` 定位 + 括号配平 + json.loads 即可）：
+#
+#     window.wx.cgiData = {
+#       trendSource: '', trendBroadcastVal: '', needScrollPart: '',
+#       articleData:          { "title":.., "article_data_new": {
+#                                 "like_cnt":1, "zaikan_cnt":0, "comment_cnt":0,
+#                                 "share_uv":8, "read_uv":105, "collection_uv":3,
+#                                 "follow_after_read_uv":2, "praise_money":0,
+#                                 "avg_article_read_time":38,
+#                                 "finished_read_pv_ratio":0.733 }, ... },
+#       articleSummaryData:   { "list": [ {"ref_date":"2026-10-23",
+#                                 "scene":9999,"read_user":20,"share_user":4}, ... ] },
+#       detailData:           { "ages":[..], "genders":[..], "regions":[..] },
+#     }
+#
+#   注意：列表接口的 total_read_uv 与详情页的 read_uv 口径不完全一致
+#   （前者是各渠道 UV 之和，后者是详情页单篇口径），所以两套数都存，不互相覆盖。
+#
+#   `articleSummaryData.list` 是**单篇的每日阅读/分享序列**（scene 9999=全部渠道），
+#   一次请求就能拿到整条衰减曲线，不用再按天反复采样。
+# ---------------------------------------------------------------------------
+
+#: 一个 JSON 值块的最大扫描长度，防止异常页面把内存吃满
+_MAX_JSON_CHARS = 400_000
+
+#: 解析失败时必须显式返回 None 的字段（0 是合法真实值，不能用来表示"没采到"）
+INTERACTION_FIELDS = ("like", "zaikan", "share", "comment")
+
+
+def _json_block_after(html: str, name: str):
+    """抠出 `name:` 后面那个配平的 `{...}` / `[...]`，并 json.loads 成对象。
+
+    微信的 cgiData 是 JS 对象字面量（key 无引号），整体不是合法 JSON；
+    但它的**每个值**都是严格 JSON，所以按名字定位后单独解析。
+    """
+    if not html:
+        return None
+    m = re.search(r"\b" + re.escape(name) + r"\s*:\s*", html)
+    if not m:
+        return None
+    start = m.end()
+    if start >= len(html) or html[start] not in "{[":
+        return None
+    opener = html[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_str = False
+    quote = ""
+    esc = False
+    limit = min(len(html), start + _MAX_JSON_CHARS)
+    for i in range(start, limit):
+        ch = html[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == quote:
+                in_str = False
+            continue
+        if ch in "\"'":
+            in_str = True
+            quote = ch
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(html[start:i + 1])
+                except Exception:  # noqa: BLE001 - 结构变了就退化成 None
+                    return None
+    return None
+
+
+def _int_or_none(v):
+    """转 int；None/非数值返回 None（**绝不把缺失伪造为 0**）。"""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    return None
+
+
+def parse_interactions(html: str) -> dict:
+    """从 detailpage 的 HTML 里抠出互动数据与单篇每日序列。
+
+    返回：
+        like / zaikan / share / comment：int 或 None（None = 没解析到，不是 0）
+        read_uv / collection / follow_after_read / avg_read_time / finish_ratio
+        daily：`[{"date": "2026-10-23", "scene": 9999, "read": 20, "share": 4}, ...]`
+        raw：原始 articleData（存库备查，微信改结构时可离线重解析）
+    """
+    art = _json_block_after(html, "articleData") or {}
+    new = art.get("article_data_new") or {}
+    if not isinstance(new, dict):
+        new = {}
+    summary = _json_block_after(html, "articleSummaryData") or {}
+    daily = []
+    for it in (summary.get("list") or [])[:400]:
+        if not isinstance(it, dict):
+            continue
+        daily.append({"date": it.get("ref_date") or "",
+                      "scene": _int_or_none(it.get("scene")),
+                      "read": _int_or_none(it.get("read_user")) or 0,
+                      "share": _int_or_none(it.get("share_user")) or 0})
+    ratio = new.get("finished_read_pv_ratio")
+    return {
+        "like": _int_or_none(new.get("like_cnt")),
+        "zaikan": _int_or_none(new.get("zaikan_cnt")),
+        "share": _int_or_none(new.get("share_uv")),
+        "comment": _int_or_none(new.get("comment_cnt")),
+        "read_uv": _int_or_none(new.get("read_uv")),
+        "collection": _int_or_none(new.get("collection_uv")),
+        "follow_after_read": _int_or_none(new.get("follow_after_read_uv")),
+        "avg_read_time": _int_or_none(new.get("avg_article_read_time")),
+        "finish_ratio": round(float(ratio), 4) if isinstance(ratio, (int, float)) else None,
+        "daily": daily,
+        "raw": art,
+    }
+
+
+def aggregate_daily(daily: list[dict]) -> dict[str, int]:
+    """把单篇的 (日期, 渠道) 序列压成 {日期: 阅读数}（只算 scene=9999 的全部渠道）。
+
+    scene=9999 是"全部渠道"的汇总行，和各来源行**重复计数**，所以只取它；
+    没有 9999 时（老数据）才对所有来源求和。
+    """
+    total_rows = [d for d in daily if d.get("scene") == 9999]
+    rows = total_rows or daily
+    out: dict[str, int] = defaultdict(int)
+    for d in rows:
+        if d.get("date"):
+            out[d["date"]] += int(d.get("read") or 0)
+    return dict(sorted(out.items()))
+
+
+def detailpage_url(msg_id: int, item_idx: int, ref_date: str, new_ver: bool = True) -> str:
+    """单篇详情页 URL（参数取自后台前端 `mass_all.js` 的 detailUrl 拼装）。"""
+    d = (ref_date or "").replace("/", "-")
+    url = (f"{STATS_URL}?action=detailpage&msgid={int(msg_id)}_{int(item_idx)}"
+           f"&publish_date={d}&type=int")
+    return url + ("&pageVersion=1" if new_ver else "")
+
+
+def fetch_article_interactions(acct: MPAccount, rows: list[dict],
+                               limit: int = 0, min_interval: float = 2.0,
+                               probe_path: str = "") -> dict[tuple, dict]:
+    """逐篇拉互动数据（点赞/在看/分享/留言）。
+
+    ⚠ 这个接口是 **SSR 页面**，比列表接口重得多，而且微信对 mp 后台有频控
+    （`ret=200013`）。因此：
+      * `limit` 限制本次最多拉多少篇（0=不限，但调用方一般只给最近几篇）；
+      * 每篇之间 sleep `min_interval` 秒；
+      * 一旦遇到频控/登录失效就**立即中止**，已拿到的照常返回。
+
+    `probe_path` 非空时，把第一篇的原始 HTML 写到这个路径，用于校准解析器。
+
+    返回 `{(msg_id, item_idx): parse_interactions() 的结果}`。
+    """
+    s = session_from(acct)
+    token = fetch_root_token(s) or acct.token
+    if token:
+        acct.token = token
+    out: dict[tuple, dict] = {}
+    todo = [r for r in rows if r.get("msg_id")]
+    if limit and limit > 0:
+        todo = todo[:limit]
+    for i, r in enumerate(todo):
+        if i:
+            time.sleep(max(0.0, min_interval))
+        url = detailpage_url(int(r["msg_id"]), int(r.get("item_idx") or 1),
+                             r.get("ref_date") or "")
+        try:
+            resp = s.get(url, params={"token": token, "lang": "zh_CN"}, timeout=30)
+            html = resp.text or ""
+        except Exception as e:  # noqa: BLE001
+            _log(f"  ! 互动数据请求失败 {r.get('title', '')[:20]}: {e}")
+            continue
+        if i == 0 and probe_path:
+            try:
+                from pathlib import Path
+                Path(probe_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(probe_path).write_text(html, encoding="utf-8")
+                _log(f"  · 已保存 detailpage 原始 HTML → {probe_path}")
+            except Exception as e:  # noqa: BLE001
+                _log(f"  ! 保存探针文件失败: {e}")
+        # 登录失效 / 频控：立刻停，别把剩下几十篇也打成无效请求
+        if '"ret":200013' in html or '"ret":200003' in html or "请重新登录" in html:
+            _log("  ! 互动数据采集中止：会话失效或被频控(200003/200013)")
+            break
+        res = parse_interactions(html)
+        got = [k for k in INTERACTION_FIELDS if res.get(k) is not None]
+        if got:
+            out[(int(r["msg_id"]), int(r.get("item_idx") or 1))] = res
+        else:
+            _log(f"  · 未解析出互动字段 {r.get('title', '')[:20]} ({len(html)}B)")
+    return out
+
+
 def mark_imported(articles: int = 0, matched: int = 0,
                   history: int = 0, written: int = 0) -> None:
     """记录"今天已导入"，避免 cron 同一天重复拉 40 次接口。"""
@@ -225,38 +431,129 @@ def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:
 
 
 def save_snapshots(data: dict[int, list[dict]],
-                   friends: dict[int, int] | None = None) -> int:
+                   friends: dict[int, int] | None = None,
+                   interactions: dict[int, dict[tuple, dict]] | None = None) -> int:
     """把一次采集结果写成当天快照（同一天重复写会覆盖）。
 
     `friends` 是可选的 {账号id: 粉丝数}，由调用方（`main.py stats`）顺带传入，
     避免这里再为每个号多发一次 home 请求。
+
+    `interactions` 是可选的 {账号id: {(msg_id, item_idx): parse_interactions()}}。
+    **互动数缺失时写 NULL 而不是 0**：没采到和"真的是 0 个赞"是两回事。
     """
     from pipeline import memory
 
     snap_date = date.today().isoformat()
     friends = friends or {}
+    interactions = interactions or {}
     snaps = []
     for aid, rows in data.items():
         fcnt = friends.get(int(aid))
+        it_map = interactions.get(int(aid)) or {}
         for r in rows:
             if not r.get("msg_id"):
                 continue
-            snaps.append((snap_date, int(aid), int(r["msg_id"]), int(r["item_idx"]),
+            key = (int(r["msg_id"]), int(r["item_idx"]))
+            it = it_map.get(key) or {}
+            raw = it.get("raw")
+            snaps.append((snap_date, int(aid), key[0], key[1],
                           r["title"], r["ref_date"], int(r["total"]),
                           json.dumps(r["channels"], ensure_ascii=False), fcnt,
-                          time.time()))
+                          time.time(),
+                          it.get("like"), it.get("zaikan"), it.get("share"),
+                          it.get("comment"),
+                          json.dumps(raw, ensure_ascii=False) if raw else None))
     if snaps:
         try:
             with memory._conn() as c:
                 c.executemany(
                     "INSERT OR REPLACE INTO read_snapshots"
                     "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
-                    "total_reads,channels,total_friend_cnt,ts) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)", snaps)
+                    "total_reads,channels,total_friend_cnt,ts,"
+                    "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", snaps)
                 c.commit()
         except Exception as e:  # noqa: BLE001
             _log(f"  ! 阅读快照写入失败: {e}")
     return len(snaps)
+
+
+def save_interactions(account_id: int,
+                      items: dict[tuple, dict]) -> int:
+    """把互动数据写进**当天已有的快照行**（不覆盖阅读数）。
+
+    互动数据是单独一次采集（逐篇 detailpage），可能发生在阅读快照之后；
+    所以用 UPDATE 而不是 INSERT OR REPLACE，避免把该行的 total_reads 覆盖成空。
+    当天还没有快照行时（极少见）退化为只写互动列的 INSERT。
+    """
+    from pipeline import memory
+
+    if not items:
+        return 0
+    snap_date = date.today().isoformat()
+    n = 0
+    try:
+        with memory._conn() as c:
+            for (mid, idx), it in items.items():
+                raw = it.get("raw")
+                cur = c.execute(
+                    "UPDATE read_snapshots SET like_cnt=?, zaikan_cnt=?, "
+                    "share_cnt=?, comment_cnt=?, interaction_raw=? "
+                    "WHERE snap_date=? AND account_id=? AND msg_id=? AND item_idx=?",
+                    (it.get("like"), it.get("zaikan"), it.get("share"),
+                     it.get("comment"),
+                     json.dumps(raw, ensure_ascii=False) if raw else None,
+                     snap_date, int(account_id), int(mid), int(idx)))
+                if cur.rowcount == 0:
+                    c.execute(
+                        "INSERT INTO read_snapshots"
+                        "(snap_date,account_id,msg_id,item_idx,total_reads,ts,"
+                        "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (snap_date, int(account_id), int(mid), int(idx), 0,
+                         time.time(), it.get("like"), it.get("zaikan"),
+                         it.get("share"), it.get("comment"),
+                         json.dumps(raw, ensure_ascii=False) if raw else None))
+                n += 1
+            c.commit()
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 互动数据写入失败: {e}")
+    return n
+
+
+def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
+    """按账号汇总最近的互动率（点赞+在看+分享+留言 相对 阅读）。
+
+    只统计**采集到互动数**的快照（like_cnt 非 NULL），否则会把
+    "没采到"混进分母，把互动率拉低成假数字。
+    """
+    from pipeline import memory
+
+    cut = (date.today() - timedelta(days=max(1, days) - 1)).isoformat()
+    sql = ("SELECT account_id, title, total_reads, like_cnt, zaikan_cnt, "
+           "share_cnt, comment_cnt, ref_date FROM read_snapshots "
+           "WHERE snap_date>=? AND like_cnt IS NOT NULL")
+    args: list = [cut]
+    if account_id:
+        sql += " AND account_id=?"
+        args.append(int(account_id))
+    sql += " ORDER BY total_reads DESC"
+    with memory._conn() as c:
+        rows = list(c.execute(sql, tuple(args)))
+    out = []
+    for r in rows:
+        reads = int(r["total_reads"] or 0)
+        inter = sum(int(r[k] or 0) for k in
+                    ("like_cnt", "zaikan_cnt", "share_cnt", "comment_cnt"))
+        out.append({"account_id": int(r["account_id"]), "title": r["title"],
+                    "ref_date": r["ref_date"], "reads": reads,
+                    "like": int(r["like_cnt"] or 0),
+                    "zaikan": int(r["zaikan_cnt"] or 0),
+                    "share": int(r["share_cnt"] or 0),
+                    "comment": int(r["comment_cnt"] or 0),
+                    "interactions": inter,
+                    "rate": round(inter / reads, 4) if reads else None})
+    return out
 
 
 def trend(days: int = 14) -> dict:

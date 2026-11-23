@@ -77,12 +77,52 @@ POST /cgi-bin/operate_appmsg?t=ajax-response&sub=create&type=77&token=..&lang=zh
 - HTML 首图 URL 里的 `&amp;` 必须反转义成 `&`，否则 `ret=0` 但封面仍为空。
 - CLI：`python main.py cover-fix [--account N] [--dry-run]`（只改草稿，不发布）。
 
+## 已发表文章的互动数据（2026-11-23 打通，只有 SSR 页面，没有 JSON 接口）
+
+**结论：点赞 / 在看 / 分享 / 留言这四项，微信后台只提供 HTML 页面，没有 JSON 接口。**
+
+| 接口 | 形态 | 能拿到 |
+|---|---|---|
+| `/misc/appmsganalysis?action=get_article_list` | JSON | 阅读数 `total_read_uv`（按渠道各一条），**没有互动数** |
+| `/misc/appmsganalysis?action=detailpage&msgid=<id>_<idx>&publish_date=YYYY-MM-DD&type=int&pageVersion=1` | **SSR HTML**（实测约 125KB） | 互动数 + 单篇每日阅读序列 |
+
+`detailpage` 的数据埋在 `window.wx.cgiData` 里。这是一个 **JS 对象字面量**（key 不带引号，
+整体不是合法 JSON），但**每个值都是严格 JSON**，所以按 `名字:` 定位 + 括号配平后
+单独 `json.loads` 即可（实现见 `publishers/mp_stats._json_block_after`）：
+
+```js
+window.wx.cgiData = {
+  articleData:        { "title":"…", "article_data_new": {
+                          "like_cnt":1, "zaikan_cnt":0, "comment_cnt":0,
+                          "share_uv":8, "read_uv":105, "collection_uv":3,
+                          "follow_after_read_uv":2, "praise_money":0,
+                          "avg_article_read_time":38, "finished_read_pv_ratio":0.733 } },
+  articleSummaryData: { "list": [ {"ref_date":"2026-10-23","scene":9999,
+                                   "read_user":20,"share_user":4}, … ] },
+  detailData:         { "ages":[…], "genders":[…], "regions":[…] },
+}
+```
+
+要点：
+
+- **`scene=9999` 是"全部渠道"汇总行**，和各来源行（0/1/2/5/6/7）**重复计数**。
+  求每日总量时只能取 9999，否则会翻倍。
+- `articleSummaryData.list` 是**单篇的每日序列**，一次请求就得到完整衰减曲线，
+  不用按天反复采样——这是目前唯一能低成本拿到"文章第 N 天还有多少阅读"的途径。
+- `article_data_new.read_uv` 与列表接口的 `total_read_uv` **口径不同**
+  （前者单篇详情口径，后者各渠道 UV 之和），两套数各自存，不要互相覆盖。
+- 这个接口比列表接口重得多，且**有频控**：逐篇 2 秒间隔是实测安全值，
+  命中 `200013` 必须立刻停（`fetch_article_interactions` 已内置）。
+- 微信改版兜底：字段解析不出来时用 `python main.py stats --probe` 存原始 HTML 再改解析器；
+  历史数据有 `interaction_raw` 可离线回填。
+
 ## 错误码
 | 码 | 含义 | 处理 |
 |---|---|---|
 | `ret=-6` | cookie 过期 | 停，提示重扫 |
 | 200003 / 45166 / 412 | 登录态类 | 立即停换方案，提示重扫 |
 | 200002 / 200040 | 请求形态或字段模板不对 | 先查 multipart |
+| 200013 | 频控（freq control） | 停手，隔几小时再试；互动采集要限速 |
 
 本地前置：标题 ≤64 字、摘要 ≤120 字。
 

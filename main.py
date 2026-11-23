@@ -476,6 +476,58 @@ def cmd_rescan(a: argparse.Namespace) -> int:
     return 0
 
 
+def _stats_interactions(a: argparse.Namespace, accts: dict, mp_stats) -> int:
+    """互动数据（点赞/在看/分享/留言）采集与报表。
+
+    单篇详情页是 SSR 页面、且有频控，所以默认只拉**最近 N 篇**
+    （`--limit`，默认 10），每篇之间限速。`--probe` 额外把原始 HTML
+    存下来，用于微信改版后重新校准解析器。
+    """
+    limit = int(getattr(a, "limit", 0) or 0) or 10
+    probe = bool(getattr(a, "probe", False))
+    saved_total = 0
+    for aid, acct in accts.items():
+        rows = mp_stats.fetch_article_stats(acct, days=a.days)
+        if not rows:
+            print(f"\n== {acct.label}（{aid}）· 近 {a.days} 天没有已发表文章 ==")
+            continue
+        probe_path = ""
+        if probe:
+            probe_path = str(Path("outputs") / f"detailpage_{aid}.html")
+        items = mp_stats.fetch_article_interactions(
+            acct, rows, limit=limit,
+            min_interval=float(getattr(a, "interval", 2.0) or 2.0),
+            probe_path=probe_path)
+        saved_total += mp_stats.save_interactions(aid, items)
+        print(f"\n== {acct.label}（{aid}）· 互动数据 {len(items)}/{min(limit, len(rows))} 篇 ==")
+        for (mid, idx), it in sorted(
+                items.items(), key=lambda kv: -(kv[1].get("read_uv") or 0)):
+            daily = mp_stats.aggregate_daily(it.get("daily") or [])
+            peak = max(daily.values()) if daily else 0
+            reads = it.get("read_uv") or 0
+            inter = sum(it.get(k) or 0 for k in ("like", "zaikan", "share", "comment"))
+            rate = f"{inter / reads * 100:.2f}%" if reads else "—"
+            print(f"  阅读 {reads:>5} · 赞 {it.get('like') or 0:>3} · "
+                  f"在看 {it.get('zaikan') or 0:>3} · 分享 {it.get('share') or 0:>3} · "
+                  f"留言 {it.get('comment') or 0:>3} · 互动率 {rate:>7}"
+                  f"{f' · 峰值日 {peak}' if peak else ''}")
+    if not saved_total:
+        print("\n  没有采到互动数据。可能原因：会话已失效，或页面结构变了"
+              "（用 --probe 保存原始 HTML 后核对解析器）")
+        return 1
+    print(f"\n  已写入 {saved_total} 篇的互动数据")
+    rep = mp_stats.interaction_report(account_id=int(a.account or 0), days=a.days)
+    if rep:
+        print(f"\n== 互动率排行（近 {a.days} 天，仅含已采集的篇目） ==")
+        for r in rep[:a.top]:
+            rate = f"{r['rate'] * 100:.2f}%" if r["rate"] is not None else "—"
+            print(f"  {rate:>7}  阅读 {r['reads']:>5}  "
+                  f"赞{r['like']:>3} 在看{r['zaikan']:>3} "
+                  f"分享{r['share']:>3} 留言{r['comment']:>3}  "
+                  f"{r['title'][:34]}")
+    return 0
+
+
 def cmd_stats(a: argparse.Namespace) -> int:
     """已发表文章的真实阅读数据：按账号/渠道/类目分析，可导入记忆系统。"""
     from pipeline import memory
@@ -503,6 +555,8 @@ def cmd_stats(a: argparse.Namespace) -> int:
         if not t["daily"]:
             print("  还没有足够的每日快照（每天导入一次后才会出现趋势）")
         return 0
+    if getattr(a, "interactions", False) or getattr(a, "probe", False):
+        return _stats_interactions(a, accts, mp_stats)
     data: dict[int, list[dict]] = {}
     friends: dict[int, int] = {}
     for aid, acct in accts.items():
@@ -3793,7 +3847,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="看每日新增阅读（需要至少两天的快照）")
     p.add_argument("--import", dest="import_stats", action="store_true",
                    help="把阅读数匹配到本项目草稿并写入记忆")
-    p.set_defaults(fn=cmd_stats, analyze=True, import_stats=False, trend=False)
+    p.add_argument("--interactions", action="store_true",
+                   help="采集互动数据（点赞/在看/分享/留言）+ 单篇每日阅读序列")
+    p.add_argument("--limit", type=int, default=0,
+                   help="互动采集最多拉多少篇（默认 10，详情页有频控）")
+    p.add_argument("--interval", type=float, default=2.0,
+                   help="互动采集每篇之间的间隔秒数（默认 2.0）")
+    p.add_argument("--probe", action="store_true",
+                   help="把 detailpage 原始 HTML 存到 outputs/ 便于校准解析器")
+    p.set_defaults(fn=cmd_stats, analyze=True, import_stats=False, trend=False,
+                   interactions=False, probe=False)
 
     p = sub.add_parser("rm", help="删除某篇的版本记录(便于重跑)")
     p.add_argument("id", type=int)
