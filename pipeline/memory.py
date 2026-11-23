@@ -157,7 +157,7 @@ def _conn() -> sqlite3.Connection:
       title TEXT, ref_date TEXT, total_reads INTEGER,
       channels TEXT, total_friend_cnt INTEGER, ts REAL,
       like_cnt INTEGER, zaikan_cnt INTEGER, share_cnt INTEGER,
-      comment_cnt INTEGER, interaction_raw TEXT,
+      comment_cnt INTEGER, interaction_raw TEXT, daily_reads TEXT,
       PRIMARY KEY(snap_date, account_id, msg_id, item_idx));
     """)
     cols = [r[1] for r in c.execute("PRAGMA table_info(outcomes)")]
@@ -176,10 +176,15 @@ def _conn() -> sqlite3.Connection:
     # interaction_raw 存原始 JSON 片段：微信改字段名时不用重爬，直接回填解析。
     for col, typ in (("like_cnt", "INTEGER"), ("zaikan_cnt", "INTEGER"),
                      ("share_cnt", "INTEGER"), ("comment_cnt", "INTEGER"),
-                     ("interaction_raw", "TEXT")):
+                     ("interaction_raw", "TEXT"), ("daily_reads", "TEXT")):
         if col not in snap_cols:
             c.execute(f"ALTER TABLE read_snapshots ADD COLUMN {col} {typ}")
             c.commit()
+    # daily_reads：单篇的**每日阅读序列**（JSON: {"2026-10-23": 20, ...}）。
+    # 详情页一次请求就带 `articleSummaryData.list`，但旧实现解析完直接丢了 ——
+    # 文档承诺的"一次请求得到完整衰减曲线"实际没落库。单独成一列而不是塞进
+    # interaction_raw：raw 只存 articleData，混进去会让"微信改版后离线重解析"
+    # 时对不上原始结构。
     return c
 
 

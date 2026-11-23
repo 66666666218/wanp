@@ -519,16 +519,55 @@ def _stats_interactions(a: argparse.Namespace, accts: dict, mp_stats) -> int:
               "（用 --probe 保存原始 HTML 后核对解析器）")
         return 1
     print(f"\n  已写入 {saved_total} 篇的互动数据")
-    rep = mp_stats.interaction_report(account_id=int(a.account or 0), days=a.days)
-    if rep:
-        print(f"\n== 互动率排行（近 {a.days} 天，仅含已采集的篇目） ==")
-        for r in rep[:a.top]:
-            rate = f"{r['rate'] * 100:.2f}%" if r["rate"] is not None else "—"
-            print(f"  {rate:>7}  阅读 {r['reads']:>5}  "
-                  f"赞{r['like']:>3} 在看{r['zaikan']:>3} "
-                  f"分享{r['share']:>3} 留言{r['comment']:>3}  "
-                  f"{r['title'][:34]}")
+    _print_interaction_report(a, mp_stats)
+    _print_decay(a, mp_stats)
     return 0
+
+
+def _print_decay(a: argparse.Namespace, mp_stats) -> None:
+    """打印单篇阅读的衰减曲线（发布后第几天起量/第几天死）。
+
+    这是"什么时候该补采/什么时候该放弃一篇"的直接依据：
+    峰值在第 1 天的题材值得隔天再看一眼，Day0 就死的题材不用再投入。
+    """
+    prof = mp_stats.decay_profile(account_id=int(a.account or 0), days=a.days)
+    if not prof["samples"]:
+        print(f"\n  近 {a.days} 天还没有采到单篇每日序列"
+              "（跑 stats --interactions 时会顺带落库）")
+        return
+    print(f"\n== 阅读衰减曲线（近 {a.days} 天，{prof['samples']} 篇有序列） ==")
+    bars = prof["by_day"]
+    peak = max(bars.values()) if bars else 0
+    for day, med in bars.items():
+        width = int(round(med / peak * 40)) if peak else 0
+        print(f"  第 {day} 天  中位 {med:>5}  {'█' * width}")
+    tops = sorted(prof["peak_day"].items(), key=lambda kv: -kv[1])[:3]
+    print("  峰值日分布: " + " · ".join(f"第{d}天 {n} 篇" for d, n in tops))
+
+
+def _print_interaction_report(a: argparse.Namespace, mp_stats) -> None:
+    """打印互动率排行（只读库，不发请求）。
+
+    除互动率外同时显示**完读率**与**粉丝数**：
+    互动率必须配粉丝量看（0–2 粉的号 8% 互动率绝对量也只有个位数），
+    完读率则用来区分"没人点"和"点进来没看完" —— 这两种问题的处方完全不同。
+    """
+    rep = mp_stats.interaction_report(account_id=int(a.account or 0), days=a.days)
+    if not rep:
+        print(f"\n  近 {a.days} 天还没有采过互动数据（先跑 stats --interactions）")
+        return
+    print(f"\n== 互动率排行（近 {a.days} 天，仅含已采集的 {len(rep)} 篇） ==")
+    print(f"  {'互动率':>7} {'完读':>6} {'粉':>4} {'阅读':>6}  "
+          f"{'赞':>3} {'在看':>3} {'分享':>3} {'留言':>3}  标题")
+    for r in rep[:a.top]:
+        rate = f"{r['rate'] * 100:.2f}%" if r["rate"] is not None else "—"
+        # 0.0 是"真的没人读完"，不是缺失，所以判 None 而不判真假值
+        fin = (f"{r['finish_ratio'] * 100:.0f}%"
+               if r["finish_ratio"] is not None else "—")
+        fans = str(r["friends"]) if r["friends"] is not None else "—"
+        print(f"  {rate:>7} {fin:>6} {fans:>4} {r['reads']:>6}  "
+              f"{r['like']:>3} {r['zaikan']:>3} {r['share']:>3} {r['comment']:>3}  "
+              f"{r['title'][:34]}")
 
 
 def cmd_stats(a: argparse.Namespace) -> int:
@@ -557,6 +596,11 @@ def cmd_stats(a: argparse.Namespace) -> int:
                       f"  {g['title'][:44]}")
         if not t["daily"]:
             print("  还没有足够的每日快照（每天导入一次后才会出现趋势）")
+        return 0
+    if getattr(a, "report", False):
+        # 只读库出报表：不登录、不请求接口，随时可跑
+        _print_interaction_report(a, mp_stats)
+        _print_decay(a, mp_stats)
         return 0
     if getattr(a, "interactions", False) or getattr(a, "probe", False):
         return _stats_interactions(a, accts, mp_stats)
@@ -3872,6 +3916,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="把阅读数匹配到本项目草稿并写入记忆")
     p.add_argument("--interactions", action="store_true",
                    help="采集互动数据（点赞/在看/分享/留言）+ 单篇每日阅读序列")
+    p.add_argument("--report", action="store_true",
+                   help="只读库出互动报表（不登录/不请求接口）")
     p.add_argument("--limit", type=int, default=0,
                    help="互动采集最多拉多少篇（默认 10，详情页有频控）")
     p.add_argument("--interval", type=float, default=2.0,
@@ -3879,7 +3925,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe", action="store_true",
                    help="把 detailpage 原始 HTML 存到 outputs/ 便于校准解析器")
     p.set_defaults(fn=cmd_stats, analyze=True, import_stats=False, trend=False,
-                   interactions=False, probe=False)
+                   interactions=False, probe=False, report=False)
 
     p = sub.add_parser("rm", help="删除某篇的版本记录(便于重跑)")
     p.add_argument("id", type=int)

@@ -480,8 +480,8 @@ _SNAP_UPSERT_WITH_INTERACTIONS = (
     "INSERT INTO read_snapshots"
     "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
     "total_reads,channels,total_friend_cnt,ts,"
-    "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+    "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw,daily_reads) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
     "ON CONFLICT(snap_date,account_id,msg_id,item_idx) DO UPDATE SET "
     "title=excluded.title, ref_date=excluded.ref_date, "
     "total_reads=excluded.total_reads, channels=excluded.channels, "
@@ -491,7 +491,8 @@ _SNAP_UPSERT_WITH_INTERACTIONS = (
     "zaikan_cnt=COALESCE(excluded.zaikan_cnt, zaikan_cnt), "
     "share_cnt=COALESCE(excluded.share_cnt, share_cnt), "
     "comment_cnt=COALESCE(excluded.comment_cnt, comment_cnt), "
-    "interaction_raw=COALESCE(excluded.interaction_raw, interaction_raw)")
+    "interaction_raw=COALESCE(excluded.interaction_raw, interaction_raw), "
+    "daily_reads=COALESCE(excluded.daily_reads, daily_reads)")
 
 
 def save_snapshots(data: dict[int, list[dict]],
@@ -521,13 +522,15 @@ def save_snapshots(data: dict[int, list[dict]],
             key = (int(r["msg_id"]), int(r["item_idx"]))
             it = it_map.get(key) or {}
             raw = it.get("raw")
+            daily = aggregate_daily(it.get("daily") or [])
             snaps.append((snap_date, int(aid), key[0], key[1],
                           r["title"], r["ref_date"], int(r["total"]),
                           json.dumps(r["channels"], ensure_ascii=False), fcnt,
                           time.time(),
                           it.get("like"), it.get("zaikan"), it.get("share"),
                           it.get("comment"),
-                          json.dumps(raw, ensure_ascii=False) if raw else None))
+                          json.dumps(raw, ensure_ascii=False) if raw else None,
+                          json.dumps(daily, ensure_ascii=False) if daily else None))
     if snaps:
         try:
             with memory._conn() as c:
@@ -564,12 +567,14 @@ def save_interactions(account_id: int,
             for (mid, idx), it in items.items():
                 raw = it.get("raw")
                 raw_json = json.dumps(raw, ensure_ascii=False) if raw else None
+                daily = aggregate_daily(it.get("daily") or [])
+                daily_json = json.dumps(daily, ensure_ascii=False) if daily else None
                 cur = c.execute(
                     "UPDATE read_snapshots SET like_cnt=?, zaikan_cnt=?, "
-                    "share_cnt=?, comment_cnt=?, interaction_raw=? "
+                    "share_cnt=?, comment_cnt=?, interaction_raw=?, daily_reads=? "
                     "WHERE snap_date=? AND account_id=? AND msg_id=? AND item_idx=?",
                     (it.get("like"), it.get("zaikan"), it.get("share"),
-                     it.get("comment"), raw_json,
+                     it.get("comment"), raw_json, daily_json,
                      snap_date, int(account_id), int(mid), int(idx)))
                 if cur.rowcount == 0:
                     src = meta.get((int(mid), int(idx))) or {}
@@ -577,12 +582,12 @@ def save_interactions(account_id: int,
                         "INSERT INTO read_snapshots"
                         "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
                         "total_reads,ts,like_cnt,zaikan_cnt,share_cnt,comment_cnt,"
-                        "interaction_raw) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "interaction_raw,daily_reads) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (snap_date, int(account_id), int(mid), int(idx),
                          src.get("title"), src.get("ref_date"), None, time.time(),
                          it.get("like"), it.get("zaikan"), it.get("share"),
-                         it.get("comment"), raw_json))
+                         it.get("comment"), raw_json, daily_json))
                 n += 1
             c.commit()
     except Exception as e:  # noqa: BLE001
@@ -590,22 +595,43 @@ def save_interactions(account_id: int,
     return n
 
 
+#: `interaction_raw` 里除四大互动外还有几个**内容质量**信号，
+#: 它们不进"互动率"（不是用户主动行为），但决定"这篇到底有没有被读完"。
+#: 用 SQLite 的 `json_extract` 直接从库里读，微信改了字段名只需改这张表。
+_RAW_QUALITY_FIELDS = {
+    "finished_read_pv_ratio": "finish_ratio",   # 完读率：最硬的"内容有没有干货"指标
+    "collection_uv": "collection",              # 收藏：用户想留着以后用
+    "follow_after_read_uv": "follow_after",     # 读完涨粉：内容值得关注
+    "avg_article_read_time": "avg_read_time",   # 平均阅读秒数
+}
+
+
 def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
     """按账号汇总最近的互动率（点赞+在看+分享+留言 相对 阅读）。
 
     只统计**采集到互动数**的快照（like_cnt 非 NULL），否则会把
     "没采到"混进分母，把互动率拉低成假数字。
+
+    除互动率外还带出三个解读必需的上下文：
+      * `finish_ratio` / `collection` / `follow_after` / `avg_read_time`：
+        从 `interaction_raw` 直接 json_extract，不用重爬；
+      * `friends`：当时粉丝数。**互动率必须配粉丝量看** —— 0–2 粉的号即使
+        互动率 8%，绝对量也只有个位数，不能据此判断"内容好"。
     """
     from pipeline import memory
 
     cut = (date.today() - timedelta(days=max(1, days) - 1)).isoformat()
+    quality = ", ".join(
+        f"json_extract(interaction_raw,'$.article_data_new.{k}') AS {v}"
+        for k, v in _RAW_QUALITY_FIELDS.items())
     # ★ 必须按篇去重：同一篇每天都会落一行快照，30 天窗口里最多 30 行。
     #   旧实现直接 SELECT 全部行 → 一篇文在报表里出现 26 次（实测），
     #   既让"排行"全是同一篇，又把互动率的分母算错。
     #   这里取**每篇最近一次采到互动数的快照**（阅读和互动来自同一行，口径一致）。
     sql = ("WITH ranked AS ("
            " SELECT account_id, title, total_reads, like_cnt, zaikan_cnt,"
-           " share_cnt, comment_cnt, ref_date,"
+           " share_cnt, comment_cnt, ref_date, total_friend_cnt, daily_reads, "
+           f"{quality}, "
            " ROW_NUMBER() OVER (PARTITION BY account_id,msg_id,item_idx"
            "                    ORDER BY snap_date DESC) AS rn"
            " FROM read_snapshots WHERE snap_date>=? AND like_cnt IS NOT NULL")
@@ -623,6 +649,11 @@ def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
         reads = int(r["total_reads"] or 0)
         inter = sum(int(r[k] or 0) for k in
                     ("like_cnt", "zaikan_cnt", "share_cnt", "comment_cnt"))
+        ratio = r["finish_ratio"]
+        try:
+            daily = json.loads(r["daily_reads"] or "{}")
+        except Exception:  # noqa: BLE001 - 老行没有这列/结构变了就当没曲线
+            daily = {}
         out.append({"account_id": int(r["account_id"]), "title": r["title"],
                     "ref_date": r["ref_date"], "reads": reads,
                     "like": int(r["like_cnt"] or 0),
@@ -630,8 +661,74 @@ def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
                     "share": int(r["share_cnt"] or 0),
                     "comment": int(r["comment_cnt"] or 0),
                     "interactions": inter,
-                    "rate": round(inter / reads, 4) if reads else None})
+                    "rate": round(inter / reads, 4) if reads else None,
+                    "friends": (int(r["total_friend_cnt"])
+                                if r["total_friend_cnt"] is not None else None),
+                    "finish_ratio": round(float(ratio), 3)
+                    if isinstance(ratio, (int, float)) else None,
+                    "collection": r["collection"],
+                    "follow_after": r["follow_after"],
+                    "avg_read_time": r["avg_read_time"],
+                    "daily": daily})
     return out
+
+
+def decay_profile(account_id: int = 0, days: int = 30) -> dict:
+    """汇总单篇每日阅读序列，回答"文章一般在第几天起量、第几天死"。
+
+    只统计**采到 daily_reads** 的篇目（老行没有这列，不能用 0 冒充）。
+    返回:
+        `by_day`  : {第几天: 中位阅读}，第 0 天 = 发布当天
+        `peak_day`: 峰值日的分布 {第几天: 篇数}
+        `samples` : 参与统计的篇数
+    """
+    import statistics as _stats
+
+    from pipeline import memory
+
+    cut = (date.today() - timedelta(days=max(1, days) - 1)).isoformat()
+    sql = ("WITH ranked AS ("
+           " SELECT ref_date, daily_reads,"
+           " ROW_NUMBER() OVER (PARTITION BY account_id,msg_id,item_idx"
+           "                    ORDER BY snap_date DESC) AS rn"
+           " FROM read_snapshots WHERE snap_date>=? AND daily_reads IS NOT NULL")
+    args: list = [cut]
+    if account_id:
+        sql += " AND account_id=?"
+        args.append(int(account_id))
+    sql += ") SELECT * FROM ranked WHERE rn=1"
+    with memory._conn() as c:
+        rows = list(c.execute(sql, tuple(args)))
+
+    by_day: dict[int, list[int]] = defaultdict(list)
+    peaks: dict[int, int] = defaultdict(int)
+    samples = 0
+    for r in rows:
+        try:
+            daily = json.loads(r["daily_reads"] or "{}")
+            base = date.fromisoformat((r["ref_date"] or "").replace("/", "-"))
+        except Exception:  # noqa: BLE001
+            continue
+        series = {}
+        for d, n in daily.items():
+            try:
+                series[(date.fromisoformat(d) - base).days] = int(n or 0)
+            except Exception:  # noqa: BLE001
+                continue
+        if not series:
+            continue
+        samples += 1
+        for offset, n in series.items():
+            if offset >= 0:
+                by_day[offset].append(n)
+        peak = max(series, key=lambda k: series[k])
+        if peak >= 0:
+            peaks[peak] += 1
+    return {
+        "samples": samples,
+        "by_day": {k: int(_stats.median(v)) for k, v in sorted(by_day.items()) if v},
+        "peak_day": dict(sorted(peaks.items())),
+    }
 
 
 def _interaction_done_today(account_id: int) -> set[tuple[int, int]]:

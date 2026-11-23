@@ -488,6 +488,7 @@ python main.py stats --days 30           # 已发表文章阅读：渠道/账号
 python main.py stats --days 30 --import  # 把阅读数导入记忆（cron 每天自动跑）
 python main.py stats --days 14 --trend   # 每日新增阅读 + 累计增长最快
 python main.py stats --interactions      # 互动数据（赞/在看/分享/留言）+ 单篇每日衰减
+python main.py stats --report --top 20   # 只读报表：完读率/收藏/涨粉/均阅读时长 + 衰减曲线（不登录）
 python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 ```
 

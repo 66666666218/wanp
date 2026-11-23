@@ -109,6 +109,8 @@ window.wx.cgiData = {
   求每日总量时只能取 9999，否则会翻倍。
 - `articleSummaryData.list` 是**单篇的每日序列**，一次请求就得到完整衰减曲线，
   不用按天反复采样——这是目前唯一能低成本拿到"文章第 N 天还有多少阅读"的途径。
+  2026-11-23 起这份序列经 `aggregate_daily()` 压缩后**落库到 `read_snapshots.daily_reads`**
+  （JSON 列），`stats --report` 用 `decay_profile()` 聚合出「发布后第 N 天中位阅读」的分布。
 - `article_data_new.read_uv` 与列表接口的 `total_read_uv` **口径不同**
   （前者单篇详情口径，后者各渠道 UV 之和），两套数各自存，不要互相覆盖。
 - 这个接口比列表接口重得多，且**有频控**：逐篇 2 秒间隔是实测安全值，

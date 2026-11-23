@@ -426,6 +426,70 @@ def test_interaction_report_skips_rows_without_reads(tmp_path, monkeypatch):
     assert len(rep) == 1 and rep[0]["reads"] == 50 and rep[0]["rate"] == 0.08
 
 
+def test_daily_reads_persisted_and_decay_profile(tmp_path, monkeypatch):
+    """单篇每日序列必须落库，否则"一次请求得完整衰减曲线"这句是空话。"""
+    c = _iso_db(tmp_path, monkeypatch)
+    it = {"like": 1, "daily": [
+        {"date": "2026-11-20", "scene": 9999, "read": 20},
+        {"date": "2026-11-21", "scene": 9999, "read": 80},
+        {"date": "2026-11-20", "scene": 0, "read": 5},      # 渠道行要忽略
+    ]}
+    rows = [{"msg_id": 1, "item_idx": 1, "title": "t",
+             "ref_date": "2026/11/20", "total": 100, "channels": {}}]
+    mp_stats.save_snapshots({1: rows}, {1: 3}, interactions={1: {(1, 1): it}})
+    raw = c.execute("SELECT daily_reads FROM read_snapshots").fetchone()[0]
+    assert json.loads(raw) == {"2026-11-20": 20, "2026-11-21": 80}
+    prof = mp_stats.decay_profile(account_id=1, days=30)
+    assert prof["samples"] == 1
+    assert prof["by_day"] == {0: 20, 1: 80}
+    assert prof["peak_day"] == {1: 1}
+
+
+def test_decay_profile_median_across_articles(tmp_path, monkeypatch):
+    """多篇时每一天取中位数，而不是求和 —— 求和会被高阅读篇带偏。"""
+    c = _iso_db(tmp_path, monkeypatch)
+    for mid, daily in ((101, {"2026-11-20": 7, "2026-11-21": 57}),
+                       (102, {"2026-11-20": 20, "2026-11-21": 80}),
+                       (103, {"2026-11-20": 50, "2026-11-21": 40})):
+        c.execute(
+            "INSERT INTO read_snapshots(snap_date,account_id,msg_id,item_idx,"
+            "title,ref_date,total_reads,daily_reads) VALUES (?,?,?,?,?,?,?,?)",
+            ("2026-11-23", 1, mid, 1, f"文{mid}", "2026/11/20",
+             sum(daily.values()), json.dumps(daily)))
+    c.commit()
+    # 坏数据（ref_date 无法解析）算不出第几天，不能计入 samples
+    c.execute(
+        "INSERT INTO read_snapshots(snap_date,account_id,msg_id,item_idx,"
+        "title,ref_date,total_reads,daily_reads) VALUES (?,?,?,?,?,?,?,?)",
+        ("2026-11-23", 1, 104, 1, "坏文", "", 100, json.dumps(daily)))
+    c.commit()
+    prof = mp_stats.decay_profile(account_id=1, days=30)
+    assert prof["samples"] == 3
+    assert prof["by_day"] == {0: 20, 1: 57}   # 中位，不是 77/177
+    # 101/102 峰值在 Day1（57/80 都大于各自 Day0）；103 的峰值在 Day0（50>40）
+    assert prof["peak_day"] == {0: 1, 1: 2}
+
+
+def test_interaction_report_carries_quality_fields(tmp_path, monkeypatch):
+    """报表要带完读率/收藏/涨粉/粉丝数——只给互动率会得出错误结论。"""
+    c = _iso_db(tmp_path, monkeypatch)
+    raw = {"article_data_new": {"finished_read_pv_ratio": 0.7333,
+                                "collection_uv": 3, "follow_after_read_uv": 2,
+                                "avg_article_read_time": 38}}
+    c.execute(
+        "INSERT INTO read_snapshots(snap_date,account_id,msg_id,item_idx,title,"
+        "ref_date,total_reads,total_friend_cnt,like_cnt,zaikan_cnt,share_cnt,"
+        "comment_cnt,interaction_raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("2026-11-23", 1, 7, 1, "t", "2026/11/20", 100, 150, 1, 0, 8, 0,
+         json.dumps(raw)))
+    c.commit()
+    r = mp_stats.interaction_report(account_id=1, days=30)[0]
+    assert r["finish_ratio"] == 0.733
+    assert r["collection"] == 3 and r["follow_after"] == 2
+    assert r["avg_read_time"] == 38 and r["friends"] == 150
+    assert r["rate"] == 0.09
+
+
 def test_save_interactions_fills_title_on_missing_row(tmp_path, monkeypatch):
     """当天还没落阅读快照时，用 meta 补 title/ref_date，避免空标题幽灵行。"""
     with _iso_db(tmp_path, monkeypatch) as _:
