@@ -1,3 +1,13 @@
+- [2026-11-23 14:10] FIX: 修正新测试里的一处假判据（只在 3.13 环境暴露）。
+  · `test_interpreter_mismatch_is_rejected` 用 `".venv" in cmd[0]` 区分"构建 venv"
+    与"当前解释器" —— 但在 `.venv-build` 里跑测试时 `sys.executable` **自身**就含
+    ".venv"，两边都命中 ⇒ 双双返回 3.12 ⇒ 版本"匹配" ⇒ 断言不抛，测试失败。
+    3.14（系统 python，路径不含 .venv）下却是绿的，属于典型的"只在某种环境下
+    才假绿/假红"。
+  · 判据改成**完整路径相等**（`Path(cmd[0]) == venv_py`）。
+  · 复验：3.14 全量 714 passed；3.13 全量 707 passed / 7 skipped（7 条 skip 是
+    环境相关的既有跳过，非本次引入）。
+(Files: tests/test_cythonize_build.py, CHANGELOG)
 - [2026-11-23 14:04] TEST: 给打包工具链补 8 条回归测试（此前零覆盖）。
   · 本轮三个坑的共同点是**出错时没有任何报错**，所以必须钉死：
     ① `test_drop_stale_artifacts_removes_c_pyd_and_build_dirs` —— 旧 `.c`/`.pyd`

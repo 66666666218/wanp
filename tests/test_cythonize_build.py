@@ -112,14 +112,21 @@ def test_interpreter_mismatch_is_rejected(monkeypatch) -> None:
     版本不一致时 cp313 的 pyd 在 3.14 里导不进来，PyInstaller 静态分析
     只看到"模块不存在" ⇒ 打出的 exe 缺授权模块，而打包过程毫无报错。
     """
-    monkeypatch.setattr(
-        build_app.subprocess, "run",
-        lambda cmd, **kw: type("R", (), {
-            "stdout": "3.12" if ".venv" in str(cmd[0]) else "3.14",
-            "returncode": 0})())
+    # ⚠️ 判据必须是**完整路径相等**，不能写 `".venv" in cmd[0]` ——
+    #    在 `.venv-build` 里跑测试时，`sys.executable` 自己就含 ".venv"，
+    #    两边都会返回 3.12，于是"不匹配"永远测不出来（3.13 环境下实测踩到）。
+    venv_py = Path("/fake/.venv-clean/Scripts/python.exe")
+
+    def fake_run(cmd, **kw):  # noqa: ANN001
+        same = Path(str(cmd[0])) == venv_py
+        return type("R", (), {
+            "stdout": "3.12" if same else "3.14",
+            "returncode": 0})()
+
+    monkeypatch.setattr(build_app.subprocess, "run", fake_run)
 
     with pytest.raises(SystemExit) as ei:
-        build_app._check_interpreter_matches_venv(Path("/fake/.venv-clean/python"))
+        build_app._check_interpreter_matches_venv(venv_py)
     msg = str(ei.value)
     assert "解释器不匹配" in msg
     assert "3.12" in msg and "3.14" in msg, "要把两边的版本都写出来，否则没法排查"
