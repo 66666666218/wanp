@@ -768,6 +768,19 @@ def set_task_account(task_id: int, account_id: int) -> None:
         c.commit()
 
 
+def set_task_cover(task_id: int, cover_url: str) -> None:
+    """改一版的封面来源（只动封面字段，不碰状态/评分）。
+
+    给「封面补正」用：历史成稿里存着 1:1 方图封面或干脆没封面，重挑一张
+    合格封面后回写。投放时 `dispatch._cover_url` 会把它转成微信 CDN 链接，
+    所以这里存本地路径或 http 链接都行。
+    """
+    with closing(connect()) as c:
+        c.execute("UPDATE rewrite_tasks SET cover_url=?, updated_at=? WHERE id=?",
+                  ((cover_url or "").strip(), time.time(), int(task_id)))
+        c.commit()
+
+
 def account_stats(account_id: int) -> dict:
     """单个账号的产出概览(账号切换时顶栏显示)。"""
     with closing(connect()) as c:

@@ -586,13 +586,19 @@ def _resolve_cover(*, art, cookie_acct, can_local_img, cd, no, tcore, is_resourc
       从别处借来的配图，和文章对不上。
     """
     cover = art.cover
-    if (cover.startswith(("http://", "https://")) and cookie_acct
-            and "qlogo.cn" not in cover):
+    if cover.startswith(("http://", "https://")) and cookie_acct:
+        # ★ 判据是**真实像素比例**，不是来源域名：qpic 里也有 1:1 方图，
+        #   qlogo 才全是合格横图。方图裁成 2.35:1 只剩中间一条（保留 43%），
+        #   不如按标题重新生成 —— 后者封面上的字一定和本文对得上。
         from pipeline import image_pick
         prepared = image_pick.prepare_cover(cookie_acct, cover)
-        if prepared:
+        if not prepared:
+            _log(f"  · v{no} 原封面非 2.35:1 且裁切损失过大, 改按标题生成")
+            cover = ""
+        else:
+            if prepared != cover:
+                _log(f"  · v{no} 封面已按 2.35:1 裁切并上传")
             cover = prepared
-            _log(f"  · v{no} 封面已按 2.35:1 裁切并上传")
     if cover and not cover.startswith(("http://", "https://")) and not can_local_img:
         _log(f"  · v{no} 本地封面无法上传, 改为借同题材 CDN 封面")
         cover = ""

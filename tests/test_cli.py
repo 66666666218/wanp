@@ -39,6 +39,7 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "decide": (),
     "ref": ("title",),
     "cover": ("id",),
+    "cover-audit": (),
     "cover-fix": (),
     "image-fix": (),
     "burst": (),

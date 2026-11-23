@@ -61,6 +61,85 @@ def test_qr_filter():
     assert image_pick.is_probably_qr(_img(900, 500), "https://x/qrcode.png") is True
 
 
+# ---------------------------------------------------------------- 封面比例判定
+def test_cover_ratio_ok_accepts_235_only():
+    from pipeline import image_pick
+    assert image_pick.cover_ratio_ok(_img(900, 383)) is True          # 2.35
+    assert image_pick.cover_ratio_ok(_img(1080, 1080)) is False       # 1:1
+    assert image_pick.cover_ratio_ok(_img(1080, 608)) is False        # 1.78
+
+
+def test_cover_ratio_ok_tolerates_small_deviation():
+    from pipeline import image_pick
+    # 2.35 ± 0.05 → 2.30..2.40 都算合格（避开浮点边界，用 2.35/2.40 验证）
+    assert image_pick.cover_ratio_ok(_img(2350, 1000)) is True
+    assert image_pick.cover_ratio_ok(_img(2400, 1000)) is True        # 2.40
+    assert image_pick.cover_ratio_ok(_img(2250, 1000)) is False       # 2.25
+
+
+def test_cover_croppable_rejects_square_accepts_wide():
+    from pipeline import image_pick
+    # 方图裁成 2.35:1 只剩 43% 宽度，比不裁更糟 → 不允许裁
+    assert image_pick.cover_croppable(_img(1080, 1080)) is False
+    # 16:9 裁完保留 76%，主体还在 → 允许
+    assert image_pick.cover_croppable(_img(1920, 1080)) is True
+
+
+def test_prepare_cover_passes_through_compliant_without_upload(monkeypatch):
+    """比例已合规的封面不该再上传一次（省一次 CDN 往返）。"""
+    from pipeline import image_pick
+
+    buf = io.BytesIO()
+    _img(900, 383).save(buf, "JPEG")
+    raw = buf.getvalue()
+    monkeypatch.setattr(image_pick, "download_image", lambda u, **kw: raw)
+    monkeypatch.setattr(image_pick, "_load_cache", lambda: {})
+    monkeypatch.setattr(image_pick, "_save_cache", lambda d: None)
+
+    def _boom(*a, **kw):
+        raise AssertionError("不应该上传已合规的封面")
+
+    monkeypatch.setattr(image_pick, "_upload", _boom)
+    url = "https://mmbiz.qpic.cn/x/0?wx_fmt=jpeg"
+    assert image_pick.prepare_cover(object(), url) == url
+
+
+def test_prepare_cover_returns_empty_for_square(monkeypatch):
+    """方图不裁也不上传，返回空串交给调用方按标题重新生成。"""
+    from pipeline import image_pick
+
+    buf = io.BytesIO()
+    _img(1080, 1080).save(buf, "JPEG")
+    monkeypatch.setattr(image_pick, "download_image", lambda u, **kw: buf.getvalue())
+    monkeypatch.setattr(image_pick, "_load_cache", lambda: {})
+    monkeypatch.setattr(image_pick, "_save_cache", lambda d: None)
+    monkeypatch.setattr(image_pick, "_upload", lambda *a, **kw: "https://cdn/x")
+
+    assert image_pick.prepare_cover(object(), "https://mmbiz.qpic.cn/sq/0") == ""
+
+
+def test_prepare_cover_crops_wide_and_uploads(monkeypatch):
+    """16:9 的封面裁成 2.35:1 后上传，返回新链接。"""
+    from pipeline import image_pick
+
+    buf = io.BytesIO()
+    _img(1920, 1080).save(buf, "JPEG")
+    monkeypatch.setattr(image_pick, "download_image", lambda u, **kw: buf.getvalue())
+    monkeypatch.setattr(image_pick, "_load_cache", lambda: {})
+    monkeypatch.setattr(image_pick, "_save_cache", lambda d: None)
+    caps = {}
+
+    def _up(acct, img, key, cache):
+        caps["size"] = img.size
+        return "https://cdn/cropped"
+
+    monkeypatch.setattr(image_pick, "_upload", _up)
+    out = image_pick.prepare_cover(object(), "https://mmbiz.qpic.cn/w/0")
+    assert out == "https://cdn/cropped"
+    w, h = caps["size"]
+    assert abs(w / h - 2.35) < 0.05
+
+
 def test_crop_watermark_keeps_center():
     from pipeline import image_pick
     img = _img(1000, 700)

@@ -27,6 +27,12 @@ from sources.redian_source import Candidate
 CACHE_PATH = Path("data/image_pool.json")
 _QR_RE = re.compile(r"(qrcode|qr_code|erweima|二维码|/qr/)", re.I)
 
+#: 公众号封面展示比例 2.35:1，偏差在这个范围内视为已合规（不必重传）。
+COVER_RATIO = 2.35
+COVER_RATIO_TOL = 0.05
+#: 居中裁成 2.35:1 时至少要保住这个比例的宽度占比，否则不裁（方图只剩 43%，太惨）。
+COVER_CROP_MIN_RATIO = 1.2
+
 
 def _load_cache() -> dict:
     try:
@@ -178,23 +184,65 @@ def borrow_body_images(acct, cd: Candidate, limit: int = 2, days: int = 60) -> l
     return out
 
 
+def cover_ratio(img) -> float:
+    """图片宽高比（高度为 0 时返回 0）。"""
+    w, h = img.size
+    return (w / h) if h else 0.0
+
+
+def cover_ratio_ok(img) -> bool:
+    """这张图直接当公众号封面是否合格（2.35:1 ± 容差）。"""
+    return abs(cover_ratio(img) - COVER_RATIO) <= COVER_RATIO_TOL
+
+
+def cover_croppable(img) -> bool:
+    """裁成 2.35:1 后还能保住大部分画面吗？
+
+    居中裁切保留的面积比例是 `min(1, 原比例/2.35)`：
+      - 16:9 (1.78) → 保留 76%，裁掉的是上下留白，主体还在；
+      - 1:1 (1.0)   → 只剩 43%，等于把方图砍成一条横带，比不裁更糟。
+    所以低于阈值时不裁，交由调用方按标题重新生成 —— 封面上的字就是标题，
+    不存在"裁掉半张图"的问题。
+    """
+    return cover_ratio(img) >= COVER_CROP_MIN_RATIO
+
+
 def prepare_cover(acct, url: str) -> str:
-    """把正文图裁成 2.35:1 后重新上传（去边、统一封面比例）。"""
-    if not url or "qlogo.cn" in url:
+    """把封面统一成 2.35:1，返回**可直接使用**的封面 URL。
+
+    返回值语义：
+      - 原图比例已合规 → 原样返回 url（0 次上传，省一次 CDN 往返）；
+      - 比例可裁（如 16:9）→ 居中裁切后重新上传，返回新链接；
+      - 方图/无法下载/上传失败 → 空串，调用方应改走"按标题生成"。
+
+    ★ 2026-11-23 修：这里以前用 `"qlogo.cn" in url` 当"已经是合格封面"的判据。
+      实测 qlogo 确实是微信 CDN，但 **qpic 里也有大量 1:1 方图**（源站自己上传的
+      方形首图，共 14 张 / 29 张 qpic 封面）。白名单把它们原样放过，前台按
+      2.35:1 展示时上下被裁掉 —— 实测「七宗罪测试」封面只剩"耐心/懒惰"两个残字。
+      现在改看**真实像素比例**，与来源域名无关。
+    """
+    if not url:
         return ""
     cache = _load_cache()
     key = "cover|" + hashlib.sha1(url.encode()).hexdigest()
     hit = cache.get(key)
-    if hit and hit.get("url"):
+    if hit and hit.get("url") and time.time() - float(hit.get("ts") or 0) < 30 * 86400:
         return str(hit["url"])
+
     data = download_image(url)
     if not data:
         return ""
     img = _open(data)
     if img is None:
         return ""
-    img = center_crop_ratio(crop_watermark(img), 2.35)
-    return _upload(acct, img, key, cache)
+
+    if cover_ratio_ok(img):
+        cache[key] = {"url": url, "ts": time.time()}
+        _save_cache(cache)
+        return url
+    if not cover_croppable(img):
+        return ""
+    return _upload(acct, center_crop_ratio(crop_watermark(img), COVER_RATIO), key, cache)
 
 
 def make_cover_url(acct, title: str, subtitle: str = "", key: str = "") -> str:

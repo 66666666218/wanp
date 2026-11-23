@@ -1663,6 +1663,127 @@ def cmd_cover_fix(a: argparse.Namespace) -> int:
     return 0 if fail == 0 else 1
 
 
+def cmd_cover_audit(a: argparse.Namespace) -> int:
+    """封面体检 + 补正：找出比例不合规/缺失的封面，重挑一张能对得上的。
+
+    两类问题都会处理：
+      1. **比例不合规**：库里存着 1:1 / 1.78 的方图或窄图封面（实测 14 张源图，
+         占 130 行成稿）。公众号前台按 2.35:1 展示，方图上下会被砍掉一截。
+      2. **完全没封面**：成稿有 HTML 但 cover_url 为空（实测 397 行）。
+
+    补正顺序（每步都要求结果比例合格，不合格继续往下走）：
+      ① 库里存的本地封面文件（我们自己画的 900×383，天生合格）；
+      ② 按标题现生成 —— 唯一必然和本文对得上的来源；
+      ③ 原文章封面（题材天然一致）。
+
+    只读写本地库和 outputs/，不碰线上草稿。要回写草稿箱请用 `cover-fix`。
+    """
+    from pipeline import cover_pick, image_pick
+    from sources.mp_fetcher import fetch_cover
+
+    cut = time.time() - float(a.days) * 86400 if a.days else 0.0
+    rows = [r for r in db.list_tasks(5000)
+            if not cut or float(r["updated_at"] or r["created_at"] or 0) >= cut]
+    # ★ 只体检"有可能被发出去"的记录：dup/failed 是判重和失败稿，本来就不会投，
+    #   给它们补封面纯属噪音（实测 55 行，其中 38 行连 HTML 都没有）。
+    rows = [r for r in rows
+            if (r["status"] or "") in ("rewritten", "drafted")
+            and r["html_path"] and Path(str(r["html_path"])).exists()]
+    if a.status:
+        rows = [r for r in rows if (r["status"] or "") == a.status]
+    if a.account:
+        rows = [r for r in rows if int(r["account_id"] or 0) == int(a.account)]
+    if not rows:
+        print("没有匹配的成稿记录")
+        return 0
+
+    # 图片比例只按 URL 下载一次，同一张封面在多行里复用时不必重复下载
+    ratio_cache: dict[str, float] = {}
+
+    def _ratio_of(url: str) -> float:
+        """URL 指向图片的宽高比；取不到返回 0（当作"未知，需补正"）。"""
+        if url in ratio_cache:
+            return ratio_cache[url]
+        data = image_pick.download_image(url)
+        img = image_pick._open(data) if data else None
+        r = image_pick.cover_ratio(img) if img is not None else 0.0
+        ratio_cache[url] = r
+        return r
+
+    # (行, 问题标签) —— 标签只用于打印，不参与判断
+    todo: list[tuple[object, str]] = []
+    ok = 0
+    for r in rows:
+        cover = (r["cover_url"] or "").strip()
+        if not cover:
+            todo.append((r, "无封面"))
+            continue
+        if not cover.startswith(("http://", "https://")):
+            # 本地封面是我们自己画的 900×383，比例天生合格
+            ok += 1
+            continue
+        ratio = _ratio_of(cover)
+        if ratio and abs(ratio - image_pick.COVER_RATIO) <= image_pick.COVER_RATIO_TOL:
+            ok += 1
+        else:
+            todo.append((r, f"比例 {ratio:.2f}" if ratio else "取不到图"))
+
+    bad_n = len(todo) - sum(1 for _, t in todo if t == "无封面")
+    print(f"共 {len(rows)} 行成稿：合格 {ok} · 比例不合规 {bad_n} · 无封面 {len(todo) - bad_n}")
+    if not todo:
+        return 0
+    if a.limit:
+        todo = todo[:a.limit]
+    print(f"待补正 {len(todo)} 行" + ("（dry-run，只检查）" if a.dry_run else ""))
+
+    def ok_target(img) -> bool:
+        return image_pick.cover_ratio_ok(img)
+
+    fixed = skipped = failed = 0
+    for r, note in todo:
+        title = r["new_title"] or r["src_title"] or ""
+        stored = (r["cover_url"] or "").strip()
+        new = ""
+
+        # ① 出稿时定稿的本地封面文件仍存在 → 比例天生合格，直接用
+        if stored and not stored.startswith(("http://", "https://")) and Path(stored).is_file():
+            new = stored
+
+        # ② 按标题现生成 —— 唯一必然和本文对得上的来源
+        if not new:
+            new = cover_pick.make_cover_file(title, r["digest"] or "")
+
+        # ③ 仍失败则借原文章封面（题材天然一致），但必须比例合格
+        if not new and (r["src_url"] or ""):
+            u = fetch_cover(r["src_url"])
+            if u:
+                img = image_pick._open(image_pick.download_image(u) or b"")
+                if img is not None and ok_target(img):
+                    new = u
+
+        if not new:
+            print(f"  ! #{r['article_id']} v{r['variant_no']} 补正失败（无可用来源）")
+            failed += 1
+            continue
+        if new == stored:
+            skipped += 1
+            continue
+        print(f"  → #{r['article_id']} v{r['variant_no']} [{note}] {new[:70]}")
+        if a.dry_run:
+            continue
+        try:
+            db.set_task_cover(int(r["id"]), new)
+            fixed += 1
+        except Exception as e:  # noqa: BLE001 - 单行失败不拖垮整批
+            print(f"     ✗ 写库失败: {e}")
+            failed += 1
+    print(f"完成: 补正 {fixed} · 跳过 {skipped} · 失败 {failed}"
+          + ("（dry-run）" if a.dry_run else ""))
+    if fixed and not a.dry_run:
+        print("提示: 已入草稿箱的稿子要同步线上封面，请再跑 `python main.py cover-fix`")
+    return 0 if failed == 0 else 1
+
+
 def _candidate_from_row(row):
     """把 rewrite_tasks 行转成 cover_pick/image_pick 需要的 Candidate。"""
     from sources.redian_source import Candidate
@@ -3732,6 +3853,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="优先选阅读数 >= 该值的同类封面")
     p.add_argument("--fetch", action="store_true", help="实际抓取封面并选一张")
     p.set_defaults(fn=cmd_cover)
+
+    p = sub.add_parser("cover-audit",
+                       help="封面体检+补正: 比例非 2.35:1 或缺失的, 重挑合格封面(只改本地库)")
+    p.add_argument("--account", type=int, default=0, help="只处理这个号的成稿")
+    p.add_argument("--status", default="", help="只处理某种状态(drafted/rewritten)")
+    p.add_argument("--days", type=int, default=0, help="只处理最近 N 天出稿的记录(0=全部)")
+    p.add_argument("--limit", type=int, default=0, help="最多处理几行")
+    p.add_argument("--dry-run", action="store_true", help="只检查, 不写库")
+    p.set_defaults(fn=cmd_cover_audit)
 
     p = sub.add_parser("cover-fix", help="给已投草稿补封面(只改草稿, 不发布)")
     p.add_argument("--account", type=int, default=0, help="只处理这个号的草稿")
