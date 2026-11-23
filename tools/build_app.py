@@ -155,10 +155,10 @@ def _run_pyinstaller(args: argparse.Namespace, moved: list[tuple[Path, Path]]) -
 
     exe = DIST / f"{name}.exe"
     if not exe.exists():
-        print(f"⚠️ 没找到产物 {exe}")
+        print(f"WARN 没找到产物 {exe}")
         return 1
     size = exe.stat().st_size / 1024 / 1024
-    print(f"\n✅ 已生成 {exe}  ({size:.1f} MB)")
+    print(f"\n[DONE] 已生成 {exe}  ({size:.1f} MB)")
     print("   放到任意空目录双击即可；首次运行会自己生成 .env 模板与 data/")
     print("   想跑真数据：把 exe 放进本项目根目录（与 .env、config/、data/ 同级）")
     return 0

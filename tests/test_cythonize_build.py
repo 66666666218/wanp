@@ -98,11 +98,46 @@ def test_say_never_raises_on_gbk_console(monkeypatch, capsys) -> None:
     CB._say("纯中文没问题的")          # 中文本身 GBK 能编码
 
 
-def test_build_app_has_no_checkmark_print() -> None:
-    """`build_app.py` 才是打包时真正走到的路径（`cythonize_build.main()`
-    反而不常跑），这里的 `✓` 同样会崩 —— 两处必须都干净。"""
-    src = (Path(build_app.__file__)).read_text(encoding="utf-8")
-    assert "✓" not in src, "打包入口里不许再出现 ✓（GBK 编码不了）"
+@pytest.mark.parametrize("tool", [build_app, CB],
+                         ids=["build_app", "cythonize_build"])
+def test_no_print_literal_can_break_gbk_console(tool) -> None:
+    """**所有** `print()` 里的字面量都必须能被 GBK 编码。
+
+    原来的写法是 `assert "✓" not in src` —— 只赌了一个字符。11-23 实测：
+    修掉 `✓` 之后，`build_app.py` 末尾的 `✅` 在**打包成功之后**又崩了一次
+    （artifacts 都在，退出码 1，build_app 判定失败）。同样的字符还有
+    `🔒 🚨 ⚠️ ⇒`：注释里无所谓，但只要进了 `print()` 就会崩。
+
+    所以按 AST 取**真正会被打印的**字面量，逐字符试 `encode("gbk")`
+    —— 比维护一个"哪个字符有毒"的黑名单可靠得多。
+    """
+    import ast
+
+    src = Path(tool.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    offenders: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+        if name != "print":
+            continue
+        # print 的参数里所有字符串**常量**片段都必须可 GBK 编码
+        for arg in ast.walk(node):
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                try:
+                    arg.value.encode("gbk")
+                except UnicodeEncodeError as exc:
+                    bad = arg.value[exc.start:exc.end]
+                    offenders.append(
+                        f"L{node.lineno} {bad!r} U+{ord(bad[0]):04X} "
+                        f"in: {arg.value.strip()[:50]}")
+
+    assert offenders == [], (
+        "这些 print 字面量在 GBK 控制台会抛 UnicodeEncodeError：\n  "
+        + "\n  ".join(offenders))
 
 
 def test_interpreter_mismatch_is_rejected(monkeypatch) -> None:

@@ -1,3 +1,27 @@
+- [2026-11-23 14:12] FIX: 打包入口又两处 GBK 崩（✅/⚠️），测试改成按 AST 全扫。
+  · 真机跑 `tools/build_app.py` 时才暴露：**打包成功之后**在
+    `print(f"\n✅ 已生成 {exe}")` 抛 UnicodeEncodeError ⇒ 退出码 1 ⇒
+    看起来像打包失败（其实 exe 已生成，38.8 MB）。修 `✅` 后又发现同一函数里
+    还有 `⚠️ 没找到产物`（U+26A0 在 GBK 里也没有）。
+  · 教训：上次的测试 `assert "✓" not in src` **只赌了一个字符** —— 修掉 ✓
+    不代表没有别的。改成 AST 取所有 `print()` 调用里的字符串常量，逐字符试
+    `encode("gbk")`，两个打包脚本都覆盖。反向对照也做了：注入 `✅`/`⚠️`
+    的字面量必须被抓到。
+  · 验证（整条发布链路真机跑通，不是只看文件在不在）：
+    ① `.venv-clean\python.exe tools/build_app.py` → EXIT=0，产物 37.1 MB；
+    ② 三个 pyd 编译于 14:02，包内 pyd 与本地产物 **sha256 逐字节一致**；
+    ③ 包内无 license/rollout/publisher 的 .py/.pyc（无源码泄露）；
+    ④ 把包内 pyd 解出来真跑：真跑+拒绝 ⇒ `action_token` 问过服务器且 0 投放；
+       演练 ⇒ 不问；真跑+通过 ⇒ 问过；无 license 属性 ⇒ 放行不抛；
+    ⑤ exe `--headless --port 18765` 真启动：`/`、app.css、app.js、`/api/license`、
+       `/api/overview` 全 200；无 CSRF 的写请求 403；`/static/../.env` 404；
+       首次自举生成 .env / config/accounts.json / data/qqdrive.db 正常。
+  · ⚠️ 一个方法论坑记在这里：**别用"扫 exe 明文找字符串"验证打包内容** ——
+    PyInstaller onefile 会 zlib 压缩，`b"action_token" in raw` 恒为 False，
+    会把正确的包判成"授权闸缺失"（我第一版验收脚本就这么误判了）。
+    要用 `PyInstaller.archive.readers.CArchiveReader` 真解包再比。
+  · 测试 714 → 715 passed。
+(Files: tools/build_app.py, tests/test_cythonize_build.py, CHANGELOG)
 - [2026-11-23 14:10] FIX: 修正新测试里的一处假判据（只在 3.13 环境暴露）。
   · `test_interpreter_mismatch_is_rejected` 用 `".venv" in cmd[0]` 区分"构建 venv"
     与"当前解释器" —— 但在 `.venv-build` 里跑测试时 `sys.executable` **自身**就含
