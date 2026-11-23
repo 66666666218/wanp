@@ -498,7 +498,10 @@ def _stats_interactions(a: argparse.Namespace, accts: dict, mp_stats) -> int:
             acct, rows, limit=limit,
             min_interval=float(getattr(a, "interval", 2.0) or 2.0),
             probe_path=probe_path)
-        saved_total += mp_stats.save_interactions(aid, items)
+        # 当天还没有快照行时用这份 meta 补 title/ref_date，避免写出空标题的幽灵行
+        meta = {(int(r["msg_id"]), int(r.get("item_idx") or 1)): r
+                for r in rows if r.get("msg_id")}
+        saved_total += mp_stats.save_interactions(aid, items, meta=meta)
         print(f"\n== {acct.label}（{aid}）· 互动数据 {len(items)}/{min(limit, len(rows))} 篇 ==")
         for (mid, idx), it in sorted(
                 items.items(), key=lambda kv: -(kv[1].get("read_uv") or 0)):
@@ -624,6 +627,8 @@ def cmd_stats(a: argparse.Namespace) -> int:
         mp_stats.mark_imported(articles=sum(len(v) for v in data.values()),
                                matched=len(matched), history=len(history),
                                written=n)
+        # 注意：这里没有把 rows 传给 maybe_interactions —— `--import` 是手动命令，
+        # 用户跑完可能还想自己看一眼再决定采互动；cron 路径才做复用。
         print(f"\n  已导入记忆: {n} 条（匹配本项目草稿 {len(matched)} 条 / "
               f"历史文章 {len(history)} 条）")
     return 0
@@ -734,11 +739,13 @@ def cmd_cron(a: argparse.Namespace) -> int:
         print(f"  ! 号续凭证同步跳过: {e}")
 
     # 本号阅读数据每天导入一次（mp 后台内容分析），闭环更新 own_ 特征。
+    imported_rows: dict[int, list[dict]] = {}
     try:
         from publishers import mp_stats
         if getattr(settings, "mp_stats_import", True):
             res = mp_stats.maybe_import(days=getattr(settings, "mp_stats_days", 30))
             if res:
+                imported_rows = res.get("rows") or {}
                 print(f"  · 阅读数据已导入: {res['articles']} 篇 "
                       f"(匹配 {res['matched']} / 历史 {res['history']})")
     except Exception as e:  # noqa: BLE001
@@ -746,12 +753,14 @@ def cmd_cron(a: argparse.Namespace) -> int:
 
     # 互动数据（点赞/在看/分享/留言）：只有详情页 SSR 才有，逐篇请求 + 频控，
     # 所以放在阅读导入**之后**、只补最近几天、每号限篇数。
+    # 传入 imported_rows 复用上一步刚拉到的文章列表，避免为同一批文章再打 7×N 次接口。
     try:
         from publishers import mp_stats
         if getattr(settings, "mp_stats_interactions", True):
             res = mp_stats.maybe_interactions(
                 days=getattr(settings, "mp_interactions_days", 3),
-                limit=getattr(settings, "mp_interactions_limit", 0))
+                limit=getattr(settings, "mp_interactions_limit", 0),
+                rows_by_acct=imported_rows)
             if res:
                 print(f"  · 互动数据已补采: {res['saved']} 篇"
                       f"（{res['accounts']} 个号）")

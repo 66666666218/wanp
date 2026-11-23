@@ -395,8 +395,13 @@ def import_stats(days: int = 30) -> dict:
     matched = history = articles = 0
     snap_date = date.today().isoformat()
     snaps: list[tuple] = []
+    #: 顺手把每号的列表结果带回去，让 `maybe_interactions` 复用 ——
+    #: `fetch_article_stats` 每号要打 7 次渠道接口，13 个号就是 91 次。
+    #: cron 里紧接着还要按同一份列表挑互动篇目，不复用就是白白翻倍请求量。
+    rows_by_acct: dict[int, list[dict]] = {}
     for acct in mp_store.list_enabled():
         rows = fetch_article_stats(acct, days=days)
+        rows_by_acct[acct.id] = rows
         articles += len(rows)
         friends = fetch_friend_count(acct)
         for r in rows:
@@ -428,17 +433,15 @@ def import_stats(days: int = 30) -> dict:
     if snaps:
         try:
             with memory._conn() as c:
-                c.executemany(
-                    "INSERT OR REPLACE INTO read_snapshots"
-                    "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
-                    "total_reads,channels,total_friend_cnt,ts) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)", snaps)
+                # 用 UPSERT 而不是 INSERT OR REPLACE：互动采集可能先于本函数跑，
+                # REPLACE 会把已采到的 like_cnt 等列重置成 NULL（详见 _SNAP_UPSERT_READ）。
+                c.executemany(_SNAP_UPSERT_READ, snaps)
                 c.commit()
         except Exception as e:  # noqa: BLE001 - 快照失败不影响主流程
             _log(f"  ! 阅读快照写入失败: {e}")
     mark_imported(articles=articles, matched=matched, history=history, written=n)
     return {"articles": articles, "matched": matched, "history": history,
-            "written": n}
+            "written": n, "rows": rows_by_acct}
 
 
 def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:
@@ -452,16 +455,56 @@ def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:
     return import_stats(days=days)
 
 
+#: 快照写入用的 UPSERT 语句。
+#:
+#: ★ 必须用 `ON CONFLICT ... DO UPDATE` 而不是 `INSERT OR REPLACE`：
+#:   REPLACE 的语义是"删掉旧行、再插一行新的"，**没出现在列清单里的列会被重置成
+#:   默认值（NULL）**。阅读导入和互动采集是两次独立写入，谁后跑就把对方的数据抹掉。
+#:   实测：先 `stats --interactions` 采到 like=5，再跑一次普通 `stats`（落快照不带互动）
+#:   → like 变成 NULL，采集白做。ON CONFLICT 只更新显式列出的列，其它列原样保留。
+#:
+#: `total_friend_cnt` / 互动列用 COALESCE：新值是 NULL 表示"这次没拿到"，保留旧值；
+#: 新值是 0 表示"真的是 0"，正常覆盖（0 不是 NULL）。粉丝数拉取失败时同理。
+_SNAP_UPSERT_READ = (
+    "INSERT INTO read_snapshots"
+    "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
+    "total_reads,channels,total_friend_cnt,ts) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(snap_date,account_id,msg_id,item_idx) DO UPDATE SET "
+    "title=excluded.title, ref_date=excluded.ref_date, "
+    "total_reads=excluded.total_reads, channels=excluded.channels, "
+    "total_friend_cnt=COALESCE(excluded.total_friend_cnt, total_friend_cnt), "
+    "ts=excluded.ts")
+
+_SNAP_UPSERT_WITH_INTERACTIONS = (
+    "INSERT INTO read_snapshots"
+    "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
+    "total_reads,channels,total_friend_cnt,ts,"
+    "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
+    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+    "ON CONFLICT(snap_date,account_id,msg_id,item_idx) DO UPDATE SET "
+    "title=excluded.title, ref_date=excluded.ref_date, "
+    "total_reads=excluded.total_reads, channels=excluded.channels, "
+    "total_friend_cnt=COALESCE(excluded.total_friend_cnt, total_friend_cnt), "
+    "ts=excluded.ts, "
+    "like_cnt=COALESCE(excluded.like_cnt, like_cnt), "
+    "zaikan_cnt=COALESCE(excluded.zaikan_cnt, zaikan_cnt), "
+    "share_cnt=COALESCE(excluded.share_cnt, share_cnt), "
+    "comment_cnt=COALESCE(excluded.comment_cnt, comment_cnt), "
+    "interaction_raw=COALESCE(excluded.interaction_raw, interaction_raw)")
+
+
 def save_snapshots(data: dict[int, list[dict]],
                    friends: dict[int, int] | None = None,
                    interactions: dict[int, dict[tuple, dict]] | None = None) -> int:
-    """把一次采集结果写成当天快照（同一天重复写会覆盖）。
+    """把一次采集结果写成当天快照（同一天重复写会覆盖阅读列）。
 
     `friends` 是可选的 {账号id: 粉丝数}，由调用方（`main.py stats`）顺带传入，
     避免这里再为每个号多发一次 home 请求。
 
     `interactions` 是可选的 {账号id: {(msg_id, item_idx): parse_interactions()}}。
     **互动数缺失时写 NULL 而不是 0**：没采到和"真的是 0 个赞"是两回事。
+    本批没带互动数据时，数据库里已有的互动列**原样保留**（见 `_SNAP_UPSERT_*`）。
     """
     from pipeline import memory
 
@@ -488,12 +531,7 @@ def save_snapshots(data: dict[int, list[dict]],
     if snaps:
         try:
             with memory._conn() as c:
-                c.executemany(
-                    "INSERT OR REPLACE INTO read_snapshots"
-                    "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
-                    "total_reads,channels,total_friend_cnt,ts,"
-                    "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", snaps)
+                c.executemany(_SNAP_UPSERT_WITH_INTERACTIONS, snaps)
                 c.commit()
         except Exception as e:  # noqa: BLE001
             _log(f"  ! 阅读快照写入失败: {e}")
@@ -501,41 +539,50 @@ def save_snapshots(data: dict[int, list[dict]],
 
 
 def save_interactions(account_id: int,
-                      items: dict[tuple, dict]) -> int:
+                      items: dict[tuple, dict],
+                      meta: dict[tuple, dict] | None = None) -> int:
     """把互动数据写进**当天已有的快照行**（不覆盖阅读数）。
 
     互动数据是单独一次采集（逐篇 detailpage），可能发生在阅读快照之后；
     所以用 UPDATE 而不是 INSERT OR REPLACE，避免把该行的 total_reads 覆盖成空。
-    当天还没有快照行时（极少见）退化为只写互动列的 INSERT。
+
+    当天还没有该篇的快照行时（例如先跑 `stats --interactions` 再跑普通 stats），
+    退化为只写互动列的 INSERT。此时用 `meta`（{(msg_id,item_idx): 文章行}）
+    补上 title / ref_date —— 否则会写出一条 title 为空、阅读数为 0 的"幽灵行"，
+    污染互动报表和标题规律统计。`total_reads` 写 **NULL**（不知道就是不知道，
+    不能写 0 冒充"读数为零"）。
     """
     from pipeline import memory
 
     if not items:
         return 0
     snap_date = date.today().isoformat()
+    meta = meta or {}
     n = 0
     try:
         with memory._conn() as c:
             for (mid, idx), it in items.items():
                 raw = it.get("raw")
+                raw_json = json.dumps(raw, ensure_ascii=False) if raw else None
                 cur = c.execute(
                     "UPDATE read_snapshots SET like_cnt=?, zaikan_cnt=?, "
                     "share_cnt=?, comment_cnt=?, interaction_raw=? "
                     "WHERE snap_date=? AND account_id=? AND msg_id=? AND item_idx=?",
                     (it.get("like"), it.get("zaikan"), it.get("share"),
-                     it.get("comment"),
-                     json.dumps(raw, ensure_ascii=False) if raw else None,
+                     it.get("comment"), raw_json,
                      snap_date, int(account_id), int(mid), int(idx)))
                 if cur.rowcount == 0:
+                    src = meta.get((int(mid), int(idx))) or {}
                     c.execute(
                         "INSERT INTO read_snapshots"
-                        "(snap_date,account_id,msg_id,item_idx,total_reads,ts,"
-                        "like_cnt,zaikan_cnt,share_cnt,comment_cnt,interaction_raw) "
-                        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                        (snap_date, int(account_id), int(mid), int(idx), 0,
-                         time.time(), it.get("like"), it.get("zaikan"),
-                         it.get("share"), it.get("comment"),
-                         json.dumps(raw, ensure_ascii=False) if raw else None))
+                        "(snap_date,account_id,msg_id,item_idx,title,ref_date,"
+                        "total_reads,ts,like_cnt,zaikan_cnt,share_cnt,comment_cnt,"
+                        "interaction_raw) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (snap_date, int(account_id), int(mid), int(idx),
+                         src.get("title"), src.get("ref_date"), None, time.time(),
+                         it.get("like"), it.get("zaikan"), it.get("share"),
+                         it.get("comment"), raw_json))
                 n += 1
             c.commit()
     except Exception as e:  # noqa: BLE001
@@ -552,18 +599,27 @@ def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
     from pipeline import memory
 
     cut = (date.today() - timedelta(days=max(1, days) - 1)).isoformat()
-    sql = ("SELECT account_id, title, total_reads, like_cnt, zaikan_cnt, "
-           "share_cnt, comment_cnt, ref_date FROM read_snapshots "
-           "WHERE snap_date>=? AND like_cnt IS NOT NULL")
+    # ★ 必须按篇去重：同一篇每天都会落一行快照，30 天窗口里最多 30 行。
+    #   旧实现直接 SELECT 全部行 → 一篇文在报表里出现 26 次（实测），
+    #   既让"排行"全是同一篇，又把互动率的分母算错。
+    #   这里取**每篇最近一次采到互动数的快照**（阅读和互动来自同一行，口径一致）。
+    sql = ("WITH ranked AS ("
+           " SELECT account_id, title, total_reads, like_cnt, zaikan_cnt,"
+           " share_cnt, comment_cnt, ref_date,"
+           " ROW_NUMBER() OVER (PARTITION BY account_id,msg_id,item_idx"
+           "                    ORDER BY snap_date DESC) AS rn"
+           " FROM read_snapshots WHERE snap_date>=? AND like_cnt IS NOT NULL")
     args: list = [cut]
     if account_id:
         sql += " AND account_id=?"
         args.append(int(account_id))
-    sql += " ORDER BY total_reads DESC"
+    sql += (") SELECT * FROM ranked WHERE rn=1 ORDER BY total_reads DESC")
     with memory._conn() as c:
         rows = list(c.execute(sql, tuple(args)))
     out = []
     for r in rows:
+        if r["total_reads"] is None:
+            continue          # 只知道互动、不知道阅读（先采互动后落阅读快照），算不出率
         reads = int(r["total_reads"] or 0)
         inter = sum(int(r[k] or 0) for k in
                     ("like_cnt", "zaikan_cnt", "share_cnt", "comment_cnt"))
@@ -600,7 +656,8 @@ def _interaction_done_today(account_id: int) -> set[tuple[int, int]]:
 
 def maybe_interactions(days: int = 3, limit: int = 0,
                        min_interval: float = 2.0,
-                       max_age_h: float = 20.0) -> dict | None:
+                       max_age_h: float = 20.0,
+                       rows_by_acct: dict[int, list[dict]] | None = None) -> dict | None:
     """cron 每天调一次：补拉最近 N 天新发布文章的互动数。
 
     ★ 为什么只补 N 天而不是全量：
@@ -611,6 +668,9 @@ def maybe_interactions(days: int = 3, limit: int = 0,
     ★ 为什么可以直接跳过已采的：
       `read_snapshots.like_cnt IS NOT NULL` 表明这篇今天已经采过，
       跨进程、跨命令都成立，不用额外的状态文件。
+
+    `rows_by_acct` 可直接传入 `import_stats()` 返回的 `rows`，避免 cron 里
+    为同一批文章再打一遍 7×N 个渠道接口（13 个号 ≈ 91 次请求）。
 
     返回 None 表示「距上次不到 max_age_h，今天不跑」；否则返回
     `{accounts, fetched, saved}`。一个号都没成功时**不写状态**，下轮自动重试。
@@ -628,12 +688,18 @@ def maybe_interactions(days: int = 3, limit: int = 0,
     days = max(1, days)
     cutoff = (date.today() - timedelta(days=days)).isoformat()
     stat = {"accounts": 0, "fetched": 0, "saved": 0}
+    cached = rows_by_acct or {}
     for acct in mp_store.list_enabled():
-        try:
-            rows = fetch_article_stats(acct, days=days)
-        except Exception as e:  # noqa: BLE001 - 单个号失败不拖垮其它号
-            _log(f"  ! 号{acct.id} 阅读列表拉取失败: {e}")
-            continue
+        if acct.id in cached:
+            # 复用刚导入时拉到的列表。注意 days 窗口由 cutoff 再筛一遍，
+            # 所以即便导入用了 30 天、这里只要 3 天，也只是多筛不多请求。
+            rows = list(cached[acct.id])
+        else:
+            try:
+                rows = fetch_article_stats(acct, days=days)
+            except Exception as e:  # noqa: BLE001 - 单个号失败不拖垮其它号
+                _log(f"  ! 号{acct.id} 阅读列表拉取失败: {e}")
+                continue
         stat["accounts"] += 1
         done = _interaction_done_today(acct.id)
         todo = []
@@ -651,7 +717,8 @@ def maybe_interactions(days: int = 3, limit: int = 0,
         items = fetch_article_interactions(
             acct, todo, limit=limit, min_interval=min_interval)
         stat["fetched"] += len(items)
-        stat["saved"] += save_interactions(acct.id, items)
+        meta = {(int(r["msg_id"]), int(r.get("item_idx") or 1)): r for r in todo}
+        stat["saved"] += save_interactions(acct.id, items, meta=meta)
     if not stat["accounts"]:
         return stat
     _write_state(last_interactions=time.time(),

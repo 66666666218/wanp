@@ -129,3 +129,26 @@ def test_missing_db_is_not_an_error(tmp_path):
     lg = ent.build(tmp_path / "nope.db")
     assert lg.stats == {}
     assert ent.Ledger().owner("任何词") == (0, 0)
+
+
+def test_rows_picks_latest_by_snap_date_not_ref_date(tmp_path):
+    """同一篇的每行快照 `ref_date`（发布日）都一样，拿它比较会取到旧快照。
+
+    旧实现 `if ref_date >= prev_ref_date` 在 ref_date 恒等时**永远成立**，
+    于是"最后读到的那行"获胜 —— 逆序写入（补历史 / 重跑导入）就会取到最早的
+    小阅读数，把整个实体台账的搜一搜权重压扁。
+    """
+    p = tmp_path / "memory.db"
+    c = sqlite3.connect(p)
+    c.execute("""CREATE TABLE read_snapshots(
+        snap_date TEXT, account_id INT, msg_id INT, item_idx INT, title TEXT,
+        ref_date TEXT, total_reads INT, channels TEXT, ts REAL, total_friend_cnt INT)""")
+    # 故意倒序写：先最新，再补旧的
+    for snap, reads in (("2026-11-23", 300), ("2026-11-22", 90), ("2026-11-21", 10)):
+        c.execute("INSERT INTO read_snapshots VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  (snap, 1, 555, 1, "某测试文章", "2026/11/20", reads, "{}", 0, None))
+    c.commit()
+    c.close()
+    rows = ent._rows(p)
+    assert len(rows) == 1
+    assert rows[0][3] == 300          # 取最新快照的累计阅读

@@ -265,7 +265,8 @@ def _patch_interactions_env(monkeypatch, tmp_path, *, rows_by_acct,
     monkeypatch.setattr(mp_stats, "fetch_article_interactions", fake_fetch)
     saved = []
     monkeypatch.setattr(mp_stats, "save_interactions",
-                        lambda aid, items: saved.append((aid, len(items))) or len(items))
+                        lambda aid, items, meta=None:
+                        saved.append((aid, len(items))) or len(items))
     return sent, saved
 
 
@@ -282,6 +283,25 @@ def test_maybe_interactions_skips_done_and_old(monkeypatch, tmp_path):
     assert saved == [(1, 1)]
     assert res["accounts"] == 1 and res["saved"] == 1
     assert mp_stats._read_state().get("last_interactions")
+
+
+def test_maybe_interactions_reuses_rows_without_refetch(monkeypatch, tmp_path):
+    """传入 rows_by_acct 时必须完全复用，不能再打一遍渠道接口（13 号×7 次）。"""
+    sent, saved = _patch_interactions_env(
+        monkeypatch, tmp_path, rows_by_acct={1: []}, done_keys={}, accts=[_Acct(1)])
+    called = []
+
+    def boom(acct, days=30, **kw):
+        called.append(acct.id)
+        raise AssertionError("不应该再拉一次文章列表")
+
+    monkeypatch.setattr(mp_stats, "fetch_article_stats", boom)
+    reuse = {1: [{"msg_id": 9, "item_idx": 1, "title": "t",
+                  "ref_date": "2026/11/23", "total": 5, "channels": {}}]}
+    res = mp_stats.maybe_interactions(days=3, min_interval=0, rows_by_acct=reuse)
+    assert called == []
+    assert sent == [(1, [9])]
+    assert res["accounts"] == 1 and res["saved"] == 1
 
 
 def test_maybe_interactions_respects_max_age(monkeypatch, tmp_path):
@@ -308,3 +328,114 @@ def test_maybe_interactions_no_state_when_all_fail(monkeypatch, tmp_path):
     res = mp_stats.maybe_interactions(days=3, min_interval=0)
     assert res == {"accounts": 0, "fetched": 0, "saved": 0}
     assert not mp_stats._read_state().get("last_interactions")
+
+
+# ---------------------------------------------------------------------------
+# 快照写入的列保全（2026-11-23 实测过三个会把数据改坏的坑）
+# ---------------------------------------------------------------------------
+def _iso_db(tmp_path, monkeypatch):
+    from config import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod.settings, "db_path",
+                        str(tmp_path / "gzhzdfw.db"), raising=False)
+    from pipeline import memory
+
+    return memory._conn()
+
+
+_ROWS = [{"msg_id": 1, "item_idx": 1, "title": "标题", "ref_date": "2026/11/23",
+          "total": 100, "channels": {0: 100}}]
+
+
+def test_snapshot_upsert_keeps_interaction_columns(tmp_path, monkeypatch):
+    """先采互动、后跑普通 stats 时，已采到的互动列不能被 REPLACE 抹成 NULL。
+
+    真实触发路径：cron 先 maybe_import（写阅读快照），再 maybe_interactions；
+    或者反过来 —— 用户手动先跑 `stats --interactions` 再跑普通 `stats`。
+    """
+    with _iso_db(tmp_path, monkeypatch) as _:
+        pass
+    mp_stats.save_interactions(1, {(1, 1): {"like": 5, "zaikan": 1, "share": 2, "comment": 0}})
+    mp_stats.save_snapshots({1: _ROWS}, {1: 12})
+    from pipeline import memory
+
+    row = memory._conn().execute(
+        "SELECT total_reads,like_cnt,share_cnt,total_friend_cnt FROM read_snapshots"
+    ).fetchone()
+    assert row["total_reads"] == 100      # 阅读更新了
+    assert row["like_cnt"] == 5           # 互动没被抹掉
+    assert row["share_cnt"] == 2
+    assert row["total_friend_cnt"] == 12
+
+
+def test_snapshot_upsert_keeps_friends_when_fetch_fails(tmp_path, monkeypatch):
+    """粉丝数这次拉失败（None）时，保留上次采到的值，不能覆盖成 NULL。"""
+    with _iso_db(tmp_path, monkeypatch) as _:
+        pass
+    mp_stats.save_snapshots({1: _ROWS}, {1: 148})
+    mp_stats.save_snapshots({1: _ROWS}, {})          # 这次没拉到粉丝数
+    from pipeline import memory
+
+    assert memory._conn().execute(
+        "SELECT total_friend_cnt FROM read_snapshots").fetchone()[0] == 148
+
+
+def test_snapshot_real_zero_overwrites_previous_value(tmp_path, monkeypatch):
+    """新采到真实的 0 必须能覆盖旧值 —— 0 不是 NULL，COALESCE 不能把它挡住。"""
+    with _iso_db(tmp_path, monkeypatch) as _:
+        pass
+    mp_stats.save_interactions(1, {(1, 1): {"like": 5, "zaikan": 3}})
+    mp_stats.save_snapshots({1: _ROWS}, {1: 12},
+                            interactions={1: {(1, 1): {"like": 0, "zaikan": 0}}})
+    from pipeline import memory
+
+    row = memory._conn().execute(
+        "SELECT like_cnt,zaikan_cnt FROM read_snapshots").fetchone()
+    assert row["like_cnt"] == 0 and row["zaikan_cnt"] == 0
+
+
+def test_interaction_report_dedupes_by_article(tmp_path, monkeypatch):
+    """同一篇每天落一行快照，报表必须只算一次（取最近一次采到互动的）。"""
+    c = _iso_db(tmp_path, monkeypatch)
+    for d, reads, likes in (("2026-11-21", 50, 2), ("2026-11-22", 80, 4),
+                            ("2026-11-23", 105, 5)):
+        c.execute(
+            "INSERT INTO read_snapshots(snap_date,account_id,msg_id,item_idx,title,"
+            "ref_date,total_reads,like_cnt,zaikan_cnt,share_cnt,comment_cnt) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (d, 1, 111, 1, "同一篇", "2026/11/20", reads, likes, 0, 1, 0))
+    c.commit()
+    rep = mp_stats.interaction_report(account_id=1, days=30)
+    assert len(rep) == 1
+    assert rep[0]["reads"] == 105 and rep[0]["like"] == 5   # 最新快照
+
+
+def test_interaction_report_skips_rows_without_reads(tmp_path, monkeypatch):
+    """只知道互动、不知道阅读的行算不出互动率，不能混进排行。"""
+    with _iso_db(tmp_path, monkeypatch) as _:
+        pass
+    mp_stats.save_interactions(1, {(9, 2): {"like": 3, "share": 1}},
+                               meta={(9, 2): {"title": "真实标题",
+                                              "ref_date": "2026/11/22"}})
+    assert mp_stats.interaction_report(account_id=1, days=30) == []
+    # 后续落阅读快照时，UPSERT 把阅读补上，报表就出来了
+    mp_stats.save_snapshots({1: [{"msg_id": 9, "item_idx": 2, "title": "真实标题",
+                                  "ref_date": "2026/11/22", "total": 50,
+                                  "channels": {7: 50}}]})
+    rep = mp_stats.interaction_report(account_id=1, days=30)
+    assert len(rep) == 1 and rep[0]["reads"] == 50 and rep[0]["rate"] == 0.08
+
+
+def test_save_interactions_fills_title_on_missing_row(tmp_path, monkeypatch):
+    """当天还没落阅读快照时，用 meta 补 title/ref_date，避免空标题幽灵行。"""
+    with _iso_db(tmp_path, monkeypatch) as _:
+        pass
+    mp_stats.save_interactions(1, {(9, 2): {"like": 3}},
+                               meta={(9, 2): {"title": "真实标题",
+                                              "ref_date": "2026/11/22"}})
+    from pipeline import memory
+
+    row = memory._conn().execute(
+        "SELECT title,ref_date,total_reads FROM read_snapshots").fetchone()
+    assert row["title"] == "真实标题" and row["ref_date"] == "2026/11/22"
+    assert row["total_reads"] is None    # 不知道阅读数就写 NULL，不写 0

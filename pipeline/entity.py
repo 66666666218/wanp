@@ -150,9 +150,17 @@ def memory_db_path() -> Path:
 
 
 def _rows(p: Path) -> list[tuple]:
-    """每篇取最新快照：(account_id, title, ref_date, total_reads, channels)。"""
-    sql = ("SELECT account_id, msg_id, item_idx, title, ref_date, total_reads, channels "
-           "FROM read_snapshots")
+    """每篇取最新快照：(account_id, title, ref_date, total_reads, channels)。
+
+    ★ 用 `snap_date` 判新旧，**不能用 `ref_date`**：
+      `ref_date` 是**文章发布日**，同一篇的每一行快照里它都一样（这就是它们的共同点），
+      拿它比较时 `>=` 恒成立 → **最后读到的旧行总能覆盖新行**。
+      实测：按 11-21/11-22/11-23 顺序写入没问题（碰巧读到的是最后一行），
+      但逆序写入（补历史、重跑导入）就会取到 10 阅读而不是 300。
+      直方图/搜一搜权重全靠这个数字，取错会让整个实体台账失真。
+    """
+    sql = ("SELECT account_id, msg_id, item_idx, title, ref_date, total_reads, channels, "
+           "snap_date FROM read_snapshots")
     try:
         c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
         try:
@@ -163,12 +171,12 @@ def _rows(p: Path) -> list[tuple]:
         _log(f"实体台账: 读 memory.db 失败 {e}")
         return []
     best: dict[tuple, tuple] = {}
-    for aid, mid, idx, title, ref_date, total, ch in rows:
+    for aid, mid, idx, title, ref_date, total, ch, snap_date in rows:
         k = (int(aid or 0), int(mid or 0), int(idx or 0))
         prev = best.get(k)
-        if prev is None or str(ref_date or "") >= str(prev[1] or ""):
-            best[k] = (title, ref_date, total, ch)
-    return [(k[0], *v) for k, v in best.items()]
+        if prev is None or str(snap_date or "") >= str(prev[4] or ""):
+            best[k] = (title, ref_date, total, ch, snap_date)
+    return [(k[0], *v[:4]) for k, v in best.items()]
 
 
 def build(path: Path | None = None) -> Ledger:
