@@ -28,6 +28,17 @@ ROOT = Path(__file__).resolve().parent.parent
 #: 数据/配置根目录。桌面版由 Electron 设为用户目录；CLI 默认就是项目根。
 HOME = Path(os.getenv("GZH_HOME", str(ROOT)))
 
+
+def is_installed_home(home: Path) -> bool:
+    """当前是否跑在桌面安装版的数据目录上。
+
+    安装版把 HOME 设成 `%APPDATA%/gzhzdfw-desktop`，仓库开发目录则等于 ROOT。
+    """
+    try:
+        return Path(home).resolve() != ROOT.resolve()
+    except OSError:
+        return True
+
 # redian 项目(数据源, 只读)
 REDIAN_ROOT = Path(os.getenv("REDIAN_ROOT", r"D:\code\redian"))
 REDIAN_DB = Path(os.getenv("REDIAN_DB", str(REDIAN_ROOT / "data" / "platform.db")))
