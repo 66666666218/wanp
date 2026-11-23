@@ -26,6 +26,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+# 注意：`subprocess` 是模块级导入的 —— `_check_interpreter_matches_venv()`
+# 直接引用它，测试靠 monkeypatch `build_app.subprocess.run` 注入版本号。
+
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 BUILD = ROOT / "build"
@@ -69,8 +72,6 @@ def _check_interpreter_matches_venv(venv_py: Path) -> None:
     （或者打包期直接炸）。而 Cython 产物的名字里就带着 ABI 标签，所以先比
     版本号，不一致就立刻停 —— 比事后拿到一个没有授权闸的 exe 好得多。
     """
-    import subprocess
-
     def _ver(exe: Path | str) -> str:
         return subprocess.run(
             [str(exe), "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],

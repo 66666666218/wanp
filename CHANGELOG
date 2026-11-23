@@ -1,3 +1,24 @@
+- [2026-11-23 14:04] TEST: 给打包工具链补 8 条回归测试（此前零覆盖）。
+  · 本轮三个坑的共同点是**出错时没有任何报错**，所以必须钉死：
+    ① `test_drop_stale_artifacts_removes_c_pyd_and_build_dirs` —— 旧 `.c`/`.pyd`
+       与 `build/temp.*`/`lib.*` 必须被清掉。这是"旧机器码进 exe、授权闸消失"
+       的唯一防线；mtime 判新旧在这里被 git checkout 骗过（见上一条）。
+    ② `test_say_never_raises_on_gbk_console` —— 用假 stdout 模拟 GBK 控制台，
+       写 `✓` 时抛 UnicodeEncodeError，断言 `_say()` 不抛。
+    ③ `test_interpreter_mismatch_is_rejected` / `..._passes` —— 版本不一致必须
+       开编前 SystemExit，且报错里要带两边版本号。
+    ④ `test_build_app_has_no_checkmark_print` —— 打包入口里不许再出现 `✓`
+       （这条路径才是真正跑得到的，`cythonize_build.main()` 反而不常跑）。
+    ⑤ `test_there_is_exactly_one_compile_modules` —— 用 AST 数函数名，
+       防重复定义再次出现（第二份会静默盖掉第一份）。
+    ⑥ `test_stash_and_restore_roundtrip` / `test_restore_is_idempotent` ——
+       打包期挪走的 .py 必须能原样还原；PyInstaller 失败时用户手上不能剩
+       一堆 `.py.cython-stash` 而源码"消失"。
+  · 全部用 tmp_path 假文件，不调 cl.exe，0.43s 跑完。
+  · 顺手把 `build_app.py` 里 `_check_interpreter_matches_venv` 的局部
+    `import subprocess` 去掉（改成依赖模块级导入，测试才能 monkeypatch 到）。
+  · 测试 706 → 714 passed。
+(Files: tests/test_cythonize_build.py, tools/build_app.py, CHANGELOG)
 - [2026-11-23 13:56] FIX: 打包链路口径统一 —— build_app 也走 _say + 解释器版本闸。
   · `tools/build_app.py:51` 还有一处 `print("  ✓", pyd)`：这条才是打包时**真正**走到的
     路径（cythonize_build 自己的 main() 反而不常跑），同样会在 GBK 控制台崩，
