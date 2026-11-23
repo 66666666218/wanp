@@ -1,3 +1,24 @@
+- [2026-11-23 15:11] CHORE: 发布 v1.1 到下载站（新 exe + 完整性白名单）。
+  · 产物 `dist/QQ频道运营台.exe` 38,881,462 B，sha256
+    `9602518cf86163d715340d7ccab088065b6bf88eb9491a93b3b89b836a4dd4a2`。
+  · 打包成 `.workbuddy/dist_stage/QQ频道运营台.zip`（36.8 MB，md5 `2eb1eb8d…`），
+    内含 exe + 使用说明（版本行更新为 1.1 / 2026-11-23）。
+  · 上传 `/opt/license_server/downloads/QQ频道运营台.zip`，旧包备份为
+    `...zip.20261123-150615.bak`。
+  · **完整性白名单同步追加**（`integrity/wanp.txt`）—— 这一步不做，新版本
+    首次取令牌就会 403「客户端文件校验失败」。旧行全部保留 ⇒ 老用户继续可用
+    （白名单里 `e8ac3835…` 正是被替换掉的 11-04 版本）。
+    顺序刻意是「先传包、后改白名单」：反过来的话中间那段下载到的仍是旧包，
+    装上会被判校验失败。
+  · 线上核验（不是只看上传成功）：
+    ① `GET https://wanp.tian1she.xyz/dl/wanp` 下载 38,620,235 B，md5 与本地一致；
+    ② 解压出的 exe sha256 = `9602518c…`，**与白名单放行的哈希相同**；
+    ③ 该 exe `--headless` 真启动：`/`、`app.js`（令牌已注入）、`/api/license`
+       （state=unactivated、product=wanp）全 200；使用说明版本行是 1.1；
+    ④ `/downloads` 与 `/product/wanp` 均亮出下载按钮、不再显示「整理中」。
+  · 工具留在 `.workbuddy/publish_release.py`（备份 → 上传 → 追白名单 → 核对，
+    支持 `--dry-run`），下次发版直接跑。
+(Files: .workbuddy/publish_release.py, .workbuddy/dist_stage/, CHANGELOG)
 - [2026-11-23 14:12] FIX: 打包入口又两处 GBK 崩（✅/⚠️），测试改成按 AST 全扫。
   · 真机跑 `tools/build_app.py` 时才暴露：**打包成功之后**在
     `print(f"\n✅ 已生成 {exe}")` 抛 UnicodeEncodeError ⇒ 退出码 1 ⇒
