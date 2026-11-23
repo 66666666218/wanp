@@ -47,8 +47,9 @@ def main() -> int:
 
     moved: list[tuple[Path, Path]] = []
     if not args.no_cython:
+        _check_interpreter_matches_venv(cythonize_build.VENV_PY)
         for pyd in cythonize_build.compile_modules():
-            print("  ✓", pyd, flush=True)
+            print("  OK", pyd, flush=True)
         moved = cythonize_build.stash_sources()
         if moved:
             print(f"[cython] 打包期挪走 {len(moved)} 个 .py 源码（打包后自动还原）", flush=True)
@@ -58,6 +59,30 @@ def main() -> int:
         if moved:
             cythonize_build.restore_sources(moved)
             print("[cython] .py 源码已还原", flush=True)
+
+
+def _check_interpreter_matches_venv(venv_py: Path) -> None:
+    """PyInstaller 用 `sys.executable`，Cython 却固定用 `.venv-clean` 的 Python。
+
+    ⚠️ 两者版本不一致时的失败方式很阴：cp313 的 .pyd 在 3.14 里**导不进来**，
+    PyInstaller 的静态分析只看到"模块不存在"⇒ 打出来的 exe 缺授权模块
+    （或者打包期直接炸）。而 Cython 产物的名字里就带着 ABI 标签，所以先比
+    版本号，不一致就立刻停 —— 比事后拿到一个没有授权闸的 exe 好得多。
+    """
+    import subprocess
+
+    def _ver(exe: Path | str) -> str:
+        return subprocess.run(
+            [str(exe), "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+            capture_output=True, text=True, timeout=60).stdout.strip()
+
+    want = _ver(venv_py)
+    have = _ver(sys.executable)
+    if want != have:
+        raise SystemExit(
+            f"解释器不匹配：当前 {sys.executable} 是 {have}，"
+            f"而 Cython 用 {venv_py} 是 {want}。\n"
+            f"请用构建 venv 跑打包：{venv_py} tools/build_app.py")
 
 
 def _run_pyinstaller(args: argparse.Namespace, moved: list[tuple[Path, Path]]) -> int:

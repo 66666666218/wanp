@@ -1,3 +1,13 @@
+- [2026-11-23 13:56] FIX: 打包链路口径统一 —— build_app 也走 _say + 解释器版本闸。
+  · `tools/build_app.py:51` 还有一处 `print("  ✓", pyd)`：这条才是打包时**真正**走到的
+    路径（cythonize_build 自己的 main() 反而不常跑），同样会在 GBK 控制台崩，
+    改成 `print("  OK", ...)`。
+  · 新增 `_check_interpreter_matches_venv()`：PyInstaller 用 `sys.executable`，
+    Cython 却固定用 `.venv-clean`。两者版本不一致时 cp313 的 pyd 在 3.14 里
+    导不进来，PyInstaller 静态分析只看到"模块不存在" ⇒ 打出来的 exe **缺授权模块**，
+    而打包过程不报错。现在开编前先比 `sys.version_info[:2]`，不一致直接停并提示
+    该用哪个解释器。（实测：系统 python 3.14 跑会被拦；`.venv-clean` 3.13 放行。）
+(Files: tools/build_app.py, CHANGELOG)
 - [2026-11-23 13:49] FIX: Cython 打包链路两处静默失效（旧机器码进 exe + GBK 崩退出码）。
   · ① **旧 pyd 混进发布包**（最严重）：`rollout.pyd` 一直是 11-02 的机器码，
     而 `rollout.py` 在 11-20 已加入"发帖执行许可"闸（`lm.action_token("publish")`）。
