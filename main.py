@@ -744,6 +744,20 @@ def cmd_cron(a: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"  ! 阅读数据导入跳过: {e}")
 
+    # 互动数据（点赞/在看/分享/留言）：只有详情页 SSR 才有，逐篇请求 + 频控，
+    # 所以放在阅读导入**之后**、只补最近几天、每号限篇数。
+    try:
+        from publishers import mp_stats
+        if getattr(settings, "mp_stats_interactions", True):
+            res = mp_stats.maybe_interactions(
+                days=getattr(settings, "mp_interactions_days", 3),
+                limit=getattr(settings, "mp_interactions_limit", 0))
+            if res:
+                print(f"  · 互动数据已补采: {res['saved']} 篇"
+                      f"（{res['accounts']} 个号）")
+    except Exception as e:  # noqa: BLE001
+        print(f"  ! 互动数据补采跳过: {e}")
+
     return scheduler.start(
         interval_min=a.interval or settings.auto_interval_min,
         once=a.once, days=a.days,

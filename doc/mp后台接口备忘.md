@@ -116,6 +116,17 @@ window.wx.cgiData = {
 - 微信改版兜底：字段解析不出来时用 `python main.py stats --probe` 存原始 HTML 再改解析器；
   历史数据有 `interaction_raw` 可离线回填。
 
+### 自动补采的调度口径（2026-11-23 接入 cron）
+
+- 入口：`mp_stats.maybe_interactions(days, limit, min_interval, max_age_h)`
+- cron 位置：`main.py` `cmd_auto`，**紧跟 `maybe_import` 之后**（先拿阅读列表，再按列表挑篇目拉互动）
+- 频率：距 `last_interactions` 不足 `max_age_h`（默认 20h）直接返回 `None`，一次请求都不打
+- 时间窗口：只看 `ref_date >= today - MP_INTERACTIONS_DAYS`（默认 3 天），
+  因为峰值在发布后第 2 天，全量拉必触发频控
+- 去重：`read_snapshots.like_cnt IS NOT NULL` 即"今天采过"，数据库本身就是状态，
+  不用额外文件（`MP_INTERACTIONS_LIMIT` 可再限每号篇数，0=不限）
+- 失败：单号失败只跳过该号；**一个号都没成功时不写 `last_interactions`**，下轮自动重试
+
 ## 错误码
 | 码 | 含义 | 处理 |
 |---|---|---|

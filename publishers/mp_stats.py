@@ -19,6 +19,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import date, timedelta
+from pathlib import Path
 
 from core.log import log as _log
 from publishers.mp_session import MP, MPAccount, _safe_json, fetch_root_token, session_from
@@ -338,20 +339,45 @@ def fetch_article_interactions(acct: MPAccount, rows: list[dict],
     return out
 
 
+def _state_path() -> Path:
+    """状态文件跟 **数据目录** 走，而不是代码目录。
+
+    ★ 2026-11-23 修正：旧实现用 `Path(__file__).parent.parent / "data"`，
+      开发时恰好等于数据目录，看起来没问题；但打包成 exe 后 `__file__`
+      指向 PyInstaller 的临时解压目录（每次启动都不同），状态文件写完就丢，
+      表现为 cron **每天都判定"该导入了"**，白白多发 40 次接口请求。
+      现在与 `pipeline.memory.memory_path()` 同口径：取 `settings.db_path` 的父目录。
+    """
+    from config.settings import settings
+
+    return Path(settings.db_path).parent / "mp_stats_state.json"
+
+
+def _read_state() -> dict:
+    try:
+        data = json.loads(_state_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - 没有状态文件就是"从没跑过"
+        return {}
+
+
+def _write_state(**fields) -> None:
+    """合并写入状态（不覆盖其它键，阅读导入和互动采集各用各的键）。"""
+    st = _read_state()
+    st.update(fields)
+    try:
+        p = _state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def mark_imported(articles: int = 0, matched: int = 0,
                   history: int = 0, written: int = 0) -> None:
     """记录"今天已导入"，避免 cron 同一天重复拉 40 次接口。"""
-    from pathlib import Path
-
-    state = Path(__file__).resolve().parent.parent / "data" / "mp_stats_state.json"
-    try:
-        state.parent.mkdir(parents=True, exist_ok=True)
-        state.write_text(json.dumps({"last_import": time.time(),
-                                     "articles": articles, "matched": matched,
-                                     "history": history, "written": written},
-                                    ensure_ascii=False), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        pass
+    _write_state(last_import=time.time(), articles=articles, matched=matched,
+                 history=history, written=written)
 
 
 def import_stats(days: int = 30) -> dict:
@@ -417,12 +443,8 @@ def import_stats(days: int = 30) -> dict:
 
 def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:
     """cron 每天调一次：距上次导入超过 max_age_h 才跑。"""
-    import json
-    from pathlib import Path
-
-    state = Path(__file__).resolve().parent.parent / "data" / "mp_stats_state.json"
     try:
-        last = float(json.loads(state.read_text(encoding="utf-8")).get("last_import") or 0)
+        last = float(_read_state().get("last_import") or 0)
     except Exception:  # noqa: BLE001
         last = 0.0
     if time.time() - last < max_age_h * 3600:
@@ -554,6 +576,87 @@ def interaction_report(account_id: int = 0, days: int = 30) -> list[dict]:
                     "interactions": inter,
                     "rate": round(inter / reads, 4) if reads else None})
     return out
+
+
+def _interaction_done_today(account_id: int) -> set[tuple[int, int]]:
+    """今天已经采到互动数的篇目，用于增量去重。
+
+    `like_cnt IS NOT NULL` 就是"采过了"的证据（缺失写 NULL 不写 0），
+    所以去重直接查库，不依赖进程内状态 —— 手动跑过 `stats --interactions`
+    之后 cron 也不会重复请求同一篇。
+    """
+    from pipeline import memory
+
+    try:
+        with memory._conn() as c:
+            rows = list(c.execute(
+                "SELECT msg_id,item_idx FROM read_snapshots "
+                "WHERE snap_date=? AND account_id=? AND like_cnt IS NOT NULL",
+                (date.today().isoformat(), int(account_id))))
+        return {(int(r["msg_id"]), int(r["item_idx"])) for r in rows}
+    except Exception:  # noqa: BLE001 - 查不到就当没采过
+        return set()
+
+
+def maybe_interactions(days: int = 3, limit: int = 0,
+                       min_interval: float = 2.0,
+                       max_age_h: float = 20.0) -> dict | None:
+    """cron 每天调一次：补拉最近 N 天新发布文章的互动数。
+
+    ★ 为什么只补 N 天而不是全量：
+      详情页是 SSR（约 125KB/篇）+ 微信频控，全量拉会把号打成 `200013`。
+      而实测阅读峰值普遍出现在**发布后第 2 天**（推荐池爆发），
+      盯住最近 N 天（默认 3，覆盖 Day0~Day2 的爬坡期）就够。
+
+    ★ 为什么可以直接跳过已采的：
+      `read_snapshots.like_cnt IS NOT NULL` 表明这篇今天已经采过，
+      跨进程、跨命令都成立，不用额外的状态文件。
+
+    返回 None 表示「距上次不到 max_age_h，今天不跑」；否则返回
+    `{accounts, fetched, saved}`。一个号都没成功时**不写状态**，下轮自动重试。
+    """
+    st = _read_state()
+    try:
+        last = float(st.get("last_interactions") or 0)
+    except Exception:  # noqa: BLE001
+        last = 0.0
+    if time.time() - last < max_age_h * 3600:
+        return None
+
+    from publishers import mp_store
+
+    days = max(1, days)
+    cutoff = (date.today() - timedelta(days=days)).isoformat()
+    stat = {"accounts": 0, "fetched": 0, "saved": 0}
+    for acct in mp_store.list_enabled():
+        try:
+            rows = fetch_article_stats(acct, days=days)
+        except Exception as e:  # noqa: BLE001 - 单个号失败不拖垮其它号
+            _log(f"  ! 号{acct.id} 阅读列表拉取失败: {e}")
+            continue
+        stat["accounts"] += 1
+        done = _interaction_done_today(acct.id)
+        todo = []
+        for r in rows:
+            if not r.get("msg_id"):
+                continue
+            key = (int(r["msg_id"]), int(r.get("item_idx") or 1))
+            if key in done:
+                continue
+            if (r.get("ref_date") or "").replace("/", "-") < cutoff:
+                continue
+            todo.append(r)
+        if not todo:
+            continue
+        items = fetch_article_interactions(
+            acct, todo, limit=limit, min_interval=min_interval)
+        stat["fetched"] += len(items)
+        stat["saved"] += save_interactions(acct.id, items)
+    if not stat["accounts"]:
+        return stat
+    _write_state(last_interactions=time.time(),
+                 interaction_fetched=int(stat["fetched"]))
+    return stat
 
 
 def trend(days: int = 14) -> dict:

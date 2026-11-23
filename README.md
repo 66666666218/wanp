@@ -491,6 +491,11 @@ python main.py stats --interactions      # 互动数据（赞/在看/分享/留�
 python main.py memory --import-outcomes data/read_stats.csv   # 手工导入
 ```
 
+- 互动数据（赞/在看/分享/留言）**cron 每天自动补采**：跟着阅读导入之后跑，
+  只拉最近 3 天新发布、且当天还没采过的篇目（`MP_STATS_INTERACTIONS=1` 开关；
+  `MP_INTERACTIONS_DAYS` 调窗口，`MP_INTERACTIONS_LIMIT` 限每号篇数）。
+  之所以只跟 3 天：详情页是 SSR（约 125KB/篇）且受微信频控，全量拉会触发 `200013`。
+
 - 同行数据是**代理信号**；本号有发布阅读数后，`own_` 特征按置信度混入，
   并学习 `topic`（资源名）、`res_key`（同一网盘资源）、`acct_*`（账号×题材）。
 - 小样本不生效，分数带置信度；不会覆盖硬拦截，只影响同分选择与写作提示。

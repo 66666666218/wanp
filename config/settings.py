@@ -229,6 +229,15 @@ class Settings:
         default_factory=lambda: _get("MP_STATS_IMPORT", "1") == "1")
     mp_stats_days: int = field(
         default_factory=lambda: int(_get("MP_STATS_DAYS", "30")))
+    # 互动数据（点赞/在看/分享/留言）只有单篇详情页 SSR 才有，逐篇请求且受频控，
+    # 所以默认只跟最近 3 天新发布的篇目（覆盖峰值出现在发布后第 2 天）。
+    mp_stats_interactions: bool = field(
+        default_factory=lambda: _get("MP_STATS_INTERACTIONS", "1") == "1")
+    mp_interactions_days: int = field(
+        default_factory=lambda: max(1, min(30, int(_get("MP_INTERACTIONS_DAYS", "3")))))
+    # 每号每天最多补几篇，0=不限（只受 days 窗口约束）
+    mp_interactions_limit: int = field(
+        default_factory=lambda: max(0, min(50, int(_get("MP_INTERACTIONS_LIMIT", "0")))))
     # 进程内自动续期（桌面安装版由 Electron 设环境变量=1；.env 也可开）
     auto_renew: bool = field(
         default_factory=lambda: _get("GZH_AUTO_RENEW", "0").strip().lower()

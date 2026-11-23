@@ -207,3 +207,104 @@ def test_fetch_article_interactions_respects_limit(monkeypatch):
     out = mp_stats.fetch_article_interactions(
         MPAccount(token="t", bizuin="1"), rows, limit=2, min_interval=0)
     assert len(out) == 2 and len(sess.urls) == 2
+
+
+# ---------------------------------------------------------------------------
+# 状态文件路径 & 互动增量补采
+# ---------------------------------------------------------------------------
+def test_state_path_follows_data_dir(monkeypatch, tmp_path):
+    """状态文件必须放数据目录：打包 exe 后 __file__ 在临时解压目录，写完就丢。"""
+    from config import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod.settings, "db_path",
+                        str(tmp_path / "gzhzdfw.db"), raising=False)
+    assert mp_stats._state_path() == tmp_path / "mp_stats_state.json"
+
+
+def test_write_state_merges_keys(monkeypatch, tmp_path):
+    """阅读导入和互动采集各用各的键，写一个不能把另一个抹掉。"""
+    from config import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod.settings, "db_path",
+                        str(tmp_path / "gzhzdfw.db"), raising=False)
+    mp_stats._write_state(last_import=111.0, articles=7)
+    mp_stats._write_state(last_interactions=222.0, interaction_fetched=3)
+    st = mp_stats._read_state()
+    assert st["last_import"] == 111.0 and st["articles"] == 7
+    assert st["last_interactions"] == 222.0 and st["interaction_fetched"] == 3
+
+
+class _Acct:
+    def __init__(self, aid):
+        self.id = aid
+        self.label = f"号{aid}"
+        self.token = "t"
+        self.bizuin = "1"
+
+
+def _patch_interactions_env(monkeypatch, tmp_path, *, rows_by_acct,
+                            done_keys, accts):
+    """把 maybe_interactions 的外部依赖全部替身化，并隔离状态/数据库。"""
+    from config import settings as settings_mod
+    from publishers import mp_store
+
+    monkeypatch.setattr(settings_mod.settings, "db_path",
+                        str(tmp_path / "gzhzdfw.db"), raising=False)
+    monkeypatch.setattr(mp_store, "list_enabled", lambda: accts)
+    monkeypatch.setattr(mp_stats, "fetch_article_stats",
+                        lambda acct, days=30, **kw: list(rows_by_acct.get(acct.id, [])))
+    monkeypatch.setattr(mp_stats, "_interaction_done_today",
+                        lambda aid: set(done_keys.get(int(aid), ())))
+    sent = []
+
+    def fake_fetch(acct, rows, limit=0, min_interval=2.0, probe_path=""):
+        sent.append((acct.id, [int(r["msg_id"]) for r in rows]))
+        return {(int(r["msg_id"]), int(r.get("item_idx") or 1)): {"like": 1}
+                for r in rows if r.get("msg_id")}
+
+    monkeypatch.setattr(mp_stats, "fetch_article_interactions", fake_fetch)
+    saved = []
+    monkeypatch.setattr(mp_stats, "save_interactions",
+                        lambda aid, items: saved.append((aid, len(items))) or len(items))
+    return sent, saved
+
+
+def test_maybe_interactions_skips_done_and_old(monkeypatch, tmp_path):
+    """已采过的篇目、超出天数窗口的旧文都要跳过，不能白打接口。"""
+    today_rows = [{"msg_id": 1, "item_idx": 1, "title": "今天", "ref_date": "2026/11/23"},
+                  {"msg_id": 2, "item_idx": 1, "title": "采过", "ref_date": "2026/11/23"},
+                  {"msg_id": 3, "item_idx": 1, "title": "很旧", "ref_date": "2026/01/01"}]
+    sent, saved = _patch_interactions_env(
+        monkeypatch, tmp_path, rows_by_acct={1: today_rows},
+        done_keys={1: {(2, 1)}}, accts=[_Acct(1)])
+    res = mp_stats.maybe_interactions(days=3, min_interval=0)
+    assert sent == [(1, [1])]          # 只拉没采过且在窗口内的
+    assert saved == [(1, 1)]
+    assert res["accounts"] == 1 and res["saved"] == 1
+    assert mp_stats._read_state().get("last_interactions")
+
+
+def test_maybe_interactions_respects_max_age(monkeypatch, tmp_path):
+    """距上次不到 max_age_h 就直接返回 None，一次接口都不打。"""
+    from config import settings as settings_mod
+
+    monkeypatch.setattr(settings_mod.settings, "db_path",
+                        str(tmp_path / "gzhzdfw.db"), raising=False)
+    mp_stats._write_state(last_interactions=mp_stats.time.time())
+    sent, _saved = _patch_interactions_env(
+        monkeypatch, tmp_path, rows_by_acct={1: []}, done_keys={}, accts=[_Acct(1)])
+    assert mp_stats.maybe_interactions(days=3, max_age_h=20) is None
+    assert sent == []
+
+
+def test_maybe_interactions_no_state_when_all_fail(monkeypatch, tmp_path):
+    """一个号都没拉到（全失败）时不写状态，下轮 cron 会自动重试。"""
+    def boom(acct, days=30, **kw):
+        raise RuntimeError("freq control")
+
+    sent, _saved = _patch_interactions_env(
+        monkeypatch, tmp_path, rows_by_acct={1: []}, done_keys={}, accts=[_Acct(1)])
+    monkeypatch.setattr(mp_stats, "fetch_article_stats", boom)
+    res = mp_stats.maybe_interactions(days=3, min_interval=0)
+    assert res == {"accounts": 0, "fetched": 0, "saved": 0}
+    assert not mp_stats._read_state().get("last_interactions")
