@@ -1,3 +1,25 @@
+- [2026-11-23 13:49] FIX: Cython 打包链路两处静默失效（旧机器码进 exe + GBK 崩退出码）。
+  · ① **旧 pyd 混进发布包**（最严重）：`rollout.pyd` 一直是 11-02 的机器码，
+    而 `rollout.py` 在 11-20 已加入"发帖执行许可"闸（`lm.action_token("publish")`）。
+    根因是 `git checkout` 把 `.py` 的 mtime 还原成提交时刻（11-02 18:27），比当时
+    构建出的 pyd（18:36）更旧 ⇒ setuptools 判"无需重编"直接沿用旧 .obj。
+    后果是**静默**的：编译不报错、文件也在，但 exe 里的 rollout 根本没有授权闸。
+    对策 `_drop_stale_artifacts()`：编译前清掉目标模块的 `.c` / `*.pyd` 与
+    `build/temp.*`、`build/lib.*`，强制全量重编（三个模块约 1~3 分钟）。
+    实测验证：新 pyd 载入后 `rollout()` 在 `dry_run=False` 且 app 带 license 时
+    确实调用 `action_token("publish")`，返回 (False, ...) 时本轮 0 投放。
+  · ② GBK 控制台崩在"编译成功之后"：`print("  ✓", pyd)` 抛
+    `UnicodeEncodeError: 'gbk' codec can't encode '\u2713'` ⇒ 退出码非 0 ⇒
+    build_app.py 判定失败（而产物其实都在）。新增 `_say()`：print 套 try/except，
+    失败降级为 ASCII。四处打印统一走它，`✓` 换成 `OK`。
+  · ③ 顺手删掉 `compile_modules()` 的重复定义（第 87 行那半截被第 105 行覆盖，
+    改错一个毫无反应）。
+  · 验证：`tools/cythonize_build.py` 真实退出码 0，三个 pyd 全部 11-23 重建；
+    3.14 全量 706 passed；3.13（`.venv-build`，pyd 优先路径）全量 699 passed / 7 skipped
+    （含 test_license / test_webui / test_daily 139 passed）。.venv-build 补装 Pillow
+    后原先 2 条 PIL 缺件失败也消失。
+  · ⚠️ 发版仍需把新 exe 的 sha256 追加进服务器 `/opt/license_server/integrity/wanp.txt`。
+(Files: tools/cythonize_build.py, CHANGELOG)
 - [2026-11-20 18:10] REFACTOR: 前端拆分 + Publisher 授权属性显式化（P3 收尾）。
   · `webui/static/index.html` 1326 → 291 行：CSS 拆到 `app.css`（161 行）、
     JS 拆到 `app.js`（878 行），HTML 只留结构。原来改一行样式要在千行文件里翻。

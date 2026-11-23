@@ -84,13 +84,6 @@ def check_env() -> tuple[bool, str]:
     return True, str(vcvars)
 
 
-def compile_modules() -> list[str]:
-    """编译三个模块，返回生成的 .pyd 路径。"""
-    ok, info = check_env()
-    if not ok:
-        raise SystemExit(f"环境不满足：{info}")
-    vcvars = Path(info)
-
 def find_winsdk() -> Path | None:
     """定位 Windows SDK（装在 C 盘共享位置，不跟随 VS 安装目录）。"""
     inc = Path("C:/Program Files (x86)/Windows Kits/10/Include")
@@ -102,12 +95,39 @@ def find_winsdk() -> Path | None:
     return max(vers, key=lambda v: [int(x) for x in v.name.split(".")])
 
 
+def _drop_stale_artifacts() -> None:
+    """编译前清掉旧的 .c / .pyd，**强制全量重编**。
+
+    ⚠️ 2026-11-23 实测踩到：`git checkout` 会把 `.py` 的 mtime 还原成
+    提交时的旧时间，而旧的 `.pyd` 是那次构建生成的、mtime 反而更新 ——
+    setuptools 比 mtime 判"无需重编"，直接沿用了 **11-02 的机器码**。
+    后果不是编译报错，而是**静默用旧逻辑打包**：rollout 里 11-20 加入的
+    发帖许可闸（`lm.action_token("publish")`）根本不在 exe 里，
+    等于防破解的闸被"增量编译"绕过去了。
+
+    源码只有三个模块、全量重编约 1~3 分钟，这点时间不值得赌。
+    """
+    for rel in MODULES.values():
+        base = ROOT / rel
+        for p in base.parent.glob(f"{base.stem}.c"):
+            p.unlink(missing_ok=True)
+        for p in base.parent.glob(f"{base.stem}.*.pyd"):
+            p.unlink(missing_ok=True)
+    # build 中间产物也要清，否则 setuptools 会从 temp 里捞回旧 .obj
+    for d in (ROOT / "build").glob("temp.*"):
+        shutil.rmtree(d, ignore_errors=True)
+    for d in (ROOT / "build").glob("lib.*"):
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def compile_modules() -> list[str]:
     """编译三个模块，返回生成的 .pyd 路径。"""
     ok, info = check_env()
     if not ok:
         raise SystemExit(f"环境不满足：{info}")
     vcvars = Path(info)
+
+    _drop_stale_artifacts()
 
     setup_py = ROOT / "_cython_setup.py"
     # cythonize() 不认点号模块名，必须给 Extension(全名, [.py 路径])
@@ -158,7 +178,7 @@ setup(
             f'set "PATH=%PATH%;%SDK%\\bin\\%SDKVER%\\x64;"',
         ]
     else:
-        print("⚠️ 未找到 Windows SDK，只靠 vcvars 自带的路径（可能缺 io.h）")
+        _say("WARN 未找到 Windows SDK，只靠 vcvars 自带的路径（可能缺 io.h）")
     lines += [
         f'cd /d "{ROOT}"',
         f'"{VENV_PY}" _cython_setup.py build_ext --inplace',
@@ -166,7 +186,7 @@ setup(
     # .bat 必须纯 ASCII（中文路径被 cmd 按 GBK 读会乱码）
     bat.write_bytes("\r\n".join(lines).encode("ascii"))
 
-    print(f"[cython] 编译 {len(MODULES)} 个模块（首次约 1~3 分钟）…")
+    _say(f"[cython] 编译 {len(MODULES)} 个模块（首次约 1~3 分钟）…")
     r = subprocess.run([str(bat)], capture_output=True, shell=False)
     out = (r.stdout or b"").decode("utf-8", errors="replace")
     err = (r.stderr or b"").decode("utf-8", errors="replace")
@@ -210,6 +230,23 @@ def restore_sources(moved: list[tuple[Path, Path]]) -> None:
             stash.rename(py)
 
 
+def _say(msg: str) -> None:
+    """往控制台打一行，**绝不因编码崩**。
+
+    ⚠️ 2026-11-23 实测：本机控制台是 GBK，`print("  ✓", pyd)` 抛
+    `UnicodeEncodeError: 'gbk' codec can't encode character '\\u2713'` ——
+    而且是在**编译已经成功之后**抛的，于是看起来像"编译失败"，实际产物
+    都在。真正的损失是退出码非 0：build_app.py 会据此判定失败。
+    """
+    try:
+        print(msg, flush=True)
+    except Exception:  # noqa: BLE001
+        try:
+            print(msg.encode("ascii", "replace").decode("ascii"), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只检查环境")
@@ -217,12 +254,12 @@ def main() -> int:
 
     ok, info = check_env()
     if args.check:
-        print("环境 OK：" + ("vcvars=" + info if ok else info))
+        _say("环境 OK：" + ("vcvars=" + info if ok else info))
         return 0 if ok else 1
     if not ok:
         raise SystemExit(f"环境不满足：{info}")
     for pyd in compile_modules():
-        print("  ✓", pyd)
+        _say(f"  OK {pyd}")
     return 0
 
 
