@@ -69,6 +69,22 @@ def resource_key(url: str) -> str:
 
     同一资源会被多个号用不同标题反复发, 标题归一不可靠(实测标点/数字差异很多);
     但盘链的 share id 是唯一且稳定的 —— 实测同一个 share id 最多被 31 篇文章引用。
+
+    ★ 这不是**稳定**的资源身份, 而且失真有两个方向, 都已在 2026-11-23 实测量化:
+
+      1. **碎片化(1 资源 N 个 id)**: 同一份货被不同对标号各自转存, 生成各自的
+         share id。「麦穗与羊」在对标侧散成 24 个 id、「高性价比人生指南」69 个。
+         原本担心的后果(冷却失效 + 「每资源每天最多几个号」被绕过)经实测**不成立**:
+         该上限 11-15 上线后, 11-19 起逐日严格 <=8 个号、11-21 起降到 1-2 个号,
+         按族合并(union-find)后近 24h 资源数只从 87 降到 81、14 天从 99 降到 93,
+         收益 <1%。所以**不做**族合并, 见 doc/资源身份失真与爆款豁免-2026-11-23.md。
+
+      2. **过聚合(1 个 id N 个题材)**: 对标号会把当天多篇互不相关的文章塞进**同一个**
+         网盘链接。实测 `045ea3668d67` 一个 id 下挂着黄仁勋 / 韦东奕 / 丁薛祥 /
+         考研准考证 / 「最难考的双非top5」等 9 个题材。这个方向的危害是确凿的:
+         按 share id 取最高阅读会把热门那篇的阅读数借给所有题材 → `peer_read`
+         虚高 → 误获爆款豁免 → 14 天冷却整体作废(近 14 天实测 15 条)。
+         已在 `read_maps()` 里剔除聚合盘链, 见那里与 `_AGG_MIN_TITLES`。
     """
     u = (url or "").strip().lower()
     m = _SHARE_RE.search(u)
@@ -79,6 +95,12 @@ _RES_CACHE: dict[str, tuple[float, dict[str, str], dict[str, int]]] = {}
 
 
 _READ_CACHE: dict[str, tuple[float, dict[str, int], dict[str, int]]] = {}
+
+#: 同一个 share id 挂了多少个**不同归一标题**就算"聚合盘链"。
+#: 见 `read_maps` 的说明: 对标号会把当天多篇互不相关的文章塞进同一个网盘链接,
+#: 这时该 id 的阅读数不能当成任一具体题材的旁证。实测阈值 3 时 9 个高阅读
+#: 聚合链全部被剔除, 而真·同资源多标题(最多 2 个标题)零误伤。
+_AGG_MIN_TITLES = 3
 
 #: 本模块 4 份进程内缓存（资源/阅读/封面/转发/同行）共用一把锁：
 #: 后台投放线程与请求线程都会并发重建，它们都只做字典读写、不持锁做 IO。
@@ -91,6 +113,20 @@ def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str,
     为什么需要: 候选自己的 `read_num` 经常是 0(采集时机/采样缺失), 但同一个
     资源/标题在别的号上可能已经跑出 1863 阅读 —— 这是"这个题材能跑"的直接证据。
     以前 `_f_bench` 只读候选自己的 read_num, 这种证据完全没被用上。
+
+    ★ 同资源口径**必须剔除聚合盘链**(2026-11-23 归因)。
+      对标号常常把当天所有文章塞进**同一个网盘链接**里, 于是这个 share id 下面
+      挂着十几个互不相关的题材。实测 `045ea3668d67` 同时挂着黄仁勋、
+      「最难考的双非top5」、韦东奕、丁薛祥……, 而其中黄仁勋那篇阅读 1951 ——
+      只要按 share id 取 max, 后面每一篇引用该链接的稿都会拿到 1951 的旁证,
+      从而满足 `BURST_READ` 拿到爆款豁免, 14 天同资源冷却被整体作废。
+      实测近 14 天有 15 条稿是**仅凭**这种聚合链够到爆款门槛的, 同标题自己
+      一篇都没跑起来。
+
+      判据: 同一个 share id 在 `wechat_articles.pan_urls` 里挂了
+      >= `_AGG_MIN_TITLES` 个**不同归一标题**就算聚合。实测按 >=3 剔除,
+      9 个高阅读聚合链全部落网、17 个真·同资源多标题链零误伤
+      (其中阅读 1863 的「刺绣打字机」有两个标题, 属于正常的多标题重复发)。
     """
     import time as _t
 
@@ -101,6 +137,7 @@ def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str,
 
     by_title: dict[str, int] = {}
     by_res: dict[str, int] = {}
+    res_titles: dict[str, set[str]] = {}
     cut = local_cutoff(days)
     try:
         with connect_redian() as c:
@@ -117,9 +154,23 @@ def read_maps(days: int = 90, ttl: int = 300) -> tuple[dict[str, int], dict[str,
                     rk = resource_key(parts[0])
                     if rk:
                         by_res[rk] = max(by_res.get(rk, 0), r)
-    except sqlite3.Error as e:
+                        if nt:
+                            res_titles.setdefault(rk, set()).add(nt)
+    except (sqlite3.Error, OSError) as e:
+        # ★ 必须连 OSError 一起兜住: `connect_redian` 在库文件不存在时抛的是
+        #   FileNotFoundError(OSError 子类), 不是 sqlite3.Error。只捕获后者会让
+        #   "redian 被挪走"这种情况把异常一路弹到决策主流程。旁证缺失是**可接受**的
+        #   (退化成没有 peer_read), 不能让整轮决策失败。
         _log(f"读同题/同资源阅读数失败: {e}")
         return {}, {}
+
+    # 聚合盘链: 一篇链接横跨多个题材, 它的阅读数不能借给任何一个具体题材。
+    agg = [k for k, ts in res_titles.items() if len(ts) >= _AGG_MIN_TITLES]
+    if agg:
+        for k in agg:
+            by_res.pop(k, None)
+        _log(f"  · 同资源旁证剔除 {len(agg)} 个聚合盘链"
+             f"(一个链接挂 >={_AGG_MIN_TITLES} 个不同标题)")
 
     with _lock:
         _READ_CACHE["m"] = (_t.time(), by_title, by_res)
