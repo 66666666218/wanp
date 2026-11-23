@@ -57,6 +57,15 @@ $exePath = Join-Path $out "gzhzdfw-server.exe"
 $sha = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLower()
 $ver = python -c "import json,sys;print(json.load(open(sys.argv[1],encoding='utf-8'))['version'])" (Join-Path $root "desktop\package.json")
 if ($LASTEXITCODE -ne 0 -or -not $ver) { throw "读取 desktop/package.json 版本号失败" }
+# ★ 三处版本号必须同步: desktop/package.json(安装包) / core/version.py(/api/health 与
+#   云端上报) / frontend/package.json(前端显示)。2.1.8 与 2.2.0 都栽过: 只改
+#   desktop/package.json, 打出来的 exe 仍上报旧版本, 界面显示与实际包版本对不上。
+$verPy = python -c "import sys;sys.path.insert(0,sys.argv[1]);from core.version import VERSION;print(VERSION)" $root
+$verFe = python -c "import json,sys;print(json.load(open(sys.argv[1],encoding='utf-8'))['version'])" (Join-Path $root "frontend\package.json")
+if ($ver.Trim() -ne $verPy.Trim() -or $ver.Trim() -ne $verFe.Trim()) {
+  throw "版本号不一致: desktop/package.json=$($ver.Trim()) core/version.py=$($verPy.Trim()) frontend/package.json=$($verFe.Trim()) —— 三处必须相同"
+}
+Write-Host "  版本号三处一致: $($ver.Trim())"
 $json = @{ server_sha256 = $sha; version = $ver.Trim(); built_at = (Get-Date).ToString("s") } |
   ConvertTo-Json
 $integrityPath = Join-Path $PSScriptRoot "build\integrity.json"
