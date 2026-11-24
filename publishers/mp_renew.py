@@ -991,6 +991,13 @@ def renew_stats(days: int = 14, account_id: int | None = None) -> dict:
     返回：
       {days, total, ok, deaths, lifetimes_h, accounts: {id: {...}}}
     `lifetimes_h` 是真实观测到的“登录 → 会话死掉”小时数，用来修正 4 天假设。
+
+    ★ **`backoff` 行不算一次尝试**（2026-11-24 修）：退避期间 `_log_attempt`
+      仍会写一行留痕，但它**根本没发请求**，`permit/write_ok/age_h` 全是默认
+      False/None。把它算进 `attempts`/`consecutive_fail` 会让"连续失败"虚高，
+      更糟的是 UI 拿 `last` 渲染 `permit=0 / 写不可用` —— 用户看到"无法续期"
+      的假故障，实际只是还没到重试时间。`last` 保持最新一行用于展示原因，
+      另给 `last_probe`（最近一次真正打到服务端的行）供 UI 读探测结果。
     """
     from core import db
 
@@ -1003,14 +1010,20 @@ def renew_stats(days: int = 14, account_id: int | None = None) -> dict:
             "account_id": aid, "label": r["account_label"] or f"#{aid}",
             "attempts": 0, "ok": 0, "switched": 0, "qr_attempts": 0,
             "qr_ok": 0, "deaths": 0, "consecutive_fail": 0,
-            "lifetimes_h": [], "last": None,
+            "lifetimes_h": [], "last": None, "last_probe": None,
         })
-        a["attempts"] += 1
-        if r["ok"]:
-            a["ok"] += 1
-            a["consecutive_fail"] = 0
-        else:
-            a["consecutive_fail"] += 1
+        # 老库/老测试可能没有 reason 列，取值必须容错（缺列 = 不是退避）
+        try:
+            is_backoff = str(r["reason"] or "") == "backoff"
+        except (KeyError, IndexError):
+            is_backoff = False
+        if not is_backoff:
+            a["attempts"] += 1
+            if r["ok"]:
+                a["ok"] += 1
+                a["consecutive_fail"] = 0
+            else:
+                a["consecutive_fail"] += 1
         if r["switched"]:
             a["switched"] += 1
         if r["action"] == "qr":
@@ -1026,16 +1039,23 @@ def renew_stats(days: int = 14, account_id: int | None = None) -> dict:
                     a["lifetimes_h"].append(life)
                     lifetimes.append(life)
         a["last"] = r
-    return {"days": int(days), "total": len(rows),
-            "ok": sum(1 for r in rows if r["ok"]),
+        if not is_backoff:
+            a["last_probe"] = r
+    return {"days": int(days),
+            "total": sum(a["attempts"] for a in accounts.values()),
+            "ok": sum(a["ok"] for a in accounts.values()),
             "deaths": sum(1 for r in rows
                           if int(r["ret"] or 0) in db.DEAD_RETS),
             "lifetimes_h": lifetimes, "accounts": accounts}
 
 
 def next_action(stat: dict) -> str:
-    """根据最近一条流水给出一句话建议（报告/告警共用）。"""
-    last = stat.get("last")
+    """根据最近一条流水给出一句话建议（报告/告警共用）。
+
+    优先看 `last`：它可能是退避行，那种情况下"等下次重试"才是准确建议。
+    没有 `last` 才看 `last_probe`；两者都没有就是真的没跑过。
+    """
+    last = stat.get("last") or stat.get("last_probe")
     if last is None:
         return "暂无流水，先跑一次 mpkeepalive"
     try:
@@ -1058,6 +1078,15 @@ def next_action(stat: dict) -> str:
     if reason == "home_sync_failed":
         return "switch 成功但 home 同步失败：检查网络/代理，下轮会自动重试"
     if reason == "backoff":
+        # 退避行不代表探测结果，要把上一次真实结果一并说出来，否则会被读成"没事"
+        probe = stat.get("last_probe")
+        if probe is not None:
+            try:
+                p = str(probe["reason"] or "ok")
+                t = str(probe["note"] or "")[:60]
+            except Exception:  # noqa: BLE001
+                p, t = "?", ""
+            return f"退避中（上次真实结果：{p}）：{t}；到点自动重试"
         return "退避中：等待下次自动重试（终端原因需人工处理）"
     if reason in ("switch_failed", "network", "token"):
         return "续期请求失败：检查网络/代理，下轮会自动重试"

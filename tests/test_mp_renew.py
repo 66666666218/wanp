@@ -401,6 +401,48 @@ def test_renew_stats_and_next_action(monkeypatch, acct):
     assert "失效" in mp_renew.next_action(st)
 
 
+def test_backoff_rows_not_counted_as_failed_probe(monkeypatch):
+    """退避行不是一次真实尝试，不能让"连续失败"和 UI 的探测状态失真。
+
+    2026-11-24 实测：13 个号全部显示 `permit=0 / 写不可用`，实际只是
+    网络失败后的退避中（`_log_attempt` 照样留痕，但没发任何请求，
+    `permit/write_ok` 全是默认 False）。
+    """
+    now = time.time()
+    rows = [
+        # 真实探测失败
+        {"account_id": 1, "account_label": "号T", "action": "renew", "ok": 0,
+         "permit": 0, "write_ok": 0, "reason": "network", "ret": -1,
+         "note": "ProxyError 127.0.0.1:22787 拒绝连接",
+         "last_login_ts": 0, "age_h": None, "days_left": None,
+         "switched": 0, "created_at": now - 600},
+        # 之后每小时写一条退避行（没发请求）
+        {"account_id": 1, "account_label": "号T", "action": "renew", "ok": 0,
+         "permit": 0, "write_ok": 0, "reason": "backoff", "ret": 0,
+         "note": "退避中：下次自动重试不早于 11-24 10:00",
+         "last_login_ts": 0, "age_h": None, "days_left": None,
+         "switched": 0, "created_at": now - 300},
+        {"account_id": 1, "account_label": "号T", "action": "renew", "ok": 0,
+         "permit": 0, "write_ok": 0, "reason": "backoff", "ret": 0,
+         "note": "退避中", "last_login_ts": 0, "age_h": None,
+         "days_left": None, "switched": 0, "created_at": now},
+    ]
+
+    from core import db
+
+    monkeypatch.setattr(db, "renew_attempts", lambda **k: rows)
+    st = mp_renew.renew_stats(days=14)["accounts"][1]
+    assert st["attempts"] == 1, "退避行不该算进尝试次数"
+    assert st["consecutive_fail"] == 1, "连续失败应为 1，不是 3"
+    # last 仍是最新一行（含退避原因），last_probe 才是真正的探测结果
+    assert st["last"]["reason"] == "backoff"
+    assert st["last_probe"]["reason"] == "network"
+    assert "22787" in st["last_probe"]["note"]
+    # 建议必须同时说明"在退避"和"上次真实失败原因"，不能只说在退避
+    act = mp_renew.next_action(st)
+    assert "退避" in act and "network" in act
+
+
 def test_needs_qr_renew_decisions(monkeypatch):
     from config.settings import settings
 

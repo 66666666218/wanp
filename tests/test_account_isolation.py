@@ -85,6 +85,37 @@ def test_session_cookies_never_cross_accounts():
     assert not (va & vb), "两个号的 cookie 值不允许有任何交集"
 
 
+def test_session_ignores_environment_proxy(monkeypatch):
+    """环境变量里的代理**不许**劫持账号级出口。
+
+    2026-11-24 实测事故：某代理客户端留下 `HTTPS_PROXY=http://127.0.0.1:22787`，
+    客户端一关端口无人监听 → 13 个号续期同时报 `ProxyError 积极拒绝`，
+    而账号自己的 socks 代理根本没被用上（requests 的 merge_setting 会把
+    环境代理 update 到 session.proxies 之上）。
+    后台上号矩阵要求"每号固定 IP"，所以出口只能由账号配置决定。
+    """
+    import requests
+
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:22787")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:22787")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    a = MPAccount(id=1, name="号A", bizuin="bz1",
+                  proxy="socks5h://u:p@tx01.example.com:47890",
+                  cookies={"slave_sid": "sidA"})
+    s = session_from(a)
+    assert s.trust_env is False, "MP 会话必须关掉 trust_env"
+    prep = requests.Request("GET", "https://mp.weixin.qq.com/").prepare()
+    resolved = requests.utils.resolve_proxies(prep, s.proxies, s.trust_env)
+    assert "22787" not in str(resolved), f"环境代理劫持了出口: {resolved}"
+    assert resolved["https"] == a.proxy
+
+    # 没配代理的号必须真的直连，不能被环境代理偷偷接管
+    b = MPAccount(id=2, name="号B", bizuin="bz2", cookies={"slave_sid": "sidB"})
+    sb = session_from(b)
+    assert requests.utils.resolve_proxies(prep, sb.proxies, sb.trust_env) == {}
+
+
 def test_fingerprint_per_account(monkeypatch):
     """指纹按 bizuin 派生: 同号稳定(像同一台电脑), 异号不同。"""
     monkeypatch.delenv("MP_FINGERPRINT", raising=False)

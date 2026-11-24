@@ -2987,10 +2987,21 @@ def cmd_mprenew_report(a: argparse.Namespace) -> int:
         print(f"      最近 {ts} {last['action']} "
               f"{'✓' if last['ok'] else '✗'}"
               + (f" {' · '.join(flags)}" if flags else ""))
-        left = last["days_left"]
+        # 退避行没有探测结果，把上一次真实结果单独打出来，避免误读成"号好好的"
+        probe = st.get("last_probe")
+        if str(last["reason"] or "") == "backoff" and probe is not None:
+            pts = _dt.datetime.fromtimestamp(
+                float(probe["created_at"] or 0)).strftime("%m-%d %H:%M")
+            print(f"      上次真实探测 {pts} {probe['reason'] or 'ok'}"
+                  f"（{str(probe['note'] or '')[:60]}）")
+        # 退避行没探测过，days_left/age_h 为空；沿用上次真实探测的值，
+        # 否则退避期间报告里"保守剩余"直接消失，看起来像号失联了
+        src = (probe if str(last["reason"] or "") == "backoff"
+               and probe is not None else last)
+        left = src["days_left"]
         if left is not None:
             print(f"      保守剩余 {left:.1f} 天 · 登录 "
-                  f"{(last['age_h'] or 0):.1f}h 前")
+                  f"{(src['age_h'] or 0):.1f}h 前")
         if last["note"]:
             print(f"      说明: {str(last['note'])[:90]}")
         print(f"      → {mp_renew.next_action(st)}")

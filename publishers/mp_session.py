@@ -702,6 +702,16 @@ def _apply_identity(s: requests.Session, ua: str = "", proxy: str = "") -> None:
 
 def _sess() -> requests.Session:
     s = requests.Session()
+    # ★ 必须关掉 trust_env：`requests` 每次请求都会读 HTTP_PROXY/HTTPS_PROXY/
+    #   ALL_PROXY 环境变量，**并且覆盖 session.proxies**（merge_setting 里
+    #   环境那层是 update 到 session 之上的）。实测事故（2026-11-24）：
+    #   某代理客户端在系统里留下了 `HTTPS_PROXY=http://127.0.0.1:22787`，
+    #   客户端一关，端口无人监听 → 全部 13 个号续期同时报
+    #   `ProxyError ... 127.0.0.1:22787 目标计算机积极拒绝`，
+    #   而账号自己的 socks 代理（tx01/tx02.tianxingip.com）根本没被用上。
+    #   本模块的出口必须只由账号级 proxy / MP_PROXY 决定（多号不同 IP 是硬需求），
+    #   环境变量属于「运行这台机器的人」而非「这个公众号」，不能混进来。
+    s.trust_env = False
     s.headers.update({
         "User-Agent": UA,
         "Referer": MP + "/",

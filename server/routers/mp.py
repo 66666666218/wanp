@@ -141,9 +141,14 @@ def _latest_map(days: int = 14) -> dict[int, dict]:
         return {}
     out: dict[int, dict] = {}
     for aid, st in stats["accounts"].items():
+        # ★ 探测结果必须取 `last_probe` 而不是 `last`：`last` 可能是退避行，
+        #   它不是一次真实请求，`permit/write_ok` 都是默认 False。UI 若读它，
+        #   会把"还在退避"渲染成"permit=0 / 写不可用"的假故障（2026-11-24 实测）。
+        probe = st.get("last_probe")
         last = st.get("last")
         out[int(aid)] = {
             "last": dict(last) if last is not None else None,
+            "last_probe": dict(probe) if probe is not None else None,
             "next_action": mp_renew.next_action(st),
             "consecutive_fail": st.get("consecutive_fail", 0),
         }
@@ -452,6 +457,7 @@ def renew_report(days: int = Query(14, ge=1, le=90)) -> dict:
     labels = {int(a.id or 0): a.label for a in mp_store.list_all()}
     for aid, st in stats["accounts"].items():
         last = st.get("last")
+        probe = st.get("last_probe")
         accounts.append({
             "account_id": aid,
             "label": st.get("label") or labels.get(aid, f"#{aid}"),
@@ -460,6 +466,8 @@ def renew_report(days: int = Query(14, ge=1, le=90)) -> dict:
             "qr_attempts": st["qr_attempts"], "qr_ok": st["qr_ok"],
             "consecutive_fail": st["consecutive_fail"],
             "last": dict(last) if last is not None else None,
+            # UI 显示 permit/写可用要读这个（last 可能是没探测过的退避行）
+            "last_probe": dict(probe) if probe is not None else None,
             "next_action": mp_renew.next_action(st),
             "lifetimes_h": st.get("lifetimes_h", []),
         })

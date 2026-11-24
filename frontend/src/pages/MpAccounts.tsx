@@ -475,8 +475,13 @@ export default function MpAccounts() {
             <tbody>
               {shown.map((a) => {
                 const last = a.last;
-                const permit = last?.permit === 1;
-                const write = last?.write_ok === 1;
+                // ★ 探测结果读 last_probe：last 可能是退避行（没发过请求，
+                //   permit/write_ok 是默认 False），拿它渲染就会在退避期
+                //   显示成"permit=0 / 写不可用"的假故障（2026-11-24 实测）。
+                const probe = a.last_probe ?? last;
+                const permit = probe?.permit === 1;
+                const write = probe?.write_ok === 1;
+                const backingOff = last?.reason === "backoff";
                 return (
                   <tr key={a.id}>
                     <td>
@@ -503,11 +508,13 @@ export default function MpAccounts() {
                       <div className="row tight">
                         {permit ? <Tag kind="ok">permit=1</Tag> : <Tag kind="warn">permit=0</Tag>}
                         {write ? <Tag kind="ok">写可用</Tag> : <Tag kind="warn">写不可用</Tag>}
+                        {backingOff && <Tag kind="info">退避中</Tag>}
                       </div>
-                      {last && (
+                      {probe && (
                         <div className="sub">
-                          {last.switched ? "本次已 switch" : "本次未 switch"}
-                          {" · "}{fmtAge(last.age_h)}
+                          {probe.switched ? "本次已 switch" : "本次未 switch"}
+                          {" · "}{fmtAge(probe.age_h)}
+                          {backingOff && "（上次探测）"}
                         </div>
                       )}
                     </td>

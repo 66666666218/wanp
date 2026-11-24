@@ -535,6 +535,8 @@ export interface MpAccount {
   note: string;
   updated_at: number;
   last?: MpRenewLast | null;
+  /** 最近一次**真正打到服务端**的流水；`last` 可能是退避行（没探测过） */
+  last_probe?: MpRenewLast | null;
   next_action?: string;
   consecutive_fail?: number;
   issues?: string[];

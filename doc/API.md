@@ -363,11 +363,19 @@
     "has_fingerprint": true, "proxy": "socks5://***@1.2.3.4:1080",
     "proxy_group": "组A", "profile": {"viewport": "1920x1080", "hardware_concurrency": 8},
     "last": {"ret": 0, "reason": "ok", "days_left": 2.1, "created_at": 1793200000.0},
+    "last_probe": {"ret": 0, "reason": "ok", "permit": 1, "write_ok": 1,
+                   "days_left": 2.1, "created_at": 1793200000.0},
     "next_action": "2.1 天后自动续期", "consecutive_fail": 0
   }],
   "count": 1
 }
 ```
+
+> **`last` vs `last_probe`（2026-11-24 新增）**：`last` 是最近一行流水，
+> 但退避期间写的那行 `reason="backoff"` **没有真正发请求**，`permit/write_ok`
+> 是默认 `False`。判断"能不能写/能不能续"必须读 `last_probe`（最近一次真实
+> 探测），`last` 只用于展示最近发生了什么（含退避原因）。
+> 退避行不计入 `attempts` / `consecutive_fail`。
 
 ### GET `/mp/accounts/{aid}/web-session` — 桌面端「进后台发帖」登录态（2026-11-10 新增）
 

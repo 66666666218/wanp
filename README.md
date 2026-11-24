@@ -681,6 +681,11 @@ python main.py burst --hotspot --notify   # 同时写提醒(webhook/jsonl)
 > `MP_SESSION_FLOOR_DAYS`（默认 **2.25 天**）保守估算到期；`renew_attempts` 出现更短的
 > 死亡样本时继续下调，**只向下学、不向上放松**——否则号 6 这类短寿命会被平均掉。
 > `python main.py mprenew-report` 可看续期流水（成功率/观测寿命/每个号下一步）。
+> **看到一串 `ProxyError 127.0.0.1:<port>` 不要慌，号没死**（2026-11-24 事故）：
+> 那是机器上某代理客户端留下的 `HTTP_PROXY/HTTPS_PROXY` 环境变量。续期会话已
+> `trust_env=False`，出口只认账号自己的 `proxy`；若仍报错，先 `env -u HTTP_PROXY
+> -u HTTPS_PROXY -u ALL_PROXY` 再跑一次。同理 **`permit=0 / 写不可用` 若旁边带
+> 「退避中」，那是没探测过的退避行**，真实结果看 `mprenew-report` 的「上次真实探测」。
 > 身份/代理诊断：`mpidentity` / `mpproxy list|check` /
 > `mprefresh-profile --account N --apply`（换身份后需重登捕获新指纹）。
 > 真正的续期只有两条路：
