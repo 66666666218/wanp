@@ -33,15 +33,22 @@ New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 
 $python = (Get-Command python -ErrorAction Stop).Source
 # 计划任务本身不保存控制台输出，包一层 powershell 把 stdout/stderr 追加到日志。
-$inner = "& '$python' '$script' --upload --host $SshHost --key '$KeyPath' *>> '$log'"
+# -u 让 python 不做块缓冲：任务被强杀时也能看到执行到哪一步。
+$inner = "& '$python' -u '$script' --upload --host $SshHost --key '$KeyPath' *>> '$log'"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
   -Argument "-NoProfile -ExecutionPolicy Bypass -Command `"$inner`"" `
   -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
+# ExecutionTimeLimit 原来写死 30 分钟：redian 快照从 108MB 涨到 155MB 后，
+# 直传要 21 分钟，余量已经不够；一旦超时任务被杀且日志全丢，变成静默失败。
+# 现在上传走 gzip（约 64MB），耗时降到几分钟；上限放宽到 2 小时兜底。
+# DisallowStartIfOnBatteries 默认 true：笔记本拔电就跳过当天同步，
+# 同样会造成 48h 过期停稿，这里显式关掉。
 $settings = New-ScheduledTaskSettingsSet `
   -StartWhenAvailable `
   -DontStopIfGoingOnBatteries `
-  -ExecutionTimeLimit (New-TimeSpan -Minutes 30)
+  -AllowStartIfOnBatteries `
+  -ExecutionTimeLimit (New-TimeSpan -Hours 2)
 
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
   -Settings $settings -Force `
