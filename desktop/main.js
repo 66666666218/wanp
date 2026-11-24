@@ -160,10 +160,40 @@ function verifyServerIntegrity(exe) {
   }
 }
 
+// 启动后端前必须剥掉**继承来的**代理环境变量（2026-11-24 事故）。
+// 本机装的是 Claude Code Haha，它会给自己的子进程注入
+//   HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:<临时端口>
+// （asar 里 electron/services/systemProxyBridge.ts：桥用 listen(0) 随机端口，
+//  客户端退出端口就关）。桌面端从这类终端启动 → `{...process.env}` 原样继承
+// → requests 用环境代理覆盖 session.proxies → 13 个号续期全部
+//   `ProxyError 127.0.0.1:22787 积极拒绝`（08:48 最后成功、19:48 首现）。
+// 账号出口只能由 mp_accounts.proxy 决定（多号固定 IP 是硬需求），
+// 用户若要给整个后端指定代理，请显式设 MP_PROXY（settings.mp_proxy），
+// 而不是靠终端里的临时变量。
+const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                        "http_proxy", "https_proxy", "all_proxy"];
+
+function stripInheritedProxy(env) {
+  const out = { ...env };
+  const dropped = [];
+  // 只认本机的 loopback 代理才算"临时桥"：远端企业代理可能是用户真实需要，
+  // 贸然剥掉会让本来能上网的机器直接断网。
+  for (const k of PROXY_ENV_KEYS) {
+    const v = String(out[k] || "").toLowerCase();
+    if (!v) continue;
+    if (/\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+/.test(v)) {
+      dropped.push(`${k}=${out[k]}`);
+      delete out[k];
+    }
+  }
+  if (dropped.length) log(`已剥离继承的本地代理环境变量: ${dropped.join(", ")}`);
+  return out;
+}
+
 function startServer() {
   const { cmd, args, cwd } = serverSpec();
   if (!isDev && !verifyServerIntegrity(cmd)) return;
-  const env = {
+  const env = stripInheritedProxy({
     ...process.env,
     GZH_HOME: dataHome(),
     API_HOST: "127.0.0.1",
@@ -186,7 +216,7 @@ function startServer() {
     CLOUD_CANDIDATES: process.env.CLOUD_CANDIDATES || (isDev ? "0" : "1"),
     LICENSE_SERVER_URL: process.env.LICENSE_SERVER_URL || "https://wanp.tian1she.xyz",
     LICENSE_PRODUCT: process.env.LICENSE_PRODUCT || "gzhzdfw",
-  };
+  });
   const pw = path.join(process.resourcesPath || "", "ms-playwright");
   if (!isDev && fs.existsSync(pw)) env.PLAYWRIGHT_BROWSERS_PATH = pw;
 
