@@ -108,6 +108,38 @@ def test_short_topic_key_is_rejected():
         assert mod.topic_key("") == ""
 
 
+# ---------- 1b. 云端抽取的两个漏网（2026-11-25）----------
+
+def test_cloud_book_title_with_only_generic_words_falls_back_to_outside():
+    """书名号里全是通用词时，资源名在书名号**外面**，不能返回空串。
+
+    ★ 原实现直接 `return ""` → 归不到题材 → 没有题材就没有 `topic_over` 拦截。
+      实测「花少2人格测试《直达免费链接入口》」是我们阅读 1457 的爆款，
+      云端因此完全漏拦。
+    """
+    k = cloud_heat.topic_key("花少2人格测试《直达免费链接入口》")
+    assert k.startswith("花少2人格测试"), k
+
+
+def test_cloud_topic_key_strips_date_version_tail():
+    """`…9.13` 这类版本号必须剥掉，否则同一题材被切碎成 1 篇 1 条。
+
+    碎片永远够不到 `posts >= TOPIC_OVER_POSTS`，拦截会**静默失效**。
+    ★ 必须在归一（去标点）之前剥：`_TOPIC_NOISE` 会把 `9.13` 的点去掉变成
+      `913`，粘在键尾就再也分不出来了。
+    """
+    a = cloud_heat.topic_key("星火外卖骑手端…9.13")
+    b = cloud_heat.topic_key("星火外卖骑手端…9.12")
+    assert a == b, (a, b)
+    assert a.startswith("星火外卖骑手端"), a
+    assert "9" not in a, "日期版本号不能粘在键尾"
+
+
+def test_cloud_topic_key_strips_tail_noise():
+    """语气词在去标点之后剥 —— 它们本身是汉字，`_TOPIC_NOISE` 吃不掉。"""
+    assert cloud_heat.topic_key("情侣默契问卷入口来啦") == "情侣默契问卷"
+
+
 # ---------- 2. 公式一致性 ----------
 
 def test_measure_topic_uses_same_formula_as_measure():

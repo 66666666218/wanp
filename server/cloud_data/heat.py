@@ -167,6 +167,15 @@ _GENERIC_BRACKET = re.compile(
 _TOPIC_NOISE = re.compile(r"[\s\W_]+", re.UNICODE)
 _SEG_SPLIT = re.compile(r"[|｜，,！!？?：:；;]")
 _BOOK = re.compile(r"《([^》]{1,24})》")
+#: 键尾的语气词 / 日期版本号，不能算进题材（2026-11-25 加）。
+#: ★ 不加这条，同一个题材会被切碎成 1 篇 1 条：「情侣默契问卷入口来啦」→
+#:   「情侣默契问卷来啦」、「星火外卖骑手端…9.13」→「星火外卖骑手端913」。
+#:   碎片永远够不到 `posts>=TOPIC_OVER_POSTS`，拦截静默失效。
+#:   本地走实体台账（`entity_key` 会剥这些），云端必须自己补。
+#: ★ 日期必须**在归一之前**剥 —— `_TOPIC_NOISE` 会先把 `9.13` 的点去掉变成
+#:   `913`，粘在键尾再也分不出来。
+_DATE_TAIL = re.compile(r"[\s._\-/]?\d{1,2}[._\-/]\d{1,2}\D{0,2}$")
+_TAIL_NOISE = re.compile(r"(来啦|来了|来袭|上线啦|上线了|更新啦|出炉|自取版)$")
 
 
 def topic_key(title: str) -> str:
@@ -174,6 +183,9 @@ def topic_key(title: str) -> str:
 
     顺序：书名号 → 剥通用括号 → 剥热度前缀 → 剥营销词 → 取第一个语义段。
     ★ 先剥括号再切段，否则「（附下载链接）」会把资源名切碎。
+    ★ 书名号内容**全是通用词时不采用**，退回剥全书名号后的整标题（2026-11-25 修）。
+      原实现在这种情况下直接返回空串，于是「花少2人格测试《直达免费链接入口》」
+      归不到任何题材 —— 而这篇正是我们阅读 1457 的爆款，云端因此漏拦。
     """
     t = (title or "").strip()
     if not t:
@@ -181,14 +193,21 @@ def topic_key(title: str) -> str:
     m = _BOOK.search(t)
     if m:
         core = _TOPIC_NOISE.sub("", _GENERIC_TOPIC.sub(" ", m.group(1).lower()))[:18]
-        return core if len(core) >= MIN_TOPIC_KEY else ""
+        if len(core) >= MIN_TOPIC_KEY:
+            return core
+        # 书名号里是「直达免费链接入口」这类通用词 —— 资源名在书名号外面
+        t = _BOOK.sub(lambda mm: mm.group(1), t)
     t = _BRACKET.sub(
         lambda mm: "" if _GENERIC_BRACKET.search(mm.group(1) or "") else mm.group(1),
         t)
     t = _TOPIC_PREFIX.sub("", t)
+    # ★ 日期版本号必须在归一（去标点）之前剥，否则 `9.13` 会变成 `913` 粘在键尾
+    t = _DATE_TAIL.sub("", t)
     core = _TOPIC_NOISE.sub("", _GENERIC_TOPIC.sub(" ", t.lower()))
     segs = [s for s in _SEG_SPLIT.split(core) if s]
     core = (segs[0] if segs else core)[:18]
+    # 语气词在去标点之后剥（它们本身就是汉字，不会被 _TOPIC_NOISE 吃掉）
+    core = _TAIL_NOISE.sub("", core) or core
     return core if len(core) >= MIN_TOPIC_KEY else ""
 
 
@@ -314,7 +333,10 @@ def clear_cache() -> None:
 def _corpus(times: list[datetime], now: datetime) -> tuple[int, float]:
     if not times:
         return 0, 0.0
-    recent = sum(1 for t in times if (now - t).total_seconds() <= 48 * 3600)
+    # ★ 只数 `now` 之前的（2026-11-25 与本地同步）：_post_index 给的是全库时间表，
+    #   不过滤的话回放到历史时点会拿未来数据判过去的采集充足度。
+    recent = sum(1 for t in times
+                 if 0 <= (now - t).total_seconds() <= 48 * 3600)
     base = [t for t in times
             if 2 * 86400 <= (now - t).total_seconds() < 14 * 86400]
     daily = len(base) / 12.0 if base else 0.0
@@ -356,11 +378,17 @@ def _measure_list(lst: list, all_times: list, *, key: str, xianyu: int = 0,
     kind 只影响 note 的措辞（"个号发过"在题材维度是"个号在追"）。
     corpus 见 `measure()`；不传时自己扫一遍全库时间表。
     """
-    lst = sorted(lst)
     now = now or datetime.now()
+    # ★ 与本地同步（2026-11-25）：砍掉 `now` 之后发布的文章。否则回放到历史时点时，
+    #   未来的篇会被算进 posts/authors，且 `(now-t)<0` 也满足 `<=48h` → 被当成
+    #   "近 48h 新增"，加速比虚高。实时调用时本来就没有未来时间，行为不变。
+    lst = sorted(t for t in lst if t[0] <= now)
+    if not lst:
+        return Heat()
     t0 = lst[0][0]
     age = max((now - t0).total_seconds() / 86400.0, 0.0)
-    recent = sum(1 for t, _a in lst if (now - t).total_seconds() <= 48 * 3600)
+    recent = sum(1 for t, _a in lst
+                 if 0 <= (now - t).total_seconds() <= 48 * 3600)
     older = len(lst) - recent
 
     corpus_recent, corpus_rate = corpus if corpus is not None else _corpus(all_times, now)

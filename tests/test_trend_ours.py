@@ -164,6 +164,42 @@ def test_last_sample_at_is_global_not_from_top_n(fake_signals):
     assert trend.last_sample_at() > 0, "低分那篇采过也算采过"
 
 
+# ---------- redian 读失败 ----------
+
+def test_sample_skips_entire_round_when_redian_unreadable(fake_signals, monkeypatch):
+    """redian 读失败必须整轮不采 —— 否则每条都记成大负数增量并清零基线。
+
+    实测过的破坏链：读失败 → snapshots 空 → new_posts = 0 - 历史篇数（负数）
+    → base_posts 被重置成 0 → 下一轮成功采样产生等量假暴涨。
+    整条时间序列被污染，报告层完全看不出来源。
+    """
+    _seed_task(2598, "麦穗与羊 原稿", res_key="rk1")
+    fake_signals["snaps"] = {"rk1": Snap(res_key="rk1", posts=30, authors=8)}
+    trend.register_ours()
+
+    # 模拟 redian 读失败
+    monkeypatch.setattr(trend, "snapshots", lambda: None)
+    assert trend.sample() == 0
+
+    from core import db
+    with db.connect() as c:
+        assert c.execute("SELECT COUNT(*) FROM trend_samples").fetchone()[0] == 0
+        # 基线不能被清零
+        assert c.execute("SELECT base_posts FROM trend_watch").fetchone()[0] == 30
+
+
+def test_register_ours_does_not_clobber_baseline_when_redian_unreadable(
+        fake_signals, monkeypatch):
+    _seed_task(2598, "麦穗与羊 原稿", res_key="rk1")
+    fake_signals["snaps"] = {"rk1": Snap(res_key="rk1", posts=30)}
+    trend.register_ours()
+
+    monkeypatch.setattr(trend, "snapshots", lambda: None)
+    trend.register_ours()
+
+    assert trend.listing(limit=1)[0]["base_posts"] == 30
+
+
 # ---------- 报告的稀释 ----------
 
 def test_report_bands_ignore_samples_without_observation_window(fake_signals):

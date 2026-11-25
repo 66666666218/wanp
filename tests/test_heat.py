@@ -229,3 +229,47 @@ def test_heat_never_writes_redian():
     src = inspect.getsource(heat)
     for bad in ("INSERT INTO wechat", "UPDATE wechat", "DELETE FROM wechat"):
         assert bad not in src
+
+
+# ---------- 时间穿越（回放正确性） ----------
+
+def test_measure_ignores_posts_after_now(monkeypatch):
+    """回放到历史时点时, `now` 之后才发布的文章不能算进来。
+
+    踩过的坑：`_post_index()` 给的是全库时间表，不带 now 过滤。回放时
+    "未来"那些篇会被算进 posts/authors，而且 `(now-t) < 0` 也满足 `<=48h`
+    → 未来文章反而被当成"近 48h 新增"，加速比虚高。
+    """
+    lst = [
+        (NOW - timedelta(days=3), "号A"),      # 已过 48h 窗口
+        (NOW + timedelta(days=3), "号B"),     # 未来
+        (NOW + timedelta(days=5), "号C"),     # 未来
+    ]
+    heat._CACHE["idx"] = (float("inf"), {"r": lst})
+    heat._CACHE["all"] = (float("inf"), [t for t, _ in lst])
+
+    h = heat.measure("r", now=NOW)
+    assert h.posts == 1, "未来 2 篇不能算进总数"
+    assert h.authors == 1, "未来 2 个人不能算进号数"
+    assert h.recent48 == 0, "未来文章不能被当成近 48h 新增"
+
+
+def test_measure_returns_empty_when_all_posts_are_in_future(monkeypatch):
+    lst = [(NOW + timedelta(days=1), "号A")]
+    heat._CACHE["idx"] = (float("inf"), {"r": lst})
+    heat._CACHE["all"] = (float("inf"), [t for t, _ in lst])
+    assert not heat.measure("r", now=NOW)
+
+
+def test_corpus_ignores_future_posts(monkeypatch):
+    """采集充足度也不能用未来数据判断过去。"""
+    from pipeline.heat import _corpus
+
+    past = [NOW - timedelta(hours=1)] * 30
+    future = [NOW + timedelta(days=2)] * 3000
+    # idx 也要塞住, 否则 _post_index() 会去读 redian 并覆盖 all
+    heat._CACHE["idx"] = (float("inf"), {})
+    heat._CACHE["all"] = (float("inf"), past + future)
+
+    _all, recent, _rate = _corpus(NOW)
+    assert recent == 30, "未来那 3000 篇不能算进近 48h 采集量"

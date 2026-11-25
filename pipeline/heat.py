@@ -406,7 +406,10 @@ def _corpus(now: datetime) -> tuple[list[datetime], int, float]:
     times: list[datetime] = hit[1] if hit else []
     if not times:
         return [], 0, 0.0
-    recent = sum(1 for t in times if (now - t).total_seconds() <= 48 * 3600)
+    # ★ 与 `_measure_list` 同理：回放到历史时点时，未来那些篇不能算进"近 48h"，
+    #   否则采集充足度 data_ok 会用未来数据判断过去（回测里最隐蔽的一种穿越）。
+    recent = sum(1 for t in times
+                 if 0 <= (now - t).total_seconds() <= 48 * 3600)
     # 基线窗口: [-14天, -2天) —— 与"近48h"不重叠, 避免自己跟自己比
     base = [t for t in times
             if 2 * 86400 <= (now - t).total_seconds() < 14 * 86400]
@@ -440,11 +443,19 @@ def _measure_list(lst: list, *, key: str, xianyu: int = 0,
 
     kind 只影响 note 的措辞（"个号发过"在题材维度是"个号在追"）。
     """
-    lst = sorted(lst)
     now = now or datetime.now()
+    # ★ 必须砍掉 `now` 之后才发布的文章（2026-11-25 修）：
+    #   `_post_index()` 给的是全库时间表，不带 now 过滤。用历史时点回放时，
+    #   "未来"那些篇会被算进 posts/authors，而且 `(now - t) < 0` 也满足
+    #   `<=48h` → 未来文章反而被当成"近 48h 新增"，加速比直接虚高。
+    #   这条只影响回放/复盘；实时调用时 lst 里本来就没有未来时间。
+    lst = sorted(t for t in lst if t[0] <= now)
+    if not lst:
+        return Heat()
     t0 = lst[0][0]
     age = max((now - t0).total_seconds() / 86400.0, 0.0)
-    recent = sum(1 for t, _ in lst if (now - t).total_seconds() <= 48 * 3600)
+    recent = sum(1 for t, _ in lst
+                 if 0 <= (now - t).total_seconds() <= 48 * 3600)
     older = len(lst) - recent
 
     _all, corpus_recent, corpus_rate = _corpus(now)

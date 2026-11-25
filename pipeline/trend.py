@@ -80,11 +80,14 @@ class Snap:
         return bool(self.res_key)
 
 
-def _redian_rows() -> list[tuple]:
+def _redian_rows() -> list[tuple] | None:
     """一次取出全部 (article_id, pan_url, author, read_num)。
 
     为什么不分资源逐条查：2618 篇文章、1000+ 条盘链，一次拉完在 Python 里算
     resource_key 只要几十毫秒；逐条 LIKE 查反而更慢且无法用索引。
+
+    ★ 读失败返回 `None`，不是空列表 —— 「读不到」和「真的没有扩散」是两件事，
+      混成同一个返回值会让采样写出负数增量并清零基线（见 `sample()`）。
     """
     from sources.redian_source import connect_redian
 
@@ -96,17 +99,20 @@ def _redian_rows() -> list[tuple]:
             return list(c.execute(sql))
     except Exception as e:  # noqa: BLE001
         _log(f"趋势采样: 读 redian 失败 {e}")
-        return []
+        return None
 
 
-def snapshots() -> dict[str, Snap]:
-    """res_key → 当前扩散快照。一次扫描算全量。"""
+def snapshots() -> dict[str, Snap] | None:
+    """res_key → 当前扩散快照。一次扫描算全量。读 redian 失败返回 None。"""
     from sources.redian_source import resource_key
 
+    raw = _redian_rows()
+    if raw is None:
+        return None
     acc: dict[str, Snap] = {}
     authors: dict[str, set] = {}
     reads: dict[str, list[int]] = {}
-    for _aid, pan_url, author, read in _redian_rows():
+    for _aid, pan_url, author, read in raw:
         k = resource_key(pan_url or "")
         if not k:
             continue
@@ -150,7 +156,7 @@ def register(limit: int = 20, min_score: float = 0.0,
     只登记 `decisions` 里最新的判断（同一文章取最新一条），按分数降序取前 limit 条。
     重复登记是安全的：按 article_id 唯一，刷新基线而不是新增行。
     """
-    snaps = snapshots()
+    snaps = snapshots() or {}     # 读失败按空表登记：基线写 0 由下面的 refresh 逻辑兜住
     picked: list[int] = []
     with db.connect() as c:
         rows = list(c.execute(
@@ -201,7 +207,7 @@ def register_ours(limit: int = 500, days: int = 30) -> list[int]:
     """
     from core import db
 
-    snaps = snapshots()
+    snaps = snapshots() or {}     # 读失败时下面的 refresh 会拦住基线刷新
     cutoff = time.time() - int(days) * 86400
     picked: list[int] = []
     try:
@@ -263,8 +269,17 @@ def register_ours(limit: int = 500, days: int = 30) -> list[int]:
 
 
 def sample(only_ids: list[int] | None = None) -> int:
-    """对台账里每一条采一次，写一行 trend_samples。返回写了几条。"""
+    """对台账里每一条采一次，写一行 trend_samples。返回写了几条。
+
+    ★ redian 读失败时**整轮不采**（2026-11-25 修）。原实现在读失败时拿到空
+      snapshots，于是每条 watch 都记 `new_posts = 0 - 历史篇数` = 大负数，
+      还把 base_posts 重置成 0 —— 下一轮成功采样立刻产生等量的假暴涨，
+      整条时间序列被污染，而报告层完全看不出来源。
+    """
     snaps = snapshots()
+    if snaps is None:
+        _log("趋势: redian 读失败，本轮跳过采样（不写入假增量）")
+        return 0
     with db.connect() as c:
         if only_ids:
             q = ",".join("?" * len(only_ids))
