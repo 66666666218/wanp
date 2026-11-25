@@ -380,6 +380,46 @@ def mark_imported(articles: int = 0, matched: int = 0,
                  history=history, written=written)
 
 
+def _backfill_ours_read(reads: list[tuple[int, int]]) -> int:
+    """把已发表文章的真实阅读数回填到 `trend_watch.ours_read`。
+
+    ★ 2026-11-25 修通：这条链路以前是断的。
+      `import_stats` 把阅读数写进 `memory.outcomes`（用于记忆统计），
+      但 `trend_watch.ours_read` **没有任何写入点** —— 全库 71 条 watch
+      的 ours_read 恒为 0。于是「我们出过的稿子到底跑到多少」这个最关键的
+      闭环数据一直是空的，任何"什么题材容易爆"的结论都无从验证。
+
+    ★ 为什么用 `article_id` 而不是二次按标题匹配：`import_stats` 已经用
+      `norm_title` 把后台标题匹配到了草稿，`outcomes.task_id` 与
+      `rewrite_tasks.id` 实测 52/52 全部对得上；再从 task 拿 `article_id`
+      与 `trend_watch.article_id` 对齐，是一条不会因标题改写而断的硬链路。
+
+    reads: [(article_id, 该篇在某个号的阅读数), ...]
+    返回更新了几行。读不到 trend_watch（旧库）时静默返回 0。
+    """
+    from core import db
+
+    if not reads:
+        return 0
+    try:
+        with db.connect() as c:
+            n = 0
+            for aid, total in reads:
+                # 同一篇可能被多个号发过（不同号不同阅读），取最高 ——
+                # 我们要回答的是"这个题材最好能跑到多少"，不是某个号的均值。
+                # 只在**真的变高**时计数，否则每天导入都报"回填 N 条"是噪声。
+                cur = c.execute(
+                    "UPDATE trend_watch SET ours_read=? "
+                    "WHERE article_id=? AND COALESCE(ours_read,0) < ?",
+                    (int(total), int(aid), int(total)))
+                n += cur.rowcount
+            c.commit()
+            return n
+    except Exception as e:  # noqa: BLE001 - 回填失败不能拖垮阅读导入
+        _log(f"  ! trend_watch 回填失败: {e}")
+        return 0
+
+
 def import_stats(days: int = 30) -> dict:
     """采集所有在用号的阅读数据，匹配到本项目草稿后写入记忆。
 
@@ -395,6 +435,9 @@ def import_stats(days: int = 30) -> dict:
     matched = history = articles = 0
     snap_date = date.today().isoformat()
     snaps: list[tuple] = []
+    #: (article_id, 阅读数) —— 给 `_backfill_ours_read` 用。匹配草稿时顺手记，
+    #: 不再二次按标题对齐（标题会被平台改写，article_id 不会）。
+    reads: list[tuple[int, int]] = []
     #: 顺手把每号的列表结果带回去，让 `maybe_interactions` 复用 ——
     #: `fetch_article_stats` 每号要打 7 次渠道接口，13 个号就是 91 次。
     #: cron 里紧接着还要按同一份列表挑互动篇目，不复用就是白白翻倍请求量。
@@ -421,6 +464,8 @@ def import_stats(days: int = 30) -> dict:
                 out.append({"task_id": t["id"], "account_id": acct.id,
                             "title": r["title"], "read_num": r["total"],
                             "res_key": t["res_key"] or "", "category": cat})
+                if int(t["article_id"] or 0) > 0:
+                    reads.append((int(t["article_id"]), int(r["total"])))
             else:
                 history += 1
                 mid = int(r.get("msg_id") or 0)
@@ -430,6 +475,10 @@ def import_stats(days: int = 30) -> dict:
                             "title": r["title"], "read_num": r["total"],
                             "res_key": "", "category": cat})
     n = memory.record_outcomes(out) if out else 0
+    # ★ 顺手回填 trend_watch.ours_read（2026-11-25）：这条链路以前完全没有写入点，
+    #   全库 71 条 watch 的 ours_read 恒为 0，闭环数据一直是空的。
+    #   复用上面已匹配好的 article_id，不额外打接口、不再按标题二次对齐。
+    ours = _backfill_ours_read(reads)
     if snaps:
         try:
             with memory._conn() as c:
@@ -441,7 +490,7 @@ def import_stats(days: int = 30) -> dict:
             _log(f"  ! 阅读快照写入失败: {e}")
     mark_imported(articles=articles, matched=matched, history=history, written=n)
     return {"articles": articles, "matched": matched, "history": history,
-            "written": n, "rows": rows_by_acct}
+            "written": n, "trend_ours": ours, "rows": rows_by_acct}
 
 
 def maybe_import(days: int = 30, max_age_h: float = 20.0) -> dict | None:

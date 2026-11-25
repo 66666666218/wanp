@@ -338,22 +338,29 @@ def _maybe_trend() -> None:
 
     ★ 为什么挂在出稿轮里: 验证"分数能不能预测热度"需要**时间序列**,
       时间序列只能靠"每隔几小时采一次"攒出来。让人记得手动跑等于永远不跑。
-    ★ 为什么限制 40 条: 每条都要算一次闲鱼需求(有索引但不便宜), 台账日常就几十条;
-      真堆到几百条说明该清理已经冷却完的旧登记了。
+
+    ★ 2026-11-25 修两处会让台账僵死的地方:
+      1) 只从 `decisions` 登记, 而那是空表 → 台账一直停在手工登记的 71 条。
+         现在每轮先从 `rewrite_tasks` 登记我们**真的出过**的稿子。
+      2) 只按分数取前 40 条采样, 又用这 40 条的最近时间判断"5 小时内采过就跳过"
+         → 头部采完后整体跳过, 尾部永远轮不到。现在按"最久没采"全量轮转。
     """
     try:
         from pipeline import trend
     except Exception:      # noqa: BLE001
         return
     try:
-        rows = trend.listing(limit=40)
+        try:
+            trend.register_ours()
+        except Exception as e:  # noqa: BLE001 - 登记失败不影响采样
+            _log(f"  · 趋势登记自有稿跳过: {type(e).__name__}: {e}")
+        now = time.time()
+        if now - trend.last_sample_at() < 5 * 3600:   # 5 小时内采过就跳过
+            return
+        rows = trend.pending(limit=500)
         if not rows:
             return
-        now = time.time()
-        last = max(float(r.get("last_sampled_at") or 0) for r in rows)
-        if now - last < 5 * 3600:      # 5 小时内采过就跳过(轮询是小时级)
-            return
-        m = trend.sample([r["article_id"] for r in rows[:40]])
+        m = trend.sample([r["article_id"] for r in rows])
         if m:
             _log(f"  · 趋势采样 {m} 条(验证预测准确度用, 不影响出稿)")
     except Exception as e:  # noqa: BLE001

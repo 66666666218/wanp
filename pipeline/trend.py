@@ -185,6 +185,83 @@ def register(limit: int = 20, min_score: float = 0.0,
 
 # ---------------------------------------------------------------- 采样
 
+def register_ours(limit: int = 500, days: int = 30) -> list[int]:
+    """把我们**真的出过稿**的文章登记进观测台账（2026-11-25）。
+
+    ★ 为什么需要这条入口：`register()` 只从 `decisions` 表取数，而
+      `decisions` 在实际运行的库里是**空表**（决策不落库），于是台账永远只有
+      手工登记的那 71 条，采样也就停在 71 条上，反馈闭环攒不起来。
+
+      真正有产出的表是 `rewrite_tasks`：它记录了我们每一篇洗过的稿子，
+      带 `res_key` 和 `account_id`，才是该被观测的对象。
+
+    ★ 基线必须写**当前扩散状态**，不能写 0：`sample()` 在首次采样时拿
+      `base_posts` 当起点算增量，基线为 0 会把「已经存在了几十篇」全算成
+      今天新增，速率直接失真（这是踩过的同款坑）。
+    """
+    from core import db
+
+    snaps = snapshots()
+    cutoff = time.time() - int(days) * 86400
+    picked: list[int] = []
+    try:
+        with db.connect() as c:
+            rows = list(c.execute(
+                """SELECT t.article_id, t.new_title, t.res_key, t.orig_score
+                   FROM rewrite_tasks t
+                   JOIN (SELECT article_id, MAX(id) mid FROM rewrite_tasks
+                         WHERE article_id > 0 GROUP BY article_id) m
+                     ON m.mid = t.id
+                   WHERE t.article_id > 0
+                     AND TRIM(COALESCE(t.new_title,'')) <> ''
+                     AND COALESCE(t.updated_at,0) >= ?
+                   ORDER BY t.id DESC LIMIT ?""",
+                (cutoff, int(limit))))
+            now = time.time()
+            for r in rows:
+                aid = int(r["article_id"])
+                rk = r["res_key"] or ""
+                title = r["new_title"] or ""
+                sn = snaps.get(rk) or Snap(res_key=rk)
+                score = float(r["orig_score"] or 0)
+                # ★ 只有"这次真的读到了该资源的快照"才允许刷新基线。
+                #   redian 读失败时 snapshots() 返回空表，若照样刷成 0，
+                #   下一轮采样会把历史几十篇全算成新增（假暴涨）。
+                refresh = 1 if (rk and rk in snaps) else 0
+                c.execute(
+                    """INSERT INTO trend_watch
+                         (article_id, res_key, title, author, score, band,
+                          base_posts, base_authors, base_xianyu, base_read,
+                          samples, registered_at, last_sampled_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,0,?,0)
+                       ON CONFLICT(article_id) DO UPDATE SET
+                         title=excluded.title,
+                         res_key=COALESCE(NULLIF(excluded.res_key,''),
+                                          trend_watch.res_key),
+                         score=MAX(excluded.score, trend_watch.score),
+                         band=CASE WHEN excluded.band <> ''
+                                   THEN excluded.band ELSE trend_watch.band END,
+                         base_posts=CASE WHEN ?=1 AND trend_watch.samples=0
+                                         THEN excluded.base_posts
+                                         ELSE trend_watch.base_posts END,
+                         base_authors=CASE WHEN ?=1 AND trend_watch.samples=0
+                                           THEN excluded.base_authors
+                                           ELSE trend_watch.base_authors END,
+                         base_xianyu=CASE WHEN ?=1 AND trend_watch.samples=0
+                                          THEN excluded.base_xianyu
+                                          ELSE trend_watch.base_xianyu END""",
+                    (aid, rk, title, "", score, band_of(score),
+                     sn.posts, sn.authors, _xianyu_n(title), sn.read_max, now,
+                     refresh, refresh, refresh))
+                picked.append(aid)
+            c.commit()
+    except Exception as e:  # noqa: BLE001 - 登记失败不能影响出稿
+        _log(f"  趋势: 登记自有稿失败 {e}")
+        return []
+    _log(f"趋势: 登记自有稿 {len(picked)} 条")
+    return picked
+
+
 def sample(only_ids: list[int] | None = None) -> int:
     """对台账里每一条采一次，写一行 trend_samples。返回写了几条。"""
     snaps = snapshots()
@@ -295,7 +372,8 @@ class Report:
     ready: int = 0               # 采过 ≥2 次、间隔 ≥6h（能算增速的）
     bands: list[BandStat] = field(default_factory=list)
     rho: float = 0.0             # 分数 vs 增速 的秩相关
-    top_signal: str = ""         # 高增长样本的共同特征
+    top_signal: str = ""         # 跑得最快的几篇（人眼看题材）
+    ours_read_n: int = 0         # 有多少条拿到了我们自己的真实阅读数
     note: str = ""
 
     def text(self) -> str:
@@ -310,7 +388,10 @@ class Report:
             out.append(f"  分数 vs 增速 秩相关 ρ = {self.rho:+.2f} "
                        f"（>0.3 说明分数方向对，<0 说明打反了）")
         if self.top_signal:
-            out.append(f"  高增长样本特征: {self.top_signal}")
+            out.append(f"  {self.top_signal}")
+        if self.ours_read_n:
+            out.append(f"  已回填自有阅读数 {self.ours_read_n} 条"
+                       "（mp 后台导入时自动写，真闭环的那一格）")
         if self.note:
             out.append("")
             out.append("  " + self.note)
@@ -323,6 +404,7 @@ def report(min_hours: float = 6.0) -> Report:
     with db.connect() as c:
         watchers = list(c.execute("SELECT * FROM trend_watch"))
         rp.total = len(watchers)
+        rp.ours_read_n = sum(1 for w in watchers if int(w["ours_read"] or 0) > 0)
         rows_all: list[dict] = []
         for w in watchers:
             ss = list(c.execute(
@@ -347,8 +429,12 @@ def report(min_hours: float = 6.0) -> Report:
             if len(ss) >= 2 and span >= min_hours:
                 rp.ready += 1
 
+    # ★ 分档统计只用**够观察窗**的样本。刚登记、只采过 1 次的条目增量恒为 0
+    #   （首采→末采是同一次），混进来会把整档均值稀释成接近 0 —— 实测 183 条
+    #   A 档里只有 22 条可评估，被稀释后 A 档"新增文章 1.2"，看起来像打反了。
+    scored = [r for r in rows_all if r["span"] >= min_hours]
     for b in ("A", "B", "C"):
-        sub = [r for r in rows_all if r["band"] == b]
+        sub = [r for r in scored if r["band"] == b]
         if not sub:
             continue
         st = BandStat(band=b, n=len(sub))
@@ -359,13 +445,23 @@ def report(min_hours: float = 6.0) -> Report:
         st.span_hours = max((r["span"] for r in sub), default=0.0)
         rp.bands.append(st)
 
-    scored = [r for r in rows_all if r["span"] >= min_hours]
     if len(scored) >= 3:
         rp.rho = spearman([r["score"] for r in scored], [r["rate"] for r in scored])
-        hot = sorted(scored, key=lambda r: -r["rate"])[:max(1, len(scored) // 3)]
-        rp.top_signal = ("、".join(f"#{i}" for i in range(1, len(hot) + 1))
-                         + f" 里 {len(hot)}/{len(scored)} 条增速进前 1/3；"
-                         "（样本还少，先当方向看，别当结论）")
+        # 原来这里输出的是"前 N 条里有 N 条进了前 1/3" —— 同义反复，等于没说。
+        # 改成把真正跑得最快的那几篇标题列出来，人眼能直接看出是什么题材。
+        seen: set[str] = set()
+        parts: list[str] = []
+        for r in sorted(scored, key=lambda r: -r["rate"]):
+            if r["rate"] <= 0 or len(parts) >= 5:
+                break
+            # 同一题材常有多篇同标题的变体，去重后前列才有信息量
+            k = (r["title"] or "")[:14]
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            parts.append(f"{k}({r['rate']:.1f}/天)")
+        if parts:
+            rp.top_signal = "跑得最快的几篇: " + "、".join(parts)
     if rp.ready < 3:
         rp.note = (f"⚠ 可评估样本只有 {rp.ready} 条（要求 ≥2 次采样且间隔 ≥{min_hours:g} 小时）。\n"
                    "   现在下结论为时过早 —— 建议每 6 小时跑一次 `python main.py trend sample`，\n"
@@ -396,3 +492,27 @@ def listing(limit: int = 20) -> list[dict]:
                FROM trend_watch w ORDER BY w.score DESC LIMIT ?""",
             (int(limit),)).fetchall()
         return [dict(r) for r in rows]
+
+
+def pending(limit: int = 500) -> list[dict]:
+    """最久没采过的 N 条。调度器按这个顺序采, 保证尾巴也能轮到。"""
+    with db.connect() as c:
+        rows = c.execute(
+            """SELECT * FROM trend_watch
+               ORDER BY COALESCE(last_sampled_at,0) ASC, id ASC LIMIT ?""",
+            (int(limit),)).fetchall()
+        return [dict(r) for r in rows]
+
+
+def last_sample_at() -> float:
+    """全台账最近一次采样时间。给调度器判"该不该跑"用。
+
+    ★ 不能只看前 N 条: 采样是分优先级排的, 只看头部会导致
+      "头部刚采过 → 整体跳过", 尾部永远轮不到, 台账越登记越僵。
+    """
+    with db.connect() as c:
+        r = c.execute("SELECT MAX(last_sampled_at) FROM trend_watch").fetchone()
+    try:
+        return float(r[0] or 0) if r else 0.0
+    except (TypeError, ValueError):
+        return 0.0

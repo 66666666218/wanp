@@ -3490,6 +3490,10 @@ def cmd_trend(a: argparse.Namespace) -> int:
         if ids and len(ids) > 12:
             print("  前 12 条: " + ", ".join(f"#{i}" for i in ids[:12]))
         return 0
+    if act == "ours":
+        ids = trend.register_ours(limit=a.limit, days=getattr(a, "days", 30) or 30)
+        print(f"已从 rewrite_tasks 登记自有稿 {len(ids)} 条（基线是当前扩散状态）")
+        return 0
     if act == "sample":
         n = trend.sample()
         print(f"采样完成 {n} 条。攒够 1 天再跑 trend report 才有意义。")
@@ -4244,12 +4248,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("trend", help="趋势观测: 登记预测→定期采样→验证分数准不准")
     p.add_argument("trend_action", nargs="?", default="report",
-                   choices=["reg", "sample", "report", "list"],
-                   help="reg=登记预测 sample=采一次 report=看验证结果 list=台账")
+                   choices=["reg", "ours", "sample", "report", "list"],
+                   help="reg=登记预测 ours=登记自有稿 sample=采一次 "
+                        "report=看验证结果 list=台账")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--min-score", type=float, default=0.0,
                    help="登记时只收分数 >= 它的(0=不限)")
     p.add_argument("--account", type=int, default=0)
+    p.add_argument("--days", type=int, default=30, help="ours 子命令回看多少天的自有稿")
     p.add_argument("--min-hours", type=float, default=6.0,
                    help="算增速要求的最短观察窗(小时), 太短分母趋零会把噪声放大")
     p.set_defaults(fn=cmd_trend)
