@@ -8,7 +8,10 @@ from . import memory as _memory
 from .candidates import list_candidates
 from .db import data_age_hours, health, memory_path, redian_path
 from .demand import demand_score
+from .heat import TOPIC_FACTOR_MIN_AUTHORS
 from .heat import measure as heat_measure
+from .heat import measure_topic as heat_topic
+from .heat import topic_over as heat_topic_over
 from .memory import score as memory_score
 
 
@@ -21,4 +24,5 @@ def reload() -> None:
 
 
 __all__ = ["health", "reload", "redian_path", "memory_path", "list_candidates",
-           "data_age_hours", "demand_score", "heat_measure", "memory_score"]
+           "data_age_hours", "demand_score", "heat_measure", "heat_topic",
+           "heat_topic_over", "TOPIC_FACTOR_MIN_AUTHORS", "memory_score"]

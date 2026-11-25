@@ -537,6 +537,23 @@ class Settings:
     tail_remaining: float = field(
         default_factory=lambda: float(_get("TAIL_REMAINING", "0.05")))
 
+    # ---- 题材级热度(跨盘链聚合) ----
+    # ★ 为什么单靠上面那条不够(2026-11-24 归因):
+    #   一个热点被 15 个号追发时, **每个号都用自己的盘链**。heat.measure() 按 res_key
+    #   统计, 于是每个盘链各自 authors=1 → 拥挤度惩罚 crowd=1/(1+0.30*max(0,1-2)) 恒为满值
+    #   → 全库都在追的过气题材在盘链层被判成"加速期", 系统继续出稿。
+    #   实测麦穗与羊: 15 个号共 101 篇, 盘链层 12 篇/authors=1/加速期;
+    #   题材层 15 号/101 篇/加速比 0.59/剩余窗口 23% → 衰退期, 热度 1.1。
+    #   全库 authors>=8 且 posts>=20 的题材 38 个, 其中 26 个命中"拥挤+减速"。
+    # ★ topic_guard 管硬拦截(直接不让进候选), topic_heat_factor 管打分(换掉 heat 因子)。
+    #   两个独立开关: 想只降权不拦死就关前一个。
+    topic_guard: bool = field(
+        default_factory=lambda: _get("TOPIC_GUARD", "1").strip().lower()
+        not in ("0", "false", "no", "off"))
+    topic_heat_factor: bool = field(
+        default_factory=lambda: _get("TOPIC_HEAT_FACTOR", "1").strip().lower()
+        not in ("0", "false", "no", "off"))
+
     # ---- 成稿长度目标(扩写模式) ----
     # 网盘资源号原文普遍只有 100-500 字, 走 expand 创作。
     # 原先提示词写死"300-600 字", 实测 40 篇成稿真实正文中位仅 **768 字**

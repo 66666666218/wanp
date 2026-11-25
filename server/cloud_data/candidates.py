@@ -62,7 +62,8 @@ def _split_links(raw: str) -> list[str]:
     return [u for u in _split(raw) if _is_pan(u)]
 
 
-def _score(c: dict) -> float:
+def _base_score(c: dict) -> float:
+    """候选本身的材料质量（换链/阅读/热度标记/正文/质量分）。"""
     s = 0.0
     s += 3.0 if c["my_pan_urls"] else 0.0
     s += min(int(c["read_num"] or 0) / 1000, 5.0)
@@ -73,6 +74,47 @@ def _score(c: dict) -> float:
     if c["pan_urls"] and not c["my_pan_urls"]:
         s -= 1.0
     return round(s, 2)
+
+
+#: 热度乘子下限（题材/资源剩余窗口为 0 时的分数折扣）。
+#: ★ 不用 0: 完全归零会让"材料质量极好但周期走完"的候选连展示机会都没有，
+#:   而运营偶尔确实要人工复采；0.15 是"排在最后但不消失"。
+HEAT_FLOOR = 0.15
+
+
+def _score(c: dict, heat_score: float | None = None) -> float:
+    """基础分 × 热度乘子 —— 热度越高排越前，尾声排到最后。
+
+    ★ 2026-11-24 事故：旧 `_score()` **完全不用 heat**，候选按阅读/质量排，
+      前排大量 `remaining=0%` 的尾声。实测一轮 30 个候选里 14 个尾声排在前列，
+      系统一直在吃尾巴。
+    ★ 乘子用 `heat/100` 归一（heat 本身 0-100），再抬到 0.15-1.0：
+      不改变同档材料的相对顺序，只把"过气"整体压到"能用"之后。
+    """
+    base = _base_score(c)
+    if heat_score is None:
+        return base
+    factor = max(HEAT_FLOOR, min(1.0, float(heat_score) / 100.0))
+    return round(base * factor, 2)
+
+
+def _heat_of(c: dict, corpus) -> float | None:
+    """候选的题材级热度分（0-100），拿不到返回 None（不参与乘子，保持原分）。
+
+    ★ 用**题材级**而不是盘链级：一个热点被 15 个号各用自己的盘链追发时，
+      盘链层每条链 authors=1、拥挤度惩罚失效。实测麦穗盘链层判"加速期"
+      39.4 分，题材层 15 号/101 篇/加速比 0.59 判"衰退期"1.1 分。
+    ★ 题材归不到（新资源、标题太碎）时退回盘链口径；两者都没有就返回 None。
+    """
+    try:
+        from . import heat as _h
+
+        h = _h.measure_topic(c.get("title") or "", corpus=corpus)
+        if not h:
+            h = _h.measure(str(c.get("res_key") or ""), corpus=corpus)
+    except Exception:  # noqa: BLE001 - 热度算不出来不能拖垮候选池
+        return None
+    return h.score if h else None
 
 
 def _maps(days: int) -> tuple[dict[str, int], dict[int, str], dict[str, int],
@@ -158,6 +200,13 @@ def list_candidates(days: int = 7, limit: int = 30, keyword: str = "",
         except Exception:  # noqa: BLE001
             rows = []
         title_n, art_res, res_n, read_title, read_res = _maps(days)
+        # 全库 (近48h篇数, 近期日均) 只算一次 —— 逐条算要重扫万级时间表。
+        try:
+            from . import heat as _h
+
+            corpus = _h.corpus_of()
+        except Exception:  # noqa: BLE001 - 没有热度就退回纯材料分
+            corpus = None
         out: list[dict] = []
         for r in rows:
             if int(r[0]) in exclude_ids:
@@ -171,7 +220,6 @@ def list_candidates(days: int = 7, limit: int = 30, keyword: str = "",
                 "created_at": r[11] or "", "benchmark_id": int(r[12] or 0),
                 "pushed_at": r[13] or "", "origin": "redian",
             }
-            cd["score"] = _score(cd)
             cd["repost"] = title_n.get(norm_title(cd["title"]), 0)
             cd["res_key"] = art_res.get(cd["article_id"]) or (
                 resource_key(cd["pan_urls"][0]) if cd["pan_urls"] else "")
@@ -179,6 +227,11 @@ def list_candidates(days: int = 7, limit: int = 30, keyword: str = "",
             cd["peer_read"] = max(
                 read_title.get(norm_title(cd["title"]), 0),
                 read_res.get(cd["res_key"], 0) if cd["res_key"] else 0)
+            # ★ 热度必须在 res_key 之后算（盘链口径要用它），且参与排序 ——
+            #   旧实现按阅读/质量排，前排全是尾声（实测 30 个候选 14 个 remaining=0%）。
+            heat = _heat_of(cd, corpus) if corpus is not None else None
+            cd["heat"] = None if heat is None else round(float(heat), 1)
+            cd["score"] = _score(cd, heat)
             out.append(cd)
         out.sort(key=lambda x: -x["score"])
         if dedupe_title:

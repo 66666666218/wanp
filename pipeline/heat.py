@@ -44,6 +44,8 @@
 from __future__ import annotations
 
 import math
+import os
+import re
 import threading
 import time
 from collections import defaultdict
@@ -171,6 +173,137 @@ MIN_DEGRADE_48H = 8
 DEGRADE_CONF = 0.35
 
 
+# ---------------------------------------------------------------- 题材级聚合
+#
+# ★ 为什么必须有"题材级"这一层（2026-11-24 归因）：
+#   一个热点被 15 个号追发时，**每个号都用自己的盘链**。按 res_key 统计时
+#   posts=12 但 authors=1，`crowd = 1/(1+0.30*max(0,authors-2))` 永远是满值，
+#   于是全库都在追的过气题材在 res_key 层面被判成"加速期"，系统继续出稿。
+#   实测：麦穗与羊 15 个号共 101 篇，res_key 层各自 authors=1 → 热度 10.3(衰退期)；
+#   题材层 authors=15、近 48h 加速比 0.58 → 热度 1.1，这才是真实位置。
+
+#: 题材键最短长度。低于它的（"资料"/"收藏"）是通用词，会把不相干资源并成一族。
+MIN_TOPIC_KEY = 4
+#: 允许把碎片键并回父键的两个门槛：父键自身至少这么多篇，且至少含 2 个汉字。
+#: （"2026"这种纯年份键能匹配到全库几千篇，不加中文门槛会把一切吞进一个题材）
+MIN_PARENT_POSTS = 5
+MIN_PARENT_CJK = 2
+#: 题材级"过气"判据：多少个不同号、总共多少篇、近 48h 加速比低于多少。
+#: 与 server/cloud_data/heat.py 同名常量保持一致，均可用环境变量覆盖。
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_GENERIC_TOPIC = re.compile(
+    r"(入口直达|直达链接|附链接|一键安装|测试可用|绿色版|无水印|附教程|附获取教程|"
+    r"入口|直达|链接|直链|连接|获取|自取|教程|安装|下载|领取|地址|"
+    r"最新|免费|限时|速存|亲测|完整版|复活版|更新|口令|一键|高清|超清|"
+    r"破解|无广|最近|近期|今日|今天|全网|爆火|爆款|超火|火爆|宝藏|小众)")
+_TOPIC_NOISE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+TOPIC_OVER_AUTHORS = int(_env_float("TOPIC_GUARD_AUTHORS", 8))
+TOPIC_OVER_POSTS = int(_env_float("TOPIC_GUARD_POSTS", 20))
+TOPIC_OVER_ACCEL = _env_float("TOPIC_GUARD_ACCEL", 0.7)
+#: 多少个号在发同一题材时，就把热度因子切成题材级（res_key 的 authors 已失真）
+TOPIC_FACTOR_MIN_AUTHORS = int(_env_float("TOPIC_FACTOR_MIN_AUTHORS", 3))
+
+
+def topic_key(title: str) -> str:
+    """把一个标题归到「题材」—— 同一资源被不同号换皮后仍能并到一起。
+
+    优先复用实体台账的键（`pipeline.entity.entity_key`，与决策的"一词一号"
+    同源），拿不到时退回本模块的正则剥离。太短/太泛的键返回空串。
+    """
+    try:
+        from pipeline import entity as _ent
+
+        k = _ent.entity_key(title or "")
+    except Exception:  # noqa: BLE001 - 实体键不可用不能拖垮热度
+        k = ""
+    if not k:
+        k = _TOPIC_NOISE.sub(
+            "", _GENERIC_TOPIC.sub(" ", (title or "").lower()))
+    return k if len(k) >= MIN_TOPIC_KEY else ""
+
+
+def _rollup(raw: dict[str, list]) -> dict[str, str]:
+    """把「麦穗与羊原稿pdf哪里找」这类碎片键并回更短的父键。
+
+    ★ 只看"父键自身够不够多篇"会误伤：`2026` 这种纯年份键在全库有几千篇，
+      一定要含 ≥2 个汉字才允许当父键，否则整个库会被并成一个题材。
+    """
+    memo: dict[str, str] = {}
+
+    def _up(k: str) -> str:
+        if k in memo:
+            return memo[k]
+        best = k
+        for n in range(len(k) - 1, MIN_TOPIC_KEY - 1, -1):
+            p = k[:n]
+            if (len(raw.get(p) or ()) >= MIN_PARENT_POSTS
+                    and len(_CJK_RE.findall(p)) >= MIN_PARENT_CJK):
+                best = p
+                break
+        memo[k] = k if best == k else _up(best)
+        return memo[k]
+
+    for k in raw:
+        _up(k)
+    return memo
+
+
+def _topic_index(ttl: int = 300) -> tuple[dict[str, list], dict[str, str]]:
+    """题材键 → [(发布时间, 作者)]，以及碎片键到题材键的归并表。
+
+    与 `_post_index` 同源同缓存周期；单独扫一遍是因为那里只有盘链维度，
+    拿不到标题。
+    """
+    with _lock:
+        hit = _CACHE.get("topic")
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1], hit[2]
+    from sources.redian_source import connect_redian
+
+    sql = ("SELECT a.title, a.publish_at, COALESCE(a.author,''), a.created_at "
+           "FROM wechat_pan_links p JOIN wechat_articles a ON a.id=p.article_id")
+    try:
+        with connect_redian() as c:
+            rows = list(c.execute(sql))
+    except Exception as e:  # noqa: BLE001
+        _log(f"热度窗口: 读题材失败 {e}")
+        rows = []
+    raw: dict[str, list] = defaultdict(list)
+    for title, pub, au, made in rows:
+        t = _parse(pub) or _parse(made)
+        k = topic_key(title or "")
+        if t and k:
+            raw[k].append((t, au))
+    resolve = _rollup(raw)
+    idx: dict[str, list] = defaultdict(list)
+    for k, lst in raw.items():
+        idx[resolve[k]].extend(lst)
+    data = dict(idx)
+    with _lock:
+        _CACHE["topic"] = (time.time(), data, resolve)
+    return data, resolve
+
+
+def topic_of(title: str) -> str:
+    """标题 → 归并后的题材键（碎片键会并回父键）。空串表示无法归类。"""
+    k = topic_key(title)
+    if not k:
+        return ""
+    _idx, resolve = _topic_index()
+    return resolve.get(k, k)
+
+
+# ---------------------------------------------------------------- 打分
 def verdict(score: float, data_ok: bool = True, conf: float | None = None) -> str:
     """窗口分 → 行动建议。
 
@@ -249,6 +382,15 @@ def clear_cache() -> None:
         _CACHE.clear()
 
 
+def topic_note(title: str) -> str:
+    """题材热度的一行说明，给决策页/日志看（无题材时返回空串）。"""
+    h = measure_topic(title)
+    if not h:
+        return ""
+    return (f"题材「{h.res_key}」{h.stage} · {h.posts} 篇/{h.authors} 个号 · "
+            f"加速比 {h.accel:g} · 剩余窗口 {h.remaining:.0%} · 热度 {h.score:g}")
+
+
 def _corpus(now: datetime) -> tuple[list[datetime], int, float]:
     """全库带盘链文章的发布时间表, 以及 (近48h篇数, 近期日均)。
 
@@ -286,6 +428,18 @@ def measure(res_key: str, xianyu: int = 0, now: datetime | None = None,
     lst = idx.get(res_key) or []
     if not lst:
         return Heat()
+    return _measure_list(
+        lst, key=res_key, xianyu=xianyu, now=now, demand_n=demand_n)
+
+
+def _measure_list(lst: list, *, key: str, xianyu: int = 0,
+                  now: datetime | None = None,
+                  demand_n: float | None = None,
+                  kind: str = "") -> Heat:
+    """`[(发布时间, 作者)]` → Heat。res_key 与题材两个入口共用同一套公式。
+
+    kind 只影响 note 的措辞（"个号发过"在题材维度是"个号在追"）。
+    """
     lst = sorted(lst)
     now = now or datetime.now()
     t0 = lst[0][0]
@@ -324,7 +478,7 @@ def measure(res_key: str, xianyu: int = 0, now: datetime | None = None,
         accel = min(recent_per_day / max(prior_rate, 0.15), 3.0)
 
     h = Heat(
-        res_key=res_key,
+        res_key=key,
         posts=len(lst),
         authors=len({a for _t, a in lst if a}),
         age_days=round(age, 2),
@@ -351,10 +505,67 @@ def measure(res_key: str, xianyu: int = 0, now: datetime | None = None,
     else:
         gap = f" · ⚠采集不足(近48h全库仅 {corpus_recent} 篇) → 本项不参与决策"
     demand_note = " · 需求信号已关闭(按中性 0.5 计)" if demand_n is not None else ""
-    h.note = (f"{h.stage} · 首发后 {h.age_days:.1f} 天 · 已被 {h.posts} 篇/"
-              f"{h.authors} 个号发过 · 近48h 新增 {h.recent48} 篇(加速比 {h.accel:g}) · "
+    if kind == "topic":
+        who = f"题材「{key}」已被 {h.posts} 篇 / {h.authors} 个号在追"
+    else:
+        who = f"已被 {h.posts} 篇/{h.authors} 个号发过"
+    h.note = (f"{h.stage} · 首发后 {h.age_days:.1f} 天 · {who} · "
+              f"近48h 新增 {h.recent48} 篇(加速比 {h.accel:g}) · "
               f"剩余窗口 {h.remaining:.0%} · 闲鱼 {h.xianyu} 条{gap}{demand_note}")
     return h
+
+
+def measure_topic(title: str, *, xianyu: int = 0, now: datetime | None = None,
+                  demand_n: float | None = None) -> Heat:
+    """按「题材」而不是盘链算热度 —— 追上同一个热点但各自换盘链的情况。
+
+    返回空 Heat 表示这个标题归不到题材（或该题材库里没数据）。
+    """
+    key = topic_of(title)
+    if not key:
+        return Heat()
+    idx, _resolve = _topic_index()
+    lst = idx.get(key) or []
+    if not lst:
+        return Heat()
+    return _measure_list(lst, key=key, xianyu=xianyu, now=now,
+                         demand_n=demand_n, kind="topic")
+
+
+def topic_over(text: str, h: Heat | None = None) -> str:
+    """题材过气拦截 —— 返回拦截原因, 不该拦返回空串。纯函数, 便于单测。
+
+    ★ 判据必须同时满足三条，缺一条就会误伤：
+      ① 已经在追的号 ≥ TOPIC_OVER_AUTHORS（默认 8）—— 少数几个号试水不算过气；
+      ② 累计篇数 ≥ TOPIC_OVER_POSTS（默认 20）—— 样本太少，加速比没有意义；
+      ③ 近 48h 加速比 < TOPIC_OVER_ACCEL（默认 0.7）—— 扩散已经停下来了。
+      只卡"尾声"是不够的：麦穗首发 9 天、剩余窗口 23%，stage 是"衰退期"，
+      按 remaining 判根本拦不住，但 15 个号追了 6 天、加速比 0.58 是明确的过气信号。
+    ★ 采集塌方(conf=0)时不给结论：这时"近 48h 新增少"可能是没采到，不是没人发。
+    """
+    if h is None:
+        h = measure_topic(text)
+    if not h or h.conf <= 0:
+        return ""
+    if h.authors < TOPIC_OVER_AUTHORS or h.posts < TOPIC_OVER_POSTS:
+        return ""
+    if h.accel >= TOPIC_OVER_ACCEL:
+        return ""
+    return (f"题材「{h.res_key}」已被 {h.authors} 个号追了 {h.posts} 篇, "
+            f"近48h 加速比 {h.accel:g}(< {TOPIC_OVER_ACCEL:g}) → 扩散已停, "
+            f"热度过了, 现在发是吃尾气")
+
+
+def topic_factor(title: str) -> float | None:
+    """题材级热度分 —— 只在"res_key 层面作者数已失真"时用于替换 heat 因子。
+
+    返回 None 表示照常按盘链算。盘链层 authors ≥ TOPIC_FACTOR_MIN_AUTHORS
+    时拥挤度惩罚本来就生效了，不需要题材层再兜一次。
+    """
+    h = measure_topic(title)
+    if not h or h.authors < TOPIC_FACTOR_MIN_AUTHORS:
+        return None
+    return h.score
 
 
 def rank(res_keys, xianyu_map: dict[str, int] | None = None,

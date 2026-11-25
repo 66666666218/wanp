@@ -791,9 +791,9 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 | 心跳 | POST | `/heartbeat` | `{card_key, machine_code}` | `{ok, expires_at, ts, sig}` |
 | 动作令牌 | POST | `/action_token` | `{card_key, machine_code, action, product, client_version}` | `{ok, ts, sig, expires_at, hb_sig}`（`hb_sig` 供客户端替代每日心跳，2026-11-04） |
 | 内容判定 | POST | `/policy/check` | `{card_key, machine_code, product, action, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
-| 选题打分 | POST | `/decide` | `{card_key, machine_code, product, account_id, client_version, candidates:[{article_id,title,blocks,factors,raw}]}`（2.1.4 的 `raw` 含 `res_key/pan_urls`） | `{items, weights, pass_line, hold_line}` |
+| 选题打分 | POST | `/decide` | `{card_key, machine_code, product, account_id, client_version, candidates:[{article_id,title,blocks,factors,raw}]}`（2.1.4 的 `raw` 含 `res_key/pan_urls`；2026-11-24 起 `heat` 按**题材**重算，过气题材进 `blocks` 判 skip） | `{items, weights, pass_line, hold_line}` |
 | 数据健康 | GET | `/data/health` | 无 | `{redian:{exists,rows,age_hours,size},memory:{...}}` |
-| 候选池 | POST | `/data/candidates` | `{card_key,machine_code,product,account_id,days,limit,keyword,min_read,exclude_ids,client_version}` | `{items:[{article_id,title,content,pan_urls,my_pan_urls,res_key,score,...}],data_age_hours,count}` |
+| 候选池 | POST | `/data/candidates` | `{card_key,machine_code,product,account_id,days,limit,keyword,min_read,exclude_ids,client_version}` | `{items:[{article_id,title,content,pan_urls,my_pan_urls,res_key,heat,score,...}],data_age_hours,count}` |
 | 数据重载 | POST | `/data/reload` | Header `X-Admin-Key` | `{ok:true}` |
 | 发布授权 | POST | `/publish/authorize` | `{card_key, machine_code, product, action, article_id, account_id, title, content, client_version}` | `{ok, verdict, reasons, token, content_sha, ts}` |
 | 云端生成 | POST | `/llm/generate` | `{card_key, machine_code, product, decision_token, title, content, ...}` | `{content, model, tokens}` |
@@ -801,6 +801,19 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 **候选池配额**：每卡每日按**实际返回条数**计（默认 5000，`CANDIDATE_DAILY_LIMIT`
 可调；0 = 不限制），单次最多 50 条、`days` 1~30。旧实现按请求的 `limit` 扣额度，
 决策页刷新 4 次就会耗尽 200 的日额度，2026-11-04 已修正。
+
+**候选池热度排序（2026-11-24）**：`score = 材料分 × max(0.15, heat/100)`，
+`heat` 为**题材级**热度（0-100，见下）。旧实现完全不用 heat，候选按阅读/质量排，
+实测 30 个候选里 14 个是剩余窗口 0% 的尾声，系统一直在吃尾巴。
+
+**题材级热度（2026-11-24）**：`/data/candidates` 与 `/decide` 的 heat 都按
+「题材」（标题归一后的资源本体）而不是单条盘链聚合。一个热点被 15 个号追发时，
+每个号各用自己的盘链，盘链层 `authors=1` 会让拥挤度惩罚失效（麦穗盘链层判
+"加速期"39.4 分，题材层 15 号/101 篇/加速比 0.59 判"衰退期"1.1 分）。
+过气判据三条同时满足（`TOPIC_GUARD_AUTHORS=8` / `TOPIC_GUARD_POSTS=20` /
+`TOPIC_GUARD_ACCEL=0.7`），命中后 `/decide` 把它写进 `blocks` 直接 skip ——
+只降 heat 分不够：权重 0.07 的因子从 39.4 掉到 1.1 只拉低 2.7 分，
+被 supply/bench 一顶照样过 62 分线。
 
 **生成令牌的 action**：`/llm/generate` 的 `decision_token` 必须由
 `/policy/check` 以 `action="generate"` 申请；用 `action="publish"` 申请的令牌

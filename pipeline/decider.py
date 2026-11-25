@@ -580,6 +580,7 @@ def tail_block(h) -> str | None:
     ★ 实测必要性(2026-10-21, 60 条候选): 17 条(28%)剩余窗口 ≤5%,
       首发 12.8~38.5 天前、已发 2~15 篇, 却占了总分前八里的五个位子 ——
       系统当时正在优先吃尾巴。砍掉后剩 43 条, 配额 6 篇/天完全够。
+    ★ 这一层只看**单条盘链**。跨盘链的同一题材要看 `topic_block`（2026-11-24）。
     """
     if not settings.tail_guard or not h:
         return None
@@ -589,6 +590,26 @@ def tail_block(h) -> str | None:
         return None
     return (f"生命周期已走完(首发 {h.age_days:.0f} 天前、已发 {h.posts} 篇、"
             f"剩余窗口 {h.remaining:.0%}), 现在发是吃尾巴")
+
+
+def topic_block(cd, th=None) -> str | None:
+    """题材级过气拦截 —— 同一个热点被很多号各用自己的盘链追发时用它。
+
+    ★ 为什么 tail_block 不够（2026-11-24 麦穗事故）：热度按盘链算，15 个号
+      各转存一次就是 15 个不同 share id，每条链上 authors=1，拥挤度惩罚
+      `1/(1+0.30*max(0,authors-2))` 永远满值 → 全库都在追的题材被判"加速期"。
+      麦穗首发 9 天、剩余窗口还有 23%，也根本触发不了"尾声"。
+      按题材聚合后：101 篇 / 15 个号 / 加速比 0.59 → 明确过气。
+    th: 已经在算 heat 因子时顺手算过的题材热度，传进来避免重复扫描。
+    """
+    if not getattr(settings, "topic_guard", True):
+        return None
+    try:
+        from pipeline import heat as _heat
+
+        return _heat.topic_over(cd.title or "", th)
+    except Exception:  # noqa: BLE001 - 题材算不出来不能拖垮决策
+        return None
 
 
 def today_entity_accounts() -> dict[str, set[int]]:
@@ -850,6 +871,7 @@ def _score_one(cd: Candidate, ctx: _EvalCtx, seen_res: set[str],
     # ★ conf 跟着采集状况走: 数据够 → 满权; 采集塌方但仍有样本 → 0.35 降级参考;
     #   样本太少 → 0 完全让位。降权而不是一刀切归零, 否则采集一抖这模块就废了。
     heat_h = None
+    topic_h = None
     try:
         from pipeline import heat as _heat
 
@@ -864,6 +886,21 @@ def _score_one(cd: Candidate, ctx: _EvalCtx, seen_res: set[str],
             if h.conf > 0:
                 factors.append(Factor("heat", "热度窗口", h.score, W_HEAT, h.note,
                                       h.conf))
+        # ★ 同一热点被多个号各用自己的盘链追发时, 盘链层的 authors 恒为 1,
+        #   拥挤度惩罚失效 → 题材级热度才是真实位置。只在这种情况替换, 其余
+        #   情况保留盘链口径(题材覆盖太宽会把"同一大类不同资源"误伤)。
+        if getattr(settings, "topic_heat_factor", True):
+            th = _heat.measure_topic(cd.title or "", xianyu=xy, demand_n=neutral)
+            topic_h = th
+            if th and th.conf > 0 and th.authors >= _heat.TOPIC_FACTOR_MIN_AUTHORS:
+                f = next((x for x in factors if x.key == "heat"), None)
+                if f is None:
+                    factors.append(Factor("heat", "热度窗口", th.score, W_HEAT,
+                                          th.note, th.conf))
+                else:
+                    f.score, f.note, f.conf = th.score, th.note, th.conf
+                # ★ 不覆盖 heat_h: 尾声拦截(tail_block)必须仍按**单条盘链**的
+                #   生命周期判 —— 题材覆盖更宽, 拿它判尾声会误伤同题材下的新资源。
     except Exception:  # noqa: BLE001 - 热度算不出来不能拖垮决策
         pass
 
@@ -916,6 +953,10 @@ def _score_one(cd: Candidate, ctx: _EvalCtx, seen_res: set[str],
     tail = tail_block(heat_h)
     if tail:
         blocks.append(tail)
+    # 题材级过气(多号拥挤 + 扩散停摆) → 同样硬拦。跨盘链口径, 补 tail 的盲区。
+    topic_ban = topic_block(cd, topic_h)
+    if topic_ban:
+        blocks.append(topic_ban)
     blocks += hard
 
     d = Decision(cd=cd, score=score, factors=factors, blocks=blocks, dem=dem)

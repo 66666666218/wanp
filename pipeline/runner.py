@@ -777,13 +777,16 @@ class _RewriteResult:
 
 
 def _rewrite_with_retry(ctx: _RunCtx, *, vstyle: str, temp, i: int,
-                        first_out) -> _RewriteResult:
+                        slot: int, first_out) -> _RewriteResult:
     """洗稿 + 闸门, 不过关自动重写一次。返回最后一次的产出与质检结果。
 
     ★ 闸门顺序不能改: 标题校准 → 成稿标题红线 → 跨平台/对标撞车 → 配图 →
       链接归一 → 原创度 → AI 味 → 历史去重。每一步都依赖前一步的产物。
     ★ 重试只针对"真的不合格"，attempt==1 时无条件 break —— 否则模型怎么改都
       不过关时会无限循环烧 token。
+    ★ i 是**全局版本号**(`base_no + 槽位`, 只用于日志/落库/slug)，slot 是**本轮
+      plan 内的下标**(从 1 开始)。`first_out` 是按本轮 plan 排列的，必须用 slot 取，
+      绝不能拿全局版本号当索引 —— 见下面 2026-11-24 事故注释。
     """
     cd, sw, art = ctx.cd, ctx.sw, ctx.art
     vimages = ctx.vimages
@@ -803,7 +806,16 @@ def _rewrite_with_retry(ctx: _RunCtx, *, vstyle: str, temp, i: int,
                 "标题里不要出现页数、电子书、资料包、PDF搬运等会被判为文档搬运的词。"
             )
         if attempt == 0 and first_out:
-            out = first_out[i - 1]
+            # ★ 2026-11-24 事故: 这里原来写的是 `first_out[i - 1]`, 而调用方传进来的
+            #   i 是 `base_no + 槽位`。`base_no = next_variant_no(article_id) - 1`,
+            #   也就是**历史最大版本号**。文章失败一次 → 下次 base_no 变大 →
+            #   i 越界 → IndexError('list index out of range') → 这版直接判失败 →
+            #   版本号再变大 …… 形成死循环：任何重试过的文章**永远出不了稿**，
+            #   每轮还照烧一遍 LLM token。
+            #   实测：麦穗(article 14326) variant_no 滚到 8、duangduang(13228) 滚到 18，
+            #   连续 20 条任务全是同一个错误。
+            #   first_out 只有 len(plan)(2~3) 项，索引必须是本轮槽位 slot-1。
+            out = first_out[slot - 1]
             if isinstance(out, Exception):
                 raise out
         else:
@@ -1071,8 +1083,9 @@ def process(
         db.upsert_task(t)
         try:
             # 3) 洗稿 + 闸门(不过关自动重写一次)
+            # no=全局版本号(日志/落库/slug)，i=本轮 plan 内下标(first_out 索引用)
             r = _rewrite_with_retry(run, vstyle=vstyle, temp=temp, i=no,
-                                    first_out=first)
+                                    slot=i, first_out=first)
             # 重试一次后新标题仍踩内容红线 → 这一版直接判失败, 不落盘也不投放。
             # 宁可少一版, 也不要把"文档搬运"标题送进草稿箱。
             if r.title_ban:

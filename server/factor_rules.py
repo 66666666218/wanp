@@ -269,12 +269,24 @@ def _cloud_memory(raw: dict) -> dict | None:
     return _factor("memory", sc, f"云端记忆: {note}", conf)
 
 
-def _cloud_heat(raw: dict, dem_raw: dict | None) -> dict | None:
-    """dem_raw 是 `_cloud_demand` 的原始结果（含 paid_n），不是 demand 因子。"""
+def _cloud_heat(raw: dict, dem_raw: dict | None) -> tuple[dict, str] | None:
+    """dem_raw 是 `_cloud_demand` 的原始结果（含 paid_n），不是 demand 因子。
+
+    返回 `(heat 因子, 题材过气拦截原因)`；拦截原因为空串表示不该拦。
+
+    ★ 优先按**题材**算（2026-11-24）：一个热点被 15 个号各用自己的盘链追发时，
+      盘链层 authors=1、拥挤度惩罚失效。麦穗实测盘链层判"加速期"39.4 分，
+      题材层 15 号/101 篇/加速比 0.59 判"衰退期"1.1 分。
+      题材归不到或扩散没到多号规模时，退回盘链口径。
+    ★ 过气必须回**硬拦截**而不是只降分：heat 权重只有 0.07，39.4→1.1 只降
+      2.7 分，被 supply/bench 一顶照样 publish（实测麦穗仍 72.1 分放行）。
+      安装版客户端本地没有 redian 库，题材拦截只能靠云端。
+    """
     if _cd is None or os.environ.get("CLOUD_DATA", "1") == "0":
         return None
     key = str(raw.get("res_key") or "")
-    if not key:
+    title = str(raw.get("title") or "")
+    if not key and not title:
         return None
     xy_on = raw.get("demand_xianyu")
     if xy_on is None:
@@ -283,15 +295,25 @@ def _cloud_heat(raw: dict, dem_raw: dict | None) -> dict | None:
     xianyu = int((dem_raw or {}).get("paid_n") or 0) if xy_on else 0
     # 需求源关闭时传 0.5 中性，避免把"没这个信号"当成"没人要"。
     neutral = None if xy_on else 0.5
+    h = None
     try:
-        h = _cd.heat_measure(key, xianyu=xianyu, demand_n=neutral)
+        h = (_cd.heat_topic(title, xianyu=xianyu, demand_n=neutral) if title
+             else None)
+        if not h or h.authors < _cd.TOPIC_FACTOR_MIN_AUTHORS:
+            h = _cd.heat_measure(key, xianyu=xianyu, demand_n=neutral) if key else h
     except Exception:  # noqa: BLE001
         return None
     if not h:
         return None
     if not h.conf:
         return None
-    return _factor("heat", h.score, h.note, h.conf)
+    over = ""
+    if title:
+        try:
+            over = _cd.heat_topic_over(title, h)
+        except Exception:  # noqa: BLE001 - 拦截判不出来不能拖垮打分
+            over = ""
+    return _factor("heat", h.score, h.note, h.conf), over
 
 
 def _signal(raw: dict, key: str) -> dict | None:
@@ -332,7 +354,17 @@ def factors_from_raw(raw: dict, policy_eval=None) -> tuple[list[dict], list[str]
     rk, hard = risk(raw, policy_eval)
     out.append(rk)
 
-    heat = _cloud_heat(raw, dem_raw) or _signal(raw, "heat")
-    if heat:
+    # ★ 题材过气走**硬拦截**而不是只降 heat 分：heat 权重 0.07，1.1 分对
+    #   72.1 的总分只影响 2.7 分，被 supply/bench 一顶照样过线（实测麦穗）。
+    cloud_heat = _cloud_heat(raw, dem_raw)
+    over = ""
+    if cloud_heat:
+        heat, over = cloud_heat
         out.append(heat)
+    else:
+        sig = _signal(raw, "heat")
+        if sig:
+            out.append(sig)
+    if over and over not in hard:
+        hard.append(over)
     return out, hard
