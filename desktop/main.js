@@ -8,6 +8,7 @@ const http = require("http");
 const net = require("net");
 const crypto = require("crypto");
 const proxyBridge = require("./proxy-bridge");
+const { createAutostart } = require("./autostart");
 
 app.setName("gzhzdfw-desktop");
 
@@ -18,6 +19,9 @@ let tray = null;
 let server = null;
 let port = 8787;
 let quitting = false;
+let startHidden = false;   // 开机自启时只常驻托盘，不弹主窗口
+let booted = false;        // boot() 走完（后端健康检查结束）才建窗，避免加载死地址
+let pendingShow = false;   // 启动期间用户来唤窗口，等 boot 建窗后立刻显示
 
 const isDev = !app.isPackaged || process.env.GZHZDFW_DEV === "1";
 const iconPath = path.join(__dirname, "build", "icon.png");
@@ -86,6 +90,23 @@ function dataHome() {
   // 开发时直接用项目目录（沿用现有 data/outputs）；打包后写用户目录
   return isDev ? path.join(__dirname, "..") : HOME;
 }
+
+// ---------------------------------------------------------------- 开机自启
+// 具体实现见 autostart.js（按 exe 路径注册 Run 项 + --hidden 标志）。
+const AUMID = isDev ? "com.gzhzdfw.desktop.dev" : "com.gzhzdfw.desktop";
+
+const autostart = createAutostart({
+  app,
+  isDev,
+  aumid: AUMID,
+  log,
+  // 都放 userData；开发用另一个文件名，避免调 dev 时把正式版的「已问过」置掉。
+  // 不跟 dataHome() 走：开发时 dataHome() 是仓库根目录，不该往仓库里写状态文件。
+  prefsFile: () => path.join(app.getPath("userData"),
+    isDev ? "desktop-prefs.dev.json" : "desktop-prefs.json"),
+});
+const autoStartEnabled = () => autostart.enabled();
+const setAutoStart = (on) => autostart.set(on);
 
 function isPortFree(p) {
   return new Promise((resolve) => {
@@ -263,13 +284,51 @@ function waitHealth(timeoutMs = 90000) {
 }
 
 function showWin() {
-  if (!win) {
-    createWindow();
+  if (!booted) {
+    // 后端还没起来：别在这时建窗（会 load 一个还连不上的 127.0.0.1），
+    // 记下来，boot() 建窗时直接显示。
+    pendingShow = true;
+    if (tray && !tray.isDestroyed()) {
+      try {
+        tray.displayBalloon({
+          title: "正在启动",
+          content: "后端正在启动，稍后会自动打开主界面。",
+        });
+      } catch (_) { /* 气泡失败不影响 */ }
+    }
     return;
   }
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
+  if (!win || win.isDestroyed()) {
+    // 隐藏自启期间用户双击图标 / 第二实例唤出：这里必须无条件显示
+    createWindow(true);
+  } else {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+    maybeAskAutoStart();
+  }
+}
+
+// 首次启动时问一次是否开机自启。只在窗口真正显示时问：
+// --hidden 的无人值守启动不打扰用户，等他下次自己打开时再问。
+function maybeAskAutoStart() {
+  if (!autostart.shouldAsk()) return;
+  const r = dialog.showMessageBoxSync(win || undefined, {
+    type: "question",
+    title: "开机自动启动",
+    message: "是否让「公众号二创工作台」开机自动启动？",
+    detail:
+      "开启后会在后台托盘运行（不弹窗口），自动为公众号续期，避免忘记启动导致掉线。\n"
+      + "随时可在托盘菜单「开机自动启动」里关闭。",
+    buttons: ["保持开启（推荐）", "暂不开启"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  // 先落选择再记「已问过」：万一中途进程被杀，最多再问一次，不会永远不问
+  setAutoStart(r === 0);
+  autostart.markAsked();
+  rebuildTrayMenu();
 }
 
 function isLocalUrl(u) {
@@ -443,7 +502,17 @@ app.on("login", (event, _wc, _details, authInfo, callback) => {
 });
 
 
-function createWindow() {
+function createWindow(showOnReady = true) {
+  // 幂等：启动早期（waitHealth 的 90 秒窗口内）用户双击图标会走 showWin()，
+  // boot() 之后也会调一次，两边都不能把窗口建两遍。
+  if (win && !win.isDestroyed()) {
+    if (showOnReady) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+    return win;
+  }
   win = new BrowserWindow({
     width: 1360,
     height: 900,
@@ -466,10 +535,19 @@ function createWindow() {
       navigateOnDragDrop: false,
       spellcheck: false,
       devTools: isDev,
+      // 自启后窗口一直隐藏，节流会让前端 4 秒轮询/健康检查降频
+      backgroundThrottling: false,
     },
   });
   win.loadURL(`http://127.0.0.1:${port}/`);
-  win.once("ready-to-show", () => win.show());
+  win.once("ready-to-show", () => {
+    // 隐藏启动时 ready-to-show 仍会触发（paintWhenInitiallyHidden 默认 true），
+    // 只是不 show —— 前端照常加载，后端照常跑续期。
+    if (showOnReady) {
+      win.show();
+      maybeAskAutoStart();
+    }
+  });
   win.on("close", (e) => {
     if (!quitting) {
       e.preventDefault();
@@ -515,46 +593,48 @@ async function restartServer() {
   }
 }
 
+function rebuildTrayMenu() {
+  if (!tray || tray.isDestroyed()) return;
+  const menu = Menu.buildFromTemplate([
+    { label: "打开主界面", click: showWin },
+    { type: "separator" },
+    { label: "重启后端", click: () => restartServer() },
+    { label: "打开数据目录", click: () => shell.openPath(dataHome()) },
+    { label: "打开日志", click: () => shell.openPath(path.dirname(LOG)) },
+    { type: "separator" },
+    {
+      label: "开机自动启动（后台续期）",
+      type: "checkbox",
+      checked: autoStartEnabled(),
+      click: (item) => {
+        setAutoStart(item.checked);
+        rebuildTrayMenu(); // 注册表被拒/被任务管理器禁用时勾选态要回读纠正
+      },
+    },
+    { type: "separator" },
+    {
+      label: "退出",
+      click: () => { quitting = true; app.quit(); },
+    },
+  ]);
+  tray.setToolTip("公众号二创工作台 · 只投草稿，永不群发");
+  tray.setContextMenu(menu);
+}
+
 function createTray() {
+  if (tray && !tray.isDestroyed()) {
+    rebuildTrayMenu();
+    return;
+  }
   try {
     tray = new Tray(nativeImage.createFromPath(iconPath));
   } catch (e) {
     log("托盘图标失败: " + e);
     return;
   }
-  const autoStart = () => {
-    try { return app.getLoginItemSettings().openAtLogin; } catch (_) { return false; }
-  };
-  const rebuild = () => {
-    const menu = Menu.buildFromTemplate([
-      { label: "打开主界面", click: showWin },
-      { type: "separator" },
-      { label: "重启后端", click: () => restartServer() },
-      { label: "打开数据目录", click: () => shell.openPath(dataHome()) },
-      { label: "打开日志", click: () => shell.openPath(path.dirname(LOG)) },
-      { type: "separator" },
-      {
-        label: "开机自启",
-        type: "checkbox",
-        checked: autoStart(),
-        click: (item) => {
-          try {
-            app.setLoginItemSettings({ openAtLogin: item.checked });
-            rebuild();
-          } catch (e) { log("设置自启失败: " + e); }
-        },
-      },
-      { type: "separator" },
-      {
-        label: "退出",
-        click: () => { quitting = true; app.quit(); },
-      },
-    ]);
-    tray.setToolTip("公众号二创工作台 · 只投草稿，永不群发");
-    tray.setContextMenu(menu);
-    tray.on("double-click", showWin);
-  };
-  rebuild();
+  // 监听器只在创建托盘时注册一次（之前写在 rebuild 里，每重建一次叠加一个）
+  tray.on("double-click", showWin);
+  rebuildTrayMenu();
 }
 
 function setupUpdater() {
@@ -570,20 +650,43 @@ function setupUpdater() {
   }
 }
 
+// 后端起不来时不能弹阻塞式原生框：开机自启是无人值守场景，没人点它，
+// 而 showErrorBox 是同步的，会把 server.on("exit") 的重启定时器一起卡死。
+function reportServerFailure(msg) {
+  log("后端启动失败: " + msg);
+  const text = `${msg}\n\n日志：${LOG}\n可尝试托盘菜单「重启后端」。`;
+  try {
+    if (tray && !tray.isDestroyed()) {
+      tray.displayBalloon({ iconType: "error", title: "后端启动失败", content: text });
+      return;
+    }
+  } catch (e) {
+    log("托盘气泡失败: " + e);
+  }
+  dialog.showErrorBox("后端启动失败", text);
+}
+
 async function boot() {
+  startHidden = process.argv.includes("--hidden");
   HOME = app.getPath("userData");
   LOG = path.join(HOME, "logs", "desktop.log");
   ensureHome();
-  log(`桌面端启动 dev=${isDev} home=${HOME}`);
+  log(`桌面端启动 dev=${isDev} home=${HOME} hidden=${startHidden}`);
   port = await pickPort(Number(process.env.GZHZDFW_PORT || 8787));
   startServer();
+  // 托盘先就位：后端慢/挂掉时能弹气泡，waitHealth 的等待期内也能响应双击。
+  // 托盘菜单第一次显示前先迁移旧版自启项，勾选态才准确。
+  autostart.migrateLegacy();
+  createTray();
   try {
     await waitHealth();
   } catch (e) {
-    dialog.showErrorBox("后端启动失败", `${e}\n\n日志：${LOG}\n可尝试托盘菜单「重启后端」。`);
+    reportServerFailure(String(e));
   }
-  createWindow();
-  createTray();
+  booted = true;
+  const showWinNow = !startHidden || pendingShow;
+  pendingShow = false;
+  createWindow(showWinNow);
   setupUpdater();
 }
 
@@ -598,11 +701,21 @@ ipcMain.handle("open-mp-editor", async (_e, accountId) => {
   }
 });
 
+// 显式 AUMID：开机自启项名（我们另外显式传了 name）、托盘气泡、任务栏分组都靠它。
+// signAndEditExecutable:false 让 exe 资源仍是 Electron 默认信息，不显式设置会
+// 回落到 electron.app.Electron，和别的 Electron 应用撞名。
+try {
+  app.setAppUserModelId(AUMID);
+} catch (e) {
+  log("设置 AUMID 失败: " + e);
+}
+
 const got = app.requestSingleInstanceLock();
 if (!got) {
   app.quit();
 } else {
-  app.on("second-instance", showWin);
+  // 回调签名是 (event, argv, workingDirectory)：显式包一层，避免把 argv 传给 showWin
+  app.on("second-instance", () => showWin());
   app.whenReady().then(boot).catch((e) => {
     dialog.showErrorBox("启动失败", String(e));
     app.quit();
