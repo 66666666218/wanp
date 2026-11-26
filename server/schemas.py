@@ -193,3 +193,22 @@ class MpProxyMetaIn(BaseModel):
 
 class AlertMuteIn(BaseModel):
     hours: float = Field(12, ge=0.1, le=720, description="静默小时数")
+
+
+# ---------------------------------------------------------------- 定时发表
+class PublishScheduleIn(BaseModel):
+    """建一条定时发表。
+
+    ★ mode=mass 时必须同时给 confirm_mass=true —— 群发推全部粉丝且消耗
+      订阅号每月 4 次额度，要求前端做二次勾选，后端再校验一次。
+    """
+
+    account_id: int = Field(0, description="目标公众号 id；0 = 默认 mp 号")
+    appmsgid: str = Field(..., min_length=1, max_length=64,
+                          description="草稿箱里的 appmsgid")
+    mode: str = Field("publish", pattern="^(publish|mass)$",
+                      description="publish = 发表(进推荐流) / mass = 群发")
+    at: str = Field("", max_length=40,
+                    description='YYYY-MM-DD HH:MM；空 = 尽快(1 分钟后)')
+    task_id: int = Field(0, ge=0, description="rewrite_tasks.id，用于补标题/白名单")
+    confirm_mass: bool = Field(False, description="群发必须显式 true")

@@ -793,3 +793,59 @@ export interface CloudLicenseResp {
   server: string;
   product: string;
 }
+
+/* ------------------------------------------------------------ 定时发表 */
+export interface PublishSchedule {
+  id: number;
+  account_id: number;
+  appmsgid: string;
+  task_id: number;
+  article_id: number;
+  html_path: string;
+  title: string;
+  mode: "publish" | "mass";
+  confirm_mass: boolean;
+  due_at: number;
+  status: "pending" | "running" | "sent" | "failed" | "unknown" | "canceled" | string;
+  attempts: number;
+  next_try_at: number;
+  clicked_at: number;
+  /** 是否已真的点过提交按钮 —— true 就永不自动重试 */
+  clicked: boolean;
+  lease_until: number;
+  last_error: string;
+  result: string;
+  sent_at: number;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface PublishStats {
+  pending: number;
+  running: number;
+  sent: number;
+  failed: number;
+  unknown: number;
+  canceled: number;
+  /** 累计已群发篇数 —— ★ 不是「本月剩余额度」 */
+  mass_sent: number;
+  next_due: number;
+}
+
+export interface PublishStatus {
+  enabled: boolean;
+  allow_freepublish: boolean;
+  allow_mass: boolean;
+  thread_alive: boolean;
+  running: boolean;
+  scan_sec: number;
+  max_attempts: number;
+  started_at: number;
+  last_run: number;
+  last_finished: number;
+  last_error: string;
+  last_results: { id: number; ok: boolean; verdict: string; error?: string; title?: string }[];
+  stats: PublishStats;
+  note: string;
+}

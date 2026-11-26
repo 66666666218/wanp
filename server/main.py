@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from config.settings import settings
 from core.log import setup as log_setup
 from server import cloud_license_scheduler
+from server.publish_scheduler import scheduler as publish_scheduler
 from server.renew_scheduler import scheduler as renew_scheduler
 from server.routers import (
     accounts,
@@ -40,6 +41,7 @@ from server.routers import (
     llm,
     mp,
     nurture,
+    publish,
     rewrite,
     system,
     tasks,
@@ -126,9 +128,12 @@ def create_app() -> FastAPI:
         # 桌面版通过 GZH_AUTO_RENEW=1 开启；CLI/测试默认关闭
         renew_scheduler.start()
         cloud_license_scheduler.scheduler.start()
+        # 定时发表：WX_ALLOW_FREEPUBLISH=0 时 start() 直接返回，线程不存在
+        publish_scheduler.start()
         try:
             yield
         finally:
+            publish_scheduler.stop()
             cloud_license_scheduler.scheduler.stop()
             renew_scheduler.stop()
 
@@ -139,7 +144,8 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="gzhzdfw API",
         version=system.VERSION,
-        description="公众号选题二创流水线 —— 只投草稿, 永不群发",
+        description=("公众号选题二创流水线 —— 默认只投草稿; "
+                     "定时发表需显式开启 WX_ALLOW_FREEPUBLISH=1"),
         docs_url="/api/docs" if docs_on else None,
         redoc_url=None,
         openapi_url="/api/openapi.json" if docs_on else None,
@@ -179,6 +185,8 @@ def create_app() -> FastAPI:
             or (path == "/api/nurture" and method not in ("GET", "HEAD"))
             or (path.startswith("/api/tasks/")
                 and (path.endswith("/push") or path.endswith("/push-all")))
+            # ★ 定时发表会真的把内容发出去，安装版必须和投放同级别卡密校验
+            or path.startswith("/api/publish")
         )
         if not sensitive:
             return None
@@ -255,7 +263,7 @@ def create_app() -> FastAPI:
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
                 tasks, jobs_router, mp, license_router, cloud_license_router,
-                team, backup, alerts, llm):
+                team, backup, alerts, llm, publish):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)

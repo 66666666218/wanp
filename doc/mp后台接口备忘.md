@@ -129,6 +129,68 @@ window.wx.cgiData = {
   不用额外文件（`MP_INTERACTIONS_LIMIT` 可再限每号篇数，0=不限）
 - 失败：单号失败只跳过该号；**一个号都没成功时不写 `last_interactions`**，下轮自动重试
 
+## 自动发表 / 群发（2026-11-26 新增，自研调度 + Playwright 点按钮）
+
+微信后台**没有**「文章定时」字段；官方 `freepublish/submit` 也**没有时间参数**，且要 AppSecret。
+`pre_timesend_set` 是**直播间预约**字段，不是文章定时（`set_time.vue` 文案写着「群发直播」）。
+所以只能在本地调度到点、再去点编辑器里的真实按钮。
+
+### 两个按钮（证据：`logs/appmsg_edit_v2_gray_fe.js`）
+
+| 动作 | 选择器 | 特性 |
+|---|---|---|
+| 发表（进推荐流、不推粉丝、不占额度） | `#js_publish_freely` | 响应留在原页 |
+| 群发（推全部粉丝、订阅号每月 4 次） | `#js_send` | 通过后**整页跳转** `/cgi-bin/masssendpage?t=mass/send&type=10&appmsgid=` |
+
+`#js_send` 比保存多三道：头像昵称完整性校验（`showProfileCompleteDialog`）→ 法务自检 →
+首次 `setprotocolsign`。任一弹窗出现都不要硬点，记文案后中止。
+
+### 预检（不开浏览器就能判能不能发）
+
+```
+POST /cgi-bin/masssend?t=ajax-response&for_check=1&is_release_publish_page=1
+form: appmsgid=<id>
+```
+
+- `ret=0` **只代表「可以发」**，不等于已发。响应 URL 带 `for_check=1` 的必须排除，
+  不能当成发表结果（`mp_publish._is_for_check`）。
+- `ret!=0` 时一定还没点过提交 → 可以安全重试。
+
+### 编辑器地址
+
+```
+/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0&appmsgid=<id>&token=..&lang=zh_CN
+```
+
+选择器：正文 `.rich_media_content .ProseMirror`、标题二次核对 `.title-editor__input .ProseMirror`。
+
+### 三态判定表
+
+| 情况 | verdict | 自动重试 |
+|---|---|---|
+| 预检 / 标题 / 闸门失败，**未点击** | `failed` | 可（≤ `PUBLISH_MAX_ATTEMPTS`） |
+| 已点击，收到 `ret==0` 或成功提示 | `sent` | 否 |
+| 已点击，明确错误码 | publish → `failed`（可重试）；mass → `unknown` | mass 一律不重试 |
+| 已点击，发表后跳到 `appmsgpublish` | `sent` | 否 |
+| 已点击，**群发**跳到 `masssendpage` | `unknown`（最终提交在另一页完成，这边看不见） | **否，转人工** |
+| 已点击，超时 / 断网 / 崩溃 / 看不懂的弹窗 | `unknown` | **否，转人工 + 告警** |
+
+### 幂等（比准时重要得多）
+
+- 点提交**之前**写 `clicked_at`；`clicked_at>0` 的**永不自动重试**，无论结果是 failed 还是 unknown。
+- 崩溃遗留的 `running` 一律落 `unknown`（`recover_stale`），**绝不重排**。宁可少发一篇转人工，也不能发两遍。
+- 只有「没点过就失败」的才按 `300s × 已尝试次数` 退避重试。
+
+### 抓包工具
+
+```bash
+python tools/probe_publish.py --account 1 --appmsgid <id> --mode publish
+```
+
+默认**不点任何按钮**，打到「按钮可见即停」，输出 `logs/publish_probe_<ts>.json`：
+DOM 快照、按钮 exists/visible/disabled、`wx.cgiData` 关键字段、可见弹窗、HTTP 预检结果。
+只有显式 `--go --i-understand` 才会真点。
+
 ## 错误码
 | 码 | 含义 | 处理 |
 |---|---|---|

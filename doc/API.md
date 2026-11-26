@@ -120,6 +120,11 @@
 | 确认告警 | POST | `/alerts/{id}/ack` | 条件仍存在也不会重复打开 |
 | 解决告警 | POST | `/alerts/{id}/resolve` | |
 | 静默告警 | POST | `/alerts/{id}/mute` | body: `{"hours": 12}` |
+| 定时发表状态 | GET | `/publish/status` | 双开关 / 调度线程 / 累计已群发 |
+| 定时任务列表 | GET | `/publish/schedules` | `?status=&account_id=&limit=&offset=` |
+| 建定时任务 | POST | `/publish/schedules` | 开关关闭 409；mass 需二把钥匙 + confirm |
+| 取消定时任务 | POST | `/publish/schedules/{id}/cancel` | 仅 pending 可取消 |
+| 立即执行 | POST | `/publish/schedules/{id}/now` | **会真的发出去**，同步返回 verdict |
 
 ---
 
@@ -218,7 +223,7 @@
 - `account_id` 为空 = 该任务记录的目标号。
 - 成功返回 `{"ok": true, "media_id": "...", "account_name": "...", "message": "草稿已创建"}`。
 - 同一号重复投会被拒绝；确需再建一份走 CLI `--force`。
-- **只建草稿，绝不群发。**
+- **只建草稿**。到点自动发表/群发是另一条链路（`/publish/*`，默认关闭），不在这里做。
 
 ### POST `/tasks/push-all` — 批量投草稿
 
@@ -769,9 +774,115 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 
 ---
 
+## 定时发表 `/publish/*`（2026-11-26 新增）
+
+> ★ 这是全项目唯一会**真的把内容发出去**的链路。默认关闭，三层约束：
+> ① 总开关 `WX_ALLOW_FREEPUBLISH=1`；② 群发第二把钥匙 `PUBLISH_ALLOW_MASS=1`
+> 且每条任务 `confirm_mass=true`；③ 安装版在 `_license_block` 里 `/api/publish` 走卡密校验。
+
+微信后台没有「文章定时」字段，官方 `freepublish/submit` 也没有时间参数（还需 AppSecret）。
+所以是**自研调度到点 + Playwright 点真实按钮**（`publishers/mp_publish.py`）。
+
+### GET `/publish/status` — 调度器状态
+
+```json
+{
+  "enabled": true, "allow_freepublish": true, "allow_mass": false,
+  "thread_alive": true, "running": false, "scan_sec": 60, "max_attempts": 3,
+  "last_run": 1793230538.13, "last_finished": 1793230541.02, "last_error": "",
+  "last_results": [],
+  "stats": {"pending": 1, "running": 0, "sent": 7, "failed": 1, "unknown": 0,
+            "canceled": 0, "mass_sent": 2, "next_due": 1793234138.0},
+  "note": "定时发表已开启：只执行在网页/CLI 里显式建过的任务。"
+}
+```
+
+- `stats.mass_sent` 是**累计已群发篇数，不是本月剩余额度**——官方只给累计 `app_msg_sent_cnt`。
+- `enabled=false` 时调度线程根本不存在，`start()` 直接返回。
+
+### GET `/publish/schedules` — 任务列表
+
+**Query**：`status`（逗号分隔，空=全部）、`account_id`、`limit`（1–500，默认 100）、`offset`。
+
+```json
+{"items": [{
+  "id": 4, "account_id": 1, "appmsgid": "1000000123", "task_id": 88, "article_id": 5012,
+  "title": "某标题", "mode": "publish", "confirm_mass": false, "due_at": 1793230538.13,
+  "status": "pending", "attempts": 0, "next_try_at": 0, "clicked_at": 0, "clicked": false,
+  "last_error": "", "result": "", "sent_at": 0, "created_by": "local"
+}], "count": 1}
+```
+
+### POST `/publish/schedules` — 建定时任务
+
+```json
+{"account_id": 1, "appmsgid": "1000000123", "mode": "publish",
+ "at": "2026-11-26 20:30", "task_id": 88, "confirm_mass": false}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `appmsgid` | 必填，草稿箱里的 appMsgId（`rewrite_tasks.draft_media_id`） |
+| `mode` | `publish`（发表，默认） / `mass`（群发） |
+| `at` | `YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY/MM/DD HH:MM`；空 = 1 分钟后 |
+| `task_id` | 可选，成稿记录 id；带上才会补 `article_id`（卡密令牌用）与 `html_path`（内容 SHA 用） |
+| `confirm_mass` | `mode=mass` 时**必须** `true`，否则 400 |
+
+错误：总开关关 → 409；mass 但 `PUBLISH_ALLOW_MASS=0` → 409；草稿不在箱 → 404；
+同一草稿已有一条在途 → 409（部分唯一索引 `ux_publish_active`）。
+
+建任务时会先 `mp_draft.get_draft_item` 核对草稿仍在箱、标题快照一致；不一致直接拒绝。
+
+### POST `/publish/schedules/{id}/cancel` — 取消
+
+仅 `pending` 可取消，其它状态 404。返回 `{"ok": true}`。
+
+### POST `/publish/schedules/{id}/now` — 立即执行
+
+**同步返回，会真的发出去。** 仍然走完整闸门（开关、mass 二把钥匙、卡密、标题核对、外链审计）。
+
+```json
+{"ok": true, "id": 4, "verdict": "sent", "step": "结果判定",
+ "mode": "publish", "account_id": 1, "title": "某标题"}
+```
+
+`verdict` 三态：
+
+| verdict | 含义 | 是否自动重试 |
+|---|---|---|
+| `sent` | 收到 `ret=0`、成功文案，或发表后跳到 `appmsgpublish` | 否 |
+| `failed` | 未点击就失败（预检/标题/闸门） | **仅 publish**，≤ `PUBLISH_MAX_ATTEMPTS` |
+| `unknown` | 已点击但超时/断网/看不懂的弹窗；**群发跳到 `masssendpage` 也算**（最终提交在另一页完成，看不见） | **否，转人工** |
+| `blocked` | 被开关/合规/卡密拦下 | 否 |
+
+`sent` / `running` 的任务再点 now → 409。
+
+### 幂等保证（比准时更重要）
+
+- 点提交**之前**写 `clicked_at`；`clicked_at>0` 的任务**永不自动重试**。
+- 进程崩溃遗留的 `running` 一律落 `unknown`（`recover_stale`），绝不重排。
+- 只有「没点过就失败」的任务才按 `300s × 已尝试次数` 退避重试。
+- 每条结果写 `alerts`（`kind=publish`）+ `team.audit` + 可选 webhook（飞书/ServerChan）。
+
+### 配置
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `WX_ALLOW_FREEPUBLISH` | `0` | 总开关；关闭时调度线程不启动、所有写接口 409 |
+| `PUBLISH_ALLOW_MASS` | `0` | 群发第二把钥匙 |
+| `PUBLISH_SCAN_SEC` | `60` | 扫描间隔（最小 15） |
+| `PUBLISH_MAX_ATTEMPTS` | `3` | 未点击失败的重试上限 |
+
+CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--cancel`。
+
+---
+
 ## 约定与安全边界
 
-1. **只建草稿**：全项目没有 `freepublish` / `masssend` 调用；`WX_ALLOW_FREEPUBLISH` 默认 0。
+1. **默认只建草稿**：`WX_ALLOW_FREEPUBLISH=0`（默认）时全项目不会调用
+   `freepublish` / `masssend`，调度线程不启动、`/publish/*` 写接口一律 409，功能等同不存在。
+   显式开启后走 `/publish/*` 的定时发表/群发（**双开关 + 群发逐条确认 + 点过提交永不重试**），
+   且 `publishers/mp_draft.py` 里依旧不出现上述任何一个接口（`tests/test_mp_publish.py` 有护栏）。
 2. **链接审计在路由之前**：无论官方 API 还是 mp 后台，标题+摘要+正文出现非我方网盘链一律拒绝投放。
 3. **账号不许退回默认**：指定了 `account_id` 而该号没有凭证/登录态时直接报错，不会投到别的号。
 4. **防重复投**：按 `rewrite_tasks.pushed_accounts` 判断；`push-all` 也会跳过已投号。

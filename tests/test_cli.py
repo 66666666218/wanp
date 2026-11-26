@@ -34,6 +34,7 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "stats": (),
     "rm": ("id",),
     "cron": (),
+    "publish": (),
     "clean": (),
     "rescan": (),
     "decide": (),

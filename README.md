@@ -1,6 +1,7 @@
 # gzhzdfw · 公众号选题二创流水线
 
-公众号文章采集 → 洗稿二创 → 网盘链接换成你自己的 → 投放**你的公众号草稿箱**（只建草稿，不群发）。
+公众号文章采集 → 洗稿二创 → 网盘链接换成你自己的 → 投放**你的公众号草稿箱**
+（默认只建草稿；定时自动发表/群发需显式开启，见下文「定时发表」）。
 
 数据源直接复用你正在跑的 **redian** 项目（只读其 SQLite，不改动任何数据）：
 redian 已监控 2052 篇文章、其中 **890 篇已完成网盘转存换链**，本项目吃这份现成成果，只补它缺的「抓全文 + 洗稿 + 投草稿」后半段。
@@ -34,6 +35,14 @@ python main.py push-pending             # 批量投进草稿箱(自动跳过已�
 python main.py rm 2035            # 删掉记录重跑(文件保留)
 python main.py rescan             # 用当前规则重扫已出稿(检测规则改过之后必跑)
 python main.py clean --days 30    # 清理 outputs/ 旧成稿(默认只报告, 加 --apply 才删)
+
+# 6.2) 定时发表(★ 默认关闭; 开启前先在 .env 设 WX_ALLOW_FREEPUBLISH=1)
+python main.py publish --status   # 看双开关/调度线程/累计已群发
+python main.py publish --list     # 看所有定时任务
+python main.py publish --add --account 1 --appmsgid <草稿id> --mode publish --at "2026-11-26 20:30"
+python main.py publish --run      # 跑一轮(给系统计划任务调; 服务在跑时会被线程自动扫)
+python main.py publish --now 4    # 立即执行某条(会真的发出去)
+python main.py publish --cancel 4 # 取消一条还没执行的
 
 # 6.5) 养号稿 + 多账号
 python main.py nurture --status   # 看节奏/倒计时(默认每 3 天一篇)
@@ -69,6 +78,7 @@ server/            FastAPI + uvicorn, 全部接口在 /api/*
 | **智能决策** | 60 条候选的八因子条形图、结论（发/存着/弃）、拦截原因、理由链；可按方案出稿或出稿并投放 |
 | **选稿洗稿** | 按关键词/天数筛候选，勾选后定版数、文风、排版、改写模式，提交后台任务 |
 | **成稿管理** | 按文章折叠的版本列表，手机样式预览、挑版、投草稿、删除重跑、批量投（仅安全版） |
+| **定时发表** | 到点自动点公众号后台的「发表」或「群发」；默认关闭，群发需第二把钥匙 + 逐条确认 |
 | **养号稿** | 节奏/倒计时/上次下次、生成（可指定立意/版数）、历史稿列表与预览 |
 | **设置自检** | 公众号账号管理（多号）、连通性检测、洗稿参数、草稿箱状态、路径、API_TOKEN |
 
@@ -252,6 +262,8 @@ redian(只读)             gzhzdfw(本项目)
 | `pipeline/rewriter.py` | DeepSeek 洗稿；≥800 字走改写，<800 字走扩写 |
 | `pipeline/formatter.py` | 微信内联样式 HTML + 手机预览页 |
 | `publishers/wechat_draft.py` | token → 传图 → draft/add → 回读核验（**无群发实现**） |
+| `publishers/mp_publish.py` | 到点发表/群发：预检 → 标题二次核对 → 点真实按钮 → 三态判定（默认关闭） |
+| `server/publish_scheduler.py` | 定时发表调度线程；**点过提交永不重试**，崩溃遗留一律转人工 |
 
 ## 三个关键设计
 
@@ -1404,7 +1416,7 @@ VBS 里 `Run(cmd, 0, True)` 的 `0` = `SW_HIDE`，在进程创建阶段就不建
 2. 本机出口 IP 加入：公众号后台 → 设置与开发 → 基本配置 → **IP白名单**
 3. `.env` 填 `WX_APPID` / `WX_APPSECRET`，然后 `python main.py check` 验证
 
-满足后 `python main.py push <id>` 即投到草稿箱，**最终发布仍需你在公众号后台人工确认**。
+满足后 `python main.py push <id>` 即投到草稿箱。默认到此为止，**最终发布仍需你在公众号后台人工确认**。
 
 ### 同一篇稿子投第二个号要显式确认
 
@@ -1422,6 +1434,37 @@ python main.py push 12 --account 1 --force    # 投过的号再投一次(会出�
 
 拒绝时给的是平台侧的真实风险，不是一句"操作被拒绝"：
 "同一篇内容出现在多个号里，平台侧容易判定为同源矩阵。"
+
+## 定时发表（默认关闭，两道钥匙）
+
+微信后台**没有**「文章定时」字段，官方 `freepublish/submit` 也没有时间参数。所以这里是
+**本地调度到点 + Playwright 去点编辑器里的真实按钮**。
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `WX_ALLOW_FREEPUBLISH` | `0` | 总开关。关着时调度线程根本不存在，`/api/publish/*` 写接口一律 409 |
+| `PUBLISH_ALLOW_MASS` | `0` | 群发第二把钥匙。群发推全部粉丝、订阅号每月 4 次，且每条任务还要单独勾 `confirm_mass` |
+
+| 模式 | 点什么 | 后果 |
+|---|---|---|
+| 发表 | `#js_publish_freely` | 进推荐流，**不推粉丝、不占群发额度** |
+| 群发 | `#js_send` | 推给全部粉丝，消耗每月 4 次额度，无法撤回 |
+
+**幂等优先于准时**：点提交前先落库「已点过」，此后无论成功、失败还是超时都**永不自动重试**；
+进程崩溃遗留的「执行中」一律标成「结果未知」转人工。宁可少发一篇，也不能同一篇发两遍。
+只有「还没点提交就失败」（预检没过、标题被改、闸门拦截）才会退避重试，上限 `PUBLISH_MAX_ATTEMPTS`。
+
+开通步骤：
+
+```bash
+# 1) .env 里设 WX_ALLOW_FREEPUBLISH=1（要群发再加 PUBLISH_ALLOW_MASS=1），重启服务
+# 2) 先抓一次包确认真实按钮/弹窗（默认只读，不点提交）
+python tools/probe_publish.py --account 1 --appmsgid <草稿id> --mode publish
+# 3) 网页「成稿管理 → 已投版本 → 定时发表」，或 CLI：
+python main.py publish --add --account 1 --appmsgid <id> --mode publish --at "2026-11-26 20:30"
+```
+
+回滚：把 `WX_ALLOW_FREEPUBLISH` 改回 `0` 并重启，功能等同不存在。
 
 ## 合规提醒
 

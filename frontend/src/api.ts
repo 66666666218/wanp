@@ -31,6 +31,8 @@ import type {
   NurtureResponse,
   OutboundIp,
   ProbeResponse,
+  PublishSchedule,
+  PublishStatus,
   Quota,
   RenewSchedulerStatus,
   SourceHealth,
@@ -513,6 +515,47 @@ export const api = {
     request<{ ok: boolean }>(`/backups/${encodeURIComponent(name)}`, {
       method: "DELETE",
     }),
+
+  // ---------------------------------------------------------------- 定时发表
+  /** 调度器状态 + 双开关 + 累计已群发数 */
+  publishStatus: () => request<PublishStatus>("/publish/status"),
+
+  publishSchedules: (status = "", accountId?: number | null) =>
+    request<{ items: PublishSchedule[]; count: number }>(
+      `/publish/schedules?${q({
+        status,
+        limit: 200,
+        ...(accountId !== undefined && accountId !== null ? { account_id: accountId } : {}),
+      })}`,
+    ),
+
+  /** 建定时；mass 必须带 confirm_mass=true，且 PUBLISH_ALLOW_MASS=1 */
+  createPublishSchedule: (body: {
+    account_id: number;
+    appmsgid: string;
+    mode: "publish" | "mass";
+    at: string;
+    task_id?: number;
+    confirm_mass?: boolean;
+  }) =>
+    request<{ ok: boolean; id: number; due_at: number; title: string; account_id: number; mode: string }>(
+      "/publish/schedules",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  cancelPublishSchedule: (id: number) =>
+    request<{ ok: boolean }>(`/publish/schedules/${id}/cancel`, { method: "POST" }),
+
+  runPublishNow: (id: number) =>
+    request<{
+      ok: boolean;
+      verdict: string;
+      step?: string;
+      error?: string;
+      mode?: string;
+      title?: string;
+      account_id?: number;
+    }>(`/publish/schedules/${id}/now`, { method: "POST" }),
 
   /** 下载备份（带 Bearer，不能直接用 <a href>） */
   downloadBackup: async (name: string) => {

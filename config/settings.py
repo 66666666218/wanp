@@ -150,8 +150,17 @@ class Settings:
     wx_appid: str = field(default_factory=lambda: _get("WX_APPID", ""))
     wx_appsecret: str = field(default_factory=lambda: _get("WX_APPSECRET", ""))
     wx_author: str = field(default_factory=lambda: _get("WX_AUTHOR", ""))
-    # 安全阀: 只有显式置 1 才允许调用 freepublish, 默认永远为 0
+    # 安全阀: 只有显式置 1 才允许自动发表(见 publishers/mp_publish.py), 默认永远为 0
     wx_allow_freepublish: bool = field(default_factory=lambda: _get("WX_ALLOW_FREEPUBLISH", "0") == "1")
+    # 群发的第二把钥匙: 只有 wx_allow_freepublish 且本项都为 1, 群发才可能执行,
+    # 且每条定时还要 confirm_mass=1(逐条显式确认)。默认 0。
+    publish_allow_mass: bool = field(
+        default_factory=lambda: _get("PUBLISH_ALLOW_MASS", "0") == "1")
+    # 发表调度器扫描间隔(秒)与"未点击失败"的最大自动重试次数。
+    publish_scan_sec: int = field(
+        default_factory=lambda: int(_get("PUBLISH_SCAN_SEC", "60") or 60))
+    publish_max_attempts: int = field(
+        default_factory=lambda: int(_get("PUBLISH_MAX_ATTEMPTS", "3") or 3))
     wx_source_url: str = field(default_factory=lambda: _get("WX_SOURCE_URL", ""))
     # 微信 API 的出口方式 —— 用来根治家宽动态 IP 导致的 40164。
     # ★ 首选 WX_PROXY(正向代理): HTTPS 走 CONNECT 隧道, 中转机只看到你连了

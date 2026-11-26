@@ -210,11 +210,18 @@ def test_cloud_topic_over_matches_local_thresholds():
 # ---------- 4. 接入决策链 ----------
 
 def _cloud_db_with_maisui(tmp_path, monkeypatch):
-    """造一个「麦穗与羊被 15 个号追了 101 篇、已经减速」的 redian 快照。"""
+    """造一个「麦穗与羊被 15 个号追了 101 篇、已经减速」的 redian 快照。
+
+    ★ 时间基准必须取**运行时**当前整点，不能钉死某个日期：`factors_from_raw`
+      内部调 `cloud_heat` 时不给 `now`，用的是真实 `datetime.now()`。原先写死
+      `2026-11-24 12:00` 的数据在 11-26 之后落到 48h 窗口之外，整库样本被判
+      「采集塌方」(conf=0) → 不给题材结论 → 用例假失败（2026-11-26 实际踩到）。
+      返回 `now`，调用方断言时用同一个基准。
+    """
     import sqlite3
 
     p = tmp_path / "redian.db"
-    now = datetime(2026, 11, 24, 12, 0, 0)
+    now = datetime.now().replace(minute=0, second=0, microsecond=0)
     fmt = "%Y-%m-%d %H:%M:%S"
     titles = ["麦穗与羊", "麦穗与羊 原稿", "麦穗与羊原稿PDF哪里找",
               "《麦穗与羊》原稿（可下载）", "麦穗与羊看哭了多少人"]
@@ -246,15 +253,15 @@ def _cloud_db_with_maisui(tmp_path, monkeypatch):
     monkeypatch.setenv("REDIAN_DB", str(p))
     monkeypatch.delenv("CLOUD_DATA", raising=False)
     cloud_heat.clear_cache()
-    return p
+    return now
 
 
 def test_cloud_heat_prefers_topic_over_res_key(tmp_path, monkeypatch):
     """盘链层每条链 authors=1（看不穿换链洗稿），题材层才能还原真实拥挤度。"""
-    _cloud_db_with_maisui(tmp_path, monkeypatch)
-    th = cloud_heat.measure_topic("麦穗与羊 原稿", now=datetime(2026, 11, 24, 12))
+    now = _cloud_db_with_maisui(tmp_path, monkeypatch)
+    th = cloud_heat.measure_topic("麦穗与羊 原稿", now=now)
     assert th.authors == 15 and th.posts == 66
-    rh = cloud_heat.measure("m0", now=datetime(2026, 11, 24, 12))
+    rh = cloud_heat.measure("m0", now=now)
     assert rh.authors == 1
     assert cloud_heat.topic_over("麦穗与羊 原稿", th)
 
@@ -264,8 +271,11 @@ def test_factors_from_raw_blocks_over_topic_without_signal(tmp_path, monkeypatch
 
     heat 权重只有 0.07：39.4→1.1 只拉低 2.7 分，被 supply/bench 一顶照样
     publish（实测麦穗 72.1 分放行）。所以它必须进 hard，而不是只降分。
+
+    ★ 这个用例**故意不给 now**（`factors_from_raw` 也就拿不到），
+      所以 fixture 必须按运行时当前时间造数 —— 详见 `_cloud_db_with_maisui`。
     """
-    _cloud_db_with_maisui(tmp_path, monkeypatch)
+    now = _cloud_db_with_maisui(tmp_path, monkeypatch)
     from server import factor_rules
 
     raw = {
@@ -273,7 +283,8 @@ def test_factors_from_raw_blocks_over_topic_without_signal(tmp_path, monkeypatch
         "res_repost": 12, "repost": 12, "read_num": 0, "peer_read": 0,
         "my_pan_urls": ["https://pan.baidu.com/s/mine"],
         "pan_urls": ["https://pan.baidu.com/s/m0"], "res_key": "m0",
-        "publish_at": "2026-11-24 06:00:00", "history_titles": [],
+        "publish_at": (now - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M:%S"),
+        "history_titles": [],
         "signals": {},
     }
     factors, hard = factor_rules.factors_from_raw(raw, lambda t, c: ("allow", []))

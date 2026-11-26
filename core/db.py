@@ -247,6 +247,40 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS ix_alerts_status ON alerts(status, level, updated_at);
 CREATE INDEX IF NOT EXISTS ix_alerts_key ON alerts(dedupe_key, status);
+
+-- 定时发表: 一条 = 一个草稿在某个时间点自动「发表」或「群发」。
+-- ★ 这是全项目唯一允许"真正发出去"的调度表。默认不启用（WX_ALLOW_FREEPUBLISH=0），
+--   群发还要第二把钥匙（PUBLISH_ALLOW_MASS=1）+ 逐条 confirm_mass。
+-- ★ clicked_at 是幂等的关键: 一旦点过提交, 无论结果如何都不自动重试 ——
+--   "不确定有没有发出去"时重发一次 = 同一篇推两遍, 是比漏发严重得多的事故。
+CREATE TABLE IF NOT EXISTS publish_schedules (
+    id            INTEGER PRIMARY KEY,
+    account_id    INTEGER NOT NULL DEFAULT 0,
+    appmsgid      TEXT NOT NULL DEFAULT '',      -- 草稿箱里的 appmsgid
+    task_id       INTEGER DEFAULT 0,             -- rewrite_tasks.id（0=手工登记的草稿）
+    article_id    INTEGER DEFAULT 0,             -- 卡密令牌绑定用
+    html_path     TEXT DEFAULT '',               -- 发表前内容 SHA 用
+    title         TEXT DEFAULT '',               -- 入表快照, 执行前比对
+    mode          TEXT DEFAULT 'publish',        -- publish(发表) / mass(群发)
+    confirm_mass  INTEGER DEFAULT 0,             -- 群发必须逐条显式确认
+    due_at        REAL NOT NULL,
+    status        TEXT DEFAULT 'pending',        -- pending/running/sent/failed/unknown/canceled
+    attempts      INTEGER DEFAULT 0,
+    next_try_at   REAL DEFAULT 0,
+    clicked_at    REAL DEFAULT 0,                -- 点过提交就不再自动重试
+    lease_until   REAL DEFAULT 0,                -- running 租约, 防进程崩溃卡死
+    last_error    TEXT DEFAULT '',
+    result        TEXT DEFAULT '',
+    sent_at       REAL DEFAULT 0,
+    created_by    TEXT DEFAULT '',
+    created_at    REAL,
+    updated_at    REAL
+);
+CREATE INDEX IF NOT EXISTS ix_publish_due ON publish_schedules(status, due_at);
+-- 同一个号里的同一个草稿, 同时只允许一条在途 —— 否则两个调度周期会各发一次
+CREATE UNIQUE INDEX IF NOT EXISTS ux_publish_active
+    ON publish_schedules(account_id, appmsgid)
+    WHERE status IN ('pending', 'running');
 """
 
 
@@ -255,7 +289,8 @@ DEAD_RETS = (200003, 45166, 412)
 
 
 #: 表结构版本。改动 SCHEMA/迁移逻辑时 +1，老库连接时会自动跑一次。
-SCHEMA_VERSION = 1
+#: v2: 新增 publish_schedules（定时发表）
+SCHEMA_VERSION = 2
 
 
 def connect() -> sqlite3.Connection:
@@ -564,6 +599,13 @@ def get_task(article_id: int, variant_no: int) -> sqlite3.Row | None:
         return c.execute(
             "SELECT * FROM rewrite_tasks WHERE article_id=? AND variant_no=?",
             (article_id, variant_no)).fetchone()
+
+
+def task_by_id(task_id: int) -> sqlite3.Row | None:
+    """按 rewrite_tasks.id 取一行（定时发表要用它补标题/白名单/原稿路径）。"""
+    with closing(connect()) as c:
+        return c.execute("SELECT * FROM rewrite_tasks WHERE id=?",
+                         (int(task_id),)).fetchone()
 
 
 def task_by_html_path(html_path) -> sqlite3.Row | None:
@@ -1161,4 +1203,179 @@ def pick_proxy(seed: str, group_name: str = "") -> str:
     pool = healthy or usable
     n = int(hashlib.md5((seed or "default").encode("utf-8")).hexdigest()[:8], 16)
     return str(pool[n % len(pool)]["url"])
+
+
+# ---------------------------------------------------------------- 定时发表
+#: 这些状态算"已终结"，不再被调度器扫描
+PUBLISH_DONE = ("sent", "failed", "unknown", "canceled")
+
+
+def create_schedule(*, account_id: int, appmsgid: str, due_at: float,
+                    task_id: int = 0, article_id: int = 0, html_path: str = "",
+                    title: str = "", mode: str = "publish",
+                    confirm_mass: bool = False, created_by: str = "") -> int:
+    """建一条定时发表。返回新行 id；同一草稿已有在途记录时返回 0。
+
+    ★ 唯一索引 `ux_publish_active` 挡住"同一草稿两条在途"——这是防重复发表
+      的最后一道数据库级保险，应用层检查可能被并发绕过，这里不会。
+    """
+    now = time.time()
+    try:
+        with session() as c:
+            cur = c.execute(
+                "INSERT INTO publish_schedules "
+                "(account_id, appmsgid, task_id, article_id, html_path, title, "
+                " mode, confirm_mass, due_at, status, created_by, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                (int(account_id or 0), str(appmsgid or ""), int(task_id or 0),
+                 int(article_id or 0), html_path or "", title or "", mode or "publish",
+                 1 if confirm_mass else 0, float(due_at), created_by or "", now, now),
+            )
+            return int(cur.lastrowid or 0)
+    except sqlite3.IntegrityError:
+        return 0
+
+
+def list_schedules(*, status: str = "", account_id: int | None = None,
+                   limit: int = 100, offset: int = 0) -> list[sqlite3.Row]:
+    """列出定时发表。status 可传单值或逗号分隔。"""
+    sql = "SELECT * FROM publish_schedules WHERE 1=1"
+    args: list = []
+    if status:
+        parts = [s.strip() for s in status.split(",") if s.strip()]
+        if parts:
+            sql += f" AND status IN ({','.join('?' * len(parts))})"
+            args.extend(parts)
+    if account_id is not None:
+        sql += " AND account_id=?"
+        args.append(int(account_id))
+    sql += " ORDER BY due_at DESC, id DESC LIMIT ? OFFSET ?"
+    args.extend([max(1, int(limit)), max(0, int(offset))])
+    with closing(connect()) as c:
+        return c.execute(sql, args).fetchall()
+
+
+def get_schedule(schedule_id: int) -> sqlite3.Row | None:
+    with closing(connect()) as c:
+        return c.execute("SELECT * FROM publish_schedules WHERE id=?",
+                         (int(schedule_id),)).fetchone()
+
+
+def claim_due(limit: int = 5, lease_sec: int = 900) -> list[sqlite3.Row]:
+    """抢占到点的任务：改成 running + 写租约，返回被这条进程抢到的行。
+
+    ★ 只抢 status='pending' 的行，且 next_try_at 用 `(next_try_at=0 OR
+      next_try_at<=now)` 判断 —— 不用 COALESCE：0 是"没排重试"，如果让它
+      回落到 due_at（可能早就过了），失败后下一轮会立刻再跑，退避形同虚设。
+    """
+    now = time.time()
+    ids: list[int] = []
+    with session() as c:
+        rows = c.execute(
+            "SELECT id FROM publish_schedules "
+            "WHERE status='pending' AND due_at<=? "
+            "  AND (next_try_at=0 OR next_try_at<=?) "
+            "ORDER BY due_at ASC LIMIT ?",
+            (now, now, max(1, int(limit))),
+        ).fetchall()
+        for r in rows:
+            # 逐条 CAS：抢到才执行，抢不到(别的进程刚拿走)直接跳过
+            cur = c.execute(
+                "UPDATE publish_schedules SET status='running', lease_until=?, "
+                "updated_at=? WHERE id=? AND status='pending'",
+                (now + max(60, int(lease_sec)), now, int(r["id"])),
+            )
+            if cur.rowcount:
+                ids.append(int(r["id"]))
+        if not ids:
+            return []
+        return c.execute(
+            f"SELECT * FROM publish_schedules WHERE id IN ({','.join('?' * len(ids))}) "
+            "ORDER BY due_at ASC", ids,
+        ).fetchall()
+
+
+def recover_stale() -> int:
+    """回收崩溃遗留的 running（租约过期）→ **一律落 unknown**，绝不重排。
+
+    ★ 崩溃时浏览器可能已经点过提交了。重排 = 可能发两遍。宁可转人工核对。
+    """
+    now = time.time()
+    with session() as c:
+        cur = c.execute(
+            "UPDATE publish_schedules SET status='unknown', "
+            "last_error='进程在发表过程中退出，已点过提交时可能已发出，请人工核对', "
+            "result='stale-recovered', updated_at=? "
+            "WHERE status='running' AND (lease_until=0 OR lease_until<?)",
+            (now, now),
+        )
+        return int(cur.rowcount or 0)
+
+
+def mark_schedule(schedule_id: int, *, status: str | None = None,
+                  clicked: bool = False, attempts: int | None = None,
+                  next_try_at: float | None = None, last_error: str | None = None,
+                  result: str | None = None, sent: bool = False) -> None:
+    """更新定时发表的状态字段（只改传进来的项）。"""
+    sets: list[str] = []
+    args: list = []
+    if status is not None:
+        sets.append("status=?")
+        args.append(status)
+    if clicked:
+        sets.append("clicked_at=?")
+        args.append(time.time())
+    if attempts is not None:
+        sets.append("attempts=?")
+        args.append(int(attempts))
+    if next_try_at is not None:
+        sets.append("next_try_at=?")
+        args.append(float(next_try_at))
+    if last_error is not None:
+        sets.append("last_error=?")
+        args.append(last_error[:2000])
+    if result is not None:
+        sets.append("result=?")
+        args.append(result[:2000])
+    if sent:
+        sets.append("sent_at=?")
+        args.append(time.time())
+    if not sets:
+        return
+    sets.append("updated_at=?")
+    args.append(time.time())
+    args.append(int(schedule_id))
+    with session() as c:
+        c.execute(f"UPDATE publish_schedules SET {', '.join(sets)} WHERE id=?", args)
+
+
+def cancel_schedule(schedule_id: int) -> bool:
+    """取消一条还没跑的定时。已经在跑/已经终结的不动。"""
+    with session() as c:
+        cur = c.execute(
+            "UPDATE publish_schedules SET status='canceled', updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (time.time(), int(schedule_id)),
+        )
+        return cur.rowcount > 0
+
+
+def publish_stats() -> dict:
+    """定时发表概况：各状态计数 + 累计已群发数（不是剩余额度）。"""
+    out = {"pending": 0, "running": 0, "sent": 0, "failed": 0,
+           "unknown": 0, "canceled": 0, "mass_sent": 0, "next_due": 0.0}
+    with closing(connect()) as c:
+        for r in c.execute("SELECT status, COUNT(*) n FROM publish_schedules "
+                           "GROUP BY status"):
+            if r["status"] in out:
+                out[r["status"]] = int(r["n"])
+        row = c.execute(
+            "SELECT COUNT(*) n FROM publish_schedules WHERE status='sent' AND mode='mass'"
+        ).fetchone()
+        out["mass_sent"] = int(row["n"] if row else 0)
+        row = c.execute(
+            "SELECT MIN(due_at) t FROM publish_schedules WHERE status='pending'"
+        ).fetchone()
+        out["next_due"] = float(row["t"] or 0) if row else 0.0
+    return out
 

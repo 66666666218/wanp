@@ -46,17 +46,146 @@ function PreviewModal({
   );
 }
 
+/** datetime-local 给的是 `YYYY-MM-DDTHH:mm`，后端只认空格分隔 */
+const toAt = (v: string) => (v ? v.replace("T", " ") : "");
+
+function PublishModal({
+  v,
+  title,
+  enabled,
+  allowMass,
+  onClose,
+  onDone,
+}: {
+  v: TaskVariant;
+  title: string;
+  enabled: boolean;
+  allowMass: boolean;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) {
+  const [mode, setMode] = useState<"publish" | "mass">("publish");
+  const [at, setAt] = useState(() => {
+    // 默认 10 分钟后
+    const d = new Date(Date.now() + 10 * 60 * 1000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  });
+  const [confirmMass, setConfirmMass] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const submit = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const r = await api.createPublishSchedule({
+        account_id: v.account_id,
+        appmsgid: v.draft_media_id,
+        mode,
+        at: toAt(at),
+        task_id: v.id,
+        confirm_mass: mode === "mass" && confirmMass,
+      });
+      onDone(`已建定时：${r.title || title} · ${
+        new Date(r.due_at * 1000).toLocaleString("zh-CN", { hour12: false })
+      } ${mode === "mass" ? "群发" : "发表"}`);
+      onClose();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const blocked = !enabled || (mode === "mass" && (!allowMass || !confirmMass));
+
+  return (
+    <div className="mask" onClick={onClose}>
+      <div className="modal" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h3>定时发表 · v{v.variant_no}</h3>
+          <span className="spacer" />
+          <button className="x-btn" onClick={onClose}>×</button>
+        </div>
+        <div className="modal-body" style={{ padding: 16, display: "grid", gap: 14 }}>
+          <div className="t-sub" style={{ fontSize: 12.5 }}>
+            草稿 {v.draft_media_id} · {title}
+          </div>
+
+          {!enabled && (
+            <Notice kind="warn">
+              自动发表未开启（<code>WX_ALLOW_FREEPUBLISH=0</code>），建任务会被后端拒绝。
+              确认要开后改 <code>.env</code> 并重启。
+            </Notice>
+          )}
+
+          <div className="field">
+            <label>方式</label>
+            <div className="row tight">
+              <label className="row tight" style={{ fontSize: 13 }}>
+                <input type="radio" checked={mode === "publish"}
+                  onChange={() => setMode("publish")} />
+                发表（进推荐流，不推粉丝）
+              </label>
+              <label className="row tight" style={{ fontSize: 13 }}
+                title={allowMass ? "推给全部粉丝，消耗订阅号每月 4 次额度" : "PUBLISH_ALLOW_MASS=0，未开启"}>
+                <input type="radio" checked={mode === "mass"} disabled={!allowMass}
+                  onChange={() => setMode("mass")} />
+                群发{allowMass ? "" : "（未开启）"}
+              </label>
+            </div>
+          </div>
+
+          <div className="field">
+            <label>到点时间</label>
+            <input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)}
+              style={{ height: 32, fontSize: 13 }} />
+          </div>
+
+          {mode === "mass" && (
+            <>
+              <Notice kind="warn">
+                群发会<b>推送给全部粉丝</b>，并消耗订阅号每月 4 次群发额度，
+                且<b>无法撤回</b>。
+              </Notice>
+              <label className="row tight" style={{ fontSize: 13 }}>
+                <input type="checkbox" checked={confirmMass}
+                  onChange={(e) => setConfirmMass(e.target.checked)} />
+                我确认这篇文章要群发给全部粉丝
+              </label>
+            </>
+          )}
+
+          {err && <Notice kind="err">{err}</Notice>}
+        </div>
+        <div className="modal-foot">
+          <button className="btn ghost sm" onClick={onClose}>取消</button>
+          <button className="btn sm" disabled={busy || blocked} onClick={submit}
+            title={!enabled ? "自动发表未开启" : mode === "mass" && !confirmMass ? "先勾选确认" : undefined}>
+            {busy ? "创建中…" : "建定时任务"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function VariantRow({
   v,
   onPick,
   onPush,
   onPreview,
+  onSchedule,
+  canSchedule,
   busy,
 }: {
   v: TaskVariant;
   onPick: () => void;
   onPush: () => void;
   onPreview: () => void;
+  onSchedule: () => void;
+  canSchedule: boolean;
   busy: boolean;
 }) {
   const lv = LEVEL_TAG[v.orig_level] || { k: "" as const, t: v.orig_level || "未评级" };
@@ -125,6 +254,19 @@ function VariantRow({
           >
             投草稿
           </button>
+          <button
+            className="btn line sm"
+            onClick={onSchedule}
+            disabled={!canSchedule || !v.draft_media_id || v.status !== "drafted" || !!v.dup}
+            title={
+              !v.draft_media_id ? "先「投草稿」，草稿进箱后才能定时发表" :
+              v.status !== "drafted" ? "这条还没投进草稿箱" :
+              !canSchedule ? "自动发表未开启（WX_ALLOW_FREEPUBLISH=0）" :
+              "到点自动点公众号后台的发表/群发按钮"
+            }
+          >
+            定时发表
+          </button>
           {v.md_url && (
             <a className="btn ghost sm" href={v.md_url} target="_blank" rel="noreferrer">md</a>
           )}
@@ -149,6 +291,7 @@ function VariantRow({
 export default function Tasks() {
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [preview, setPreview] = useState<{ aid: number; v: number; title: string } | null>(null);
+  const [sched, setSched] = useState<{ v: TaskVariant; title: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
@@ -160,6 +303,8 @@ export default function Tasks() {
     () => api.tasks(300, "resource", onlyCurrent ? currentId : null),
     [currentId, onlyCurrent],
   );
+  // 定时发表默认关闭：关着就把按钮置灰，不给用户建一条必被拒的任务
+  const pub = useFetch(api.publishStatus, []);
 
   const groups = data?.items ?? [];
 
@@ -295,6 +440,8 @@ export default function Tasks() {
                             key={v.id}
                             v={v}
                             busy={busy}
+                            canSchedule={!!pub.data?.enabled}
+                            onSchedule={() => setSched({ v, title: g.src_title })}
                             onPreview={() =>
                               setPreview({ aid: g.article_id, v: v.variant_no, title: g.src_title })
                             }
@@ -338,6 +485,21 @@ export default function Tasks() {
           variant={preview.v}
           title={preview.title}
           onClose={() => setPreview(null)}
+        />
+      )}
+
+      {sched && (
+        <PublishModal
+          v={sched.v}
+          title={sched.title}
+          enabled={!!pub.data?.enabled}
+          allowMass={!!pub.data?.allow_mass}
+          onClose={() => setSched(null)}
+          onDone={(m) => {
+            setErr("");
+            setMsg(m);
+            reload();
+          }}
         />
       )}
     </>

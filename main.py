@@ -823,6 +823,144 @@ def cmd_cron(a: argparse.Namespace) -> int:
     )
 
 
+def cmd_publish(a: argparse.Namespace) -> int:
+    """定时发表: 建/列/取消/立即执行 —— 会真的把草稿发出去（需显式开开关）。
+
+    ★ 默认 WX_ALLOW_FREEPUBLISH=0 时所有写操作直接拒绝，读操作（--list/--status）
+      照常可用，方便先看清楚有哪些任务。
+    """
+    from datetime import datetime
+
+    from config.settings import settings
+    from core import db
+
+    # ★ import 调度器要放在开关判断之后：模块级 import 会顺带把 playwright
+    #   相关依赖链拉进来；读 --list 的用户可能只是想知道有没有任务。
+    from server import publish_scheduler
+
+    sch = publish_scheduler.scheduler
+
+    if a.list or a.status:
+        st = sch.status()
+        print("=== 定时发表 ===")
+        print(f"  总开关 WX_ALLOW_FREEPUBLISH: {'开' if st['allow_freepublish'] else '关'}")
+        print(f"  群发开关 PUBLISH_ALLOW_MASS: {'开' if st['allow_mass'] else '关'}")
+        print(f"  调度线程: {'运行中' if st['thread_alive'] else '未运行'}"
+              f" · 每 {st['scan_sec']} 秒扫描 · 未点击失败最多重试 {st['max_attempts']} 次")
+        s = st.get("stats") or {}
+        print(f"  任务: 待执行 {s.get('pending', 0)} / 已发 {s.get('sent', 0)}"
+              f" / 失败 {s.get('failed', 0)} / 未知 {s.get('unknown', 0)}"
+              f" / 已取消 {s.get('canceled', 0)}")
+        print(f"  ★ 累计已群发 {s.get('mass_sent', 0)} 篇（不是本月剩余额度）")
+        if not a.list:
+            return 0
+        rows = db.list_schedules(limit=a.limit)
+        if not rows:
+            print("  (没有任务)")
+            return 0
+        print(f"\n  {'id':<5}{'状态':<10}{'模式':<9}{'账号':<6}{'到点':<18}标题")
+        for r in rows:
+            when = datetime.fromtimestamp(float(r["due_at"] or 0)).strftime("%m-%d %H:%M")
+            print(f"  {r['id']:<5}{r['status']:<10}{r['mode']:<9}{r['account_id']:<6}"
+                  f"{when:<18}{(r['title'] or r['appmsgid'])[:38]}")
+            if r["last_error"]:
+                print(f"        └ {str(r['last_error'])[:100]}")
+        return 0
+
+    if a.run:
+        if not sch.enabled():
+            print("  ✗ 自动发表未开启（WX_ALLOW_FREEPUBLISH=0），不会执行任何任务。")
+            print("   真要开启：.env 里设 WX_ALLOW_FREEPUBLISH=1 后重试。")
+            return 1
+        res = sch.run_once(limit=a.limit or 5)
+        for r in res.get("results") or []:
+            flag = "✓" if r.get("ok") else "✗"
+            print(f"  {flag} #{r.get('id')} {r.get('verdict')} "
+                  f"{r.get('step', '')} {r.get('error', '')[:80]}")
+        if not res.get("results"):
+            print("  (没有到点的任务)")
+        return 0 if res.get("ok") else 1
+
+    if a.now:
+        row = db.get_schedule(int(a.now))
+        if row is None:
+            print(f"  ✗ 任务 {a.now} 不存在")
+            return 1
+        from server.publish_scheduler import _run_one
+
+        res = _run_one(row)
+        print(f"  {'✓' if res.get('ok') else '✗'} {res.get('verdict')} "
+              f"{res.get('step', '')} {res.get('error', '')}")
+        return 0 if res.get("ok") else 1
+
+    if a.cancel:
+        if not db.cancel_schedule(int(a.cancel)):
+            print(f"  ✗ 任务 {a.cancel} 不存在或已在执行/已终结")
+            return 1
+        print(f"  ✓ 已取消任务 {a.cancel}")
+        return 0
+
+    if a.add:
+        if not getattr(settings, "wx_allow_freepublish", False):
+            print("  ✗ 自动发表未开启（WX_ALLOW_FREEPUBLISH=0），不能建任务。")
+            return 1
+        if a.mode == "mass" and not getattr(settings, "publish_allow_mass", False):
+            print("  ✗ 群发未开启（PUBLISH_ALLOW_MASS=0）。群发会推全部粉丝并"
+                  "消耗每月 4 次额度。")
+            return 1
+        if a.mode == "mass" and not a.confirm_mass:
+            print("  ✗ 群发必须显式加 --confirm-mass 确认。")
+            return 1
+        appmsgid = str(a.appmsgid or "").strip()
+        if not appmsgid:
+            print("  ✗ --appmsgid 不能为空")
+            return 1
+        due_at = time.time() + 60
+        if a.at:
+            try:
+                due_at = datetime.strptime(a.at.strip(), "%Y-%m-%d %H:%M").timestamp()
+            except ValueError:
+                print(f"  ✗ 时间格式不对: {a.at!r}（要 YYYY-MM-DD HH:MM）")
+                return 1
+        # 草稿核对：避免建一条永远发不出去的任务
+        from publishers import mp_draft, mp_store
+
+        acct = mp_store.get(int(a.account or 0)) if a.account else mp_store.default()
+        if acct is None:
+            print("  ✗ 没有可用的 mp 账号，先 mplogin 扫码")
+            return 1
+        item = mp_draft.get_draft_item(acct, appmsgid)
+        if not item:
+            print(f"  ✗ 草稿 {appmsgid} 不在号 {acct.label} 的草稿箱里")
+            return 1
+        title, task_id, article_id, html_path = str(item.get("title") or ""), 0, 0, ""
+        if a.task:
+            t = db.task_by_id(int(a.task))
+            if t is None:
+                print(f"  ✗ 成稿记录 {a.task} 不存在")
+                return 1
+            task_id, article_id = int(t["id"]), int(t["article_id"] or 0)
+            html_path = str(t["html_path"] or "")
+            title = title or str(t["new_title"] or t["src_title"] or "")
+        sid = db.create_schedule(
+            account_id=int(acct.id or 0), appmsgid=appmsgid, due_at=due_at,
+            task_id=task_id, article_id=article_id, html_path=html_path,
+            title=title, mode=a.mode, confirm_mass=a.confirm_mass,
+            created_by="cli",
+        )
+        if not sid:
+            print("  ✗ 这个草稿已经有一条在途的定时任务了")
+            return 1
+        when = datetime.fromtimestamp(due_at).strftime("%Y-%m-%d %H:%M")
+        print(f"  ✓ 已建任务 #{sid}: {when} {a.mode} 到号 {acct.label}")
+        print(f"    《{title[:40]}》 appmsgid={appmsgid}")
+        print("    调度器在网页服务里运行；也可 `python main.py publish --run` 手动跑一轮。")
+        return 0
+
+    print("用法: main.py publish [--list|--status|--run|--add ...|--now ID|--cancel ID]")
+    return 1
+
+
 def cmd_decide(a: argparse.Namespace) -> int:
     """智能决策: 该发什么 / 发几版 / 用什么风格。默认只看不动手。"""
     from pipeline import decider
@@ -3960,6 +4098,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all-accounts", dest="all_accounts", action="store_true",
                    help="一个进程轮转所有已启用账号(各自配额、各自养号节奏)")
     p.set_defaults(fn=cmd_cron, agent=True)
+
+    p = sub.add_parser("publish", help="定时发表/群发草稿(默认关闭, 需 WX_ALLOW_FREEPUBLISH=1)")
+    p.add_argument("--list", action="store_true", help="列出所有定时任务")
+    p.add_argument("--status", action="store_true", help="只看开关与调度器状态")
+    p.add_argument("--run", action="store_true", help="跑一轮(给系统计划任务用)")
+    p.add_argument("--add", action="store_true", help="新建一条定时")
+    p.add_argument("--account", type=int, default=0, help="目标公众号 id(0=默认 mp 号)")
+    p.add_argument("--appmsgid", default="", help="草稿箱里的 appmsgid")
+    p.add_argument("--mode", choices=("publish", "mass"), default="publish",
+                   help="publish=发表(默认) / mass=群发")
+    p.add_argument("--at", default="", help='YYYY-MM-DD HH:MM（空 = 1 分钟后）')
+    p.add_argument("--task", type=int, default=0, help="rewrite_tasks.id(补标题/白名单)")
+    p.add_argument("--confirm-mass", dest="confirm_mass", action="store_true",
+                   help="群发必须显式加这个")
+    p.add_argument("--now", type=int, default=0, help="立即执行任务 ID")
+    p.add_argument("--cancel", type=int, default=0, help="取消任务 ID")
+    p.add_argument("--limit", type=int, default=5, help="--run 时一轮最多几条")
+    p.set_defaults(fn=cmd_publish)
 
     p = sub.add_parser("clean", help="清理 outputs/ 旧成稿(默认只报告)")
     p.add_argument("--days", type=int, default=30)

@@ -10,6 +10,7 @@ import Decide from "./pages/Decide";
 import Candidates from "./pages/Candidates";
 import Nurture from "./pages/Nurture";
 import Tasks from "./pages/Tasks";
+import Publish from "./pages/Publish";
 import Settings from "./pages/Settings";
 import MpAccounts from "./pages/MpAccounts";
 import MpIdentity from "./pages/MpIdentity";
@@ -38,6 +39,7 @@ export default function App() {
                 <Route path="/decide" element={<Decide />} />
                 <Route path="/candidates" element={<Candidates />} />
                 <Route path="/tasks" element={<Tasks />} />
+                <Route path="/publish" element={<Publish />} />
                 <Route path="/nurture" element={<Nurture />} />
                 <Route path="/team" element={<Team />} />
                 <Route path="/license" element={<CloudLicense />} />
