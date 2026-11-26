@@ -161,6 +161,29 @@ class Settings:
         default_factory=lambda: int(_get("PUBLISH_SCAN_SEC", "60") or 60))
     publish_max_attempts: int = field(
         default_factory=lambda: int(_get("PUBLISH_MAX_ATTEMPTS", "3") or 3))
+    # ---- 每日多图文合并（默认关）----
+    # 每号每天把未合并的成稿合成一条多图文再发表。默认 0：升级后不会静默开始
+    # 建草稿和删原稿 —— 删原稿不可逆，必须人工显式开启。
+    publish_auto_merge: bool = field(
+        default_factory=lambda: _get("PUBLISH_AUTO_MERGE", "0") == "1")
+    # 每天几点开始合并（本地时间 HH:MM）。到点后调度器扫一轮，每号各合一条。
+    publish_merge_at: str = field(
+        default_factory=lambda: _get("PUBLISH_MERGE_AT", "07:30") or "07:30")
+    # 合并出来的多图文排在几点发表（HH:MM）。已过点则顺延 5 分钟。
+    publish_send_at: str = field(
+        default_factory=lambda: _get("PUBLISH_SEND_AT", "08:00") or "08:00")
+    # 每号每天最多合几篇，多出的留到次日（不做丢弃、不改动原稿）。
+    publish_merge_max: int = field(
+        default_factory=lambda: int(_get("PUBLISH_MERGE_MAX", "8") or 8))
+    # 只捞最近几天的稿件，更老的陈稿不再自动发（可在页面上手工补）。
+    publish_merge_window_days: int = field(
+        default_factory=lambda: int(_get("PUBLISH_MERGE_WINDOW_DAYS", "3") or 3))
+    # 合并出的那条发表时是否勾「群发通知」（仅每号当天这一条）。
+    publish_notify_first: bool = field(
+        default_factory=lambda: _get("PUBLISH_NOTIFY_FIRST", "1") == "1")
+    # 合并调度器扫描间隔（秒）。只需每天命中一次，不必太密。
+    publish_merge_scan_sec: int = field(
+        default_factory=lambda: int(_get("PUBLISH_MERGE_SCAN_SEC", "300") or 300))
     wx_source_url: str = field(default_factory=lambda: _get("WX_SOURCE_URL", ""))
     # 微信 API 的出口方式 —— 用来根治家宽动态 IP 导致的 40164。
     # ★ 首选 WX_PROXY(正向代理): HTTPS 走 CONNECT 隧道, 中转机只看到你连了

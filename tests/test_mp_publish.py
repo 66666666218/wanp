@@ -153,7 +153,8 @@ def test_url_redirect_verdict():
 # ---------------- 4. 幂等 / 迁移 ----------------
 def test_schema_v2_creates_table(pub_db):
     c = db.connect()
-    assert int(c.execute("PRAGMA user_version").fetchone()[0]) == 2
+    # v2 引入 publish_schedules；v3 又加了 merge_batches 与 notify/source_task_ids
+    assert int(c.execute("PRAGMA user_version").fetchone()[0]) >= 2
     assert c.execute("SELECT name FROM sqlite_master WHERE name='publish_schedules'"
                      ).fetchone() is not None
     idx = {r[0] for r in c.execute(

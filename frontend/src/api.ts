@@ -26,6 +26,8 @@ import type {
   MpIsolationResponse,
   MpJob,
   MpProxiesResponse,
+  MergeBatch,
+  MergeStatus,
   MpReport,
   NurturePayload,
   NurtureResponse,
@@ -537,6 +539,7 @@ export const api = {
     at: string;
     task_id?: number;
     confirm_mass?: boolean;
+    notify?: boolean;
   }) =>
     request<{ ok: boolean; id: number; due_at: number; title: string; account_id: number; mode: string }>(
       "/publish/schedules",
@@ -556,6 +559,22 @@ export const api = {
       title?: string;
       account_id?: number;
     }>(`/publish/schedules/${id}/now`, { method: "POST" }),
+
+  // ---------------------------------------------------------------- 每日合并
+  /** 合并调度器状态 + 今日统计 */
+  publishMergeStatus: () => request<MergeStatus>("/publish/merge/status"),
+
+  publishMergeBatches: (date = "", status = "", limit = 50) =>
+    request<{ items: MergeBatch[]; count: number }>(
+      `/publish/merge/batches?${q({ date, status, limit })}`,
+    ),
+
+  /** 立即合并今天的（异步）。会建多图文草稿、删原单篇、排定时 —— 不可逆 */
+  runPublishMerge: (body: { account_id?: number; dry_run?: boolean }) =>
+    request<{ job_id: string; account_id: number; dry_run: boolean }>(
+      "/publish/merge/run",
+      { method: "POST", body: JSON.stringify(body) },
+    ),
 
   /** 下载备份（带 Bearer，不能直接用 <a href>） */
   downloadBackup: async (name: string) => {

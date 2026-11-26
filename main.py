@@ -823,6 +823,75 @@ def cmd_cron(a: argparse.Namespace) -> int:
     )
 
 
+def _print_merge_status() -> int:
+    """打印合并开关 + 今日批次（读操作，无需开总开关）。"""
+    from config.settings import settings
+    from core import db
+
+    enabled = bool(getattr(settings, "publish_auto_merge", False)
+                   and getattr(settings, "wx_allow_freepublish", False))
+    print("=== 每日合并多图文 ===")
+    print(f"  自动合并 PUBLISH_AUTO_MERGE: "
+          f"{'开' if getattr(settings, 'publish_auto_merge', False) else '关'}")
+    print(f"  发表总开关 WX_ALLOW_FREEPUBLISH: "
+          f"{'开' if getattr(settings, 'wx_allow_freepublish', False) else '关'}")
+    print(f"  → 合并线程: {'会启动' if enabled else '不会启动'}"
+          f" · 每天 {getattr(settings, 'publish_merge_at', '07:30')} 合并 → "
+          f"{getattr(settings, 'publish_send_at', '08:00')} 发表")
+    print(f"  每号最多 {getattr(settings, 'publish_merge_max', 8)} 篇 · "
+          f"只取最近 {getattr(settings, 'publish_merge_window_days', 3)} 天 · "
+          f"首条{'带' if getattr(settings, 'publish_notify_first', True) else '不带'}群发通知")
+    st = db.merge_stats()
+    print(f"  今日({st['date']}): 批次 {st['accounts']} / 已排定时 {st['scheduled']}"
+          f" / 仅合并 {st['merged']} / 失败 {st['failed']} / 篇数 {st['items']}")
+    rows = db.list_merge_batches(limit=20)
+    if not rows:
+        print("  (还没有合并批次)")
+        return 0
+    print(f"\n  {'id':<5}{'日期':<12}{'号':<5}{'篇':<4}{'状态':<11}多图文 / 定时")
+    for r in rows:
+        print(f"  {r['id']:<5}{r['merge_date']:<12}{r['account_id']:<5}"
+              f"{r['item_count']:<4}{r['status']:<11}"
+              f"{r['merged_appmsgid'] or '—'}"
+              + (f" / {r['schedule_id']}" if r["schedule_id"] else ""))
+        if r["error"]:
+            print(f"        └ {str(r['error'])[:110]}")
+    return 0
+
+
+def _run_merge(account: int = 0, dry_run: bool = False) -> int:
+    """立即跑一轮合并。dry_run 只打印将合并哪些篇，不建草稿不删原稿。"""
+    from config.settings import settings
+
+    if not getattr(settings, "wx_allow_freepublish", False):
+        print("  ✗ 自动发表未开启（WX_ALLOW_FREEPUBLISH=0），不会合并。")
+        return 1
+    from publishers import mp_merge
+
+    results = mp_merge.merge_all(
+        limit=int(getattr(settings, "publish_merge_max", 8) or 8),
+        due_at=mp_merge.send_due_of_today(),
+        notify=bool(getattr(settings, "publish_notify_first", True)),
+        window_days=int(getattr(settings, "publish_merge_window_days", 3) or 3),
+        account_id=int(account or 0), dry_run=dry_run,
+    )
+    if not results:
+        print("  (没有启用的公众号)")
+        return 0
+    bad = 0
+    for r in results:
+        flag = "✓" if r.ok else ("·" if r.status == "skipped" else "✗")
+        print(f"  {flag} 号 {r.account_id}{('（' + r.account_name + '）') if r.account_name else ''}"
+              f" {r.status}: {r.message}")
+        for e in r.errors:
+            print(f"      ! {e[:140]}")
+        if not r.ok and r.status != "skipped":
+            bad += 1
+    if dry_run:
+        print("  (dry-run：没有建草稿、没有删原稿、没有排定时)")
+    return 0 if bad == 0 else 1
+
+
 def cmd_publish(a: argparse.Namespace) -> int:
     """定时发表: 建/列/取消/立即执行 —— 会真的把草稿发出去（需显式开开关）。
 
@@ -839,6 +908,12 @@ def cmd_publish(a: argparse.Namespace) -> int:
     from server import publish_scheduler
 
     sch = publish_scheduler.scheduler
+
+    if a.merge_status:
+        return _print_merge_status()
+
+    if a.merge:
+        return _run_merge(account=int(a.account or 0), dry_run=bool(a.dry_run))
 
     if a.list or a.status:
         st = sch.status()
@@ -946,6 +1021,7 @@ def cmd_publish(a: argparse.Namespace) -> int:
             account_id=int(acct.id or 0), appmsgid=appmsgid, due_at=due_at,
             task_id=task_id, article_id=article_id, html_path=html_path,
             title=title, mode=a.mode, confirm_mass=a.confirm_mass,
+            notify=bool(a.notify) and a.mode == "publish",
             created_by="cli",
         )
         if not sid:
@@ -957,7 +1033,8 @@ def cmd_publish(a: argparse.Namespace) -> int:
         print("    调度器在网页服务里运行；也可 `python main.py publish --run` 手动跑一轮。")
         return 0
 
-    print("用法: main.py publish [--list|--status|--run|--add ...|--now ID|--cancel ID]")
+    print("用法: main.py publish [--list|--status|--run|--add ...|--now ID|--cancel ID"
+          "|--merge [--dry-run]|--merge-status]")
     return 1
 
 
@@ -4115,6 +4192,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--now", type=int, default=0, help="立即执行任务 ID")
     p.add_argument("--cancel", type=int, default=0, help="取消任务 ID")
     p.add_argument("--limit", type=int, default=5, help="--run 时一轮最多几条")
+    p.add_argument("--notify", action="store_true",
+                   help="发表时在确认窗勾「群发通知」(仅 --add --mode publish)")
+    p.add_argument("--merge", action="store_true",
+                   help="立即把今天各号待合并的草稿合成多图文并排定时")
+    p.add_argument("--merge-status", dest="merge_status", action="store_true",
+                   help="看今天的合并批次与开关")
+    p.add_argument("--dry-run", dest="dry_run", action="store_true",
+                   help="配合 --merge：只列出将合并哪些篇，不建草稿不删原稿")
     p.set_defaults(fn=cmd_publish)
 
     p = sub.add_parser("clean", help="清理 outputs/ 旧成稿(默认只报告)")

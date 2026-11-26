@@ -263,6 +263,8 @@ CREATE TABLE IF NOT EXISTS publish_schedules (
     title         TEXT DEFAULT '',               -- 入表快照, 执行前比对
     mode          TEXT DEFAULT 'publish',        -- publish(发表) / mass(群发)
     confirm_mass  INTEGER DEFAULT 0,             -- 群发必须逐条显式确认
+    notify        INTEGER DEFAULT 0,             -- 发表时勾「群发通知」(仅 publish 有意义)
+    source_task_ids TEXT DEFAULT '',             -- 多图文: 被合并的 rewrite_tasks.id, 逗号分隔
     due_at        REAL NOT NULL,
     status        TEXT DEFAULT 'pending',        -- pending/running/sent/failed/unknown/canceled
     attempts      INTEGER DEFAULT 0,
@@ -281,6 +283,28 @@ CREATE INDEX IF NOT EXISTS ix_publish_due ON publish_schedules(status, due_at);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_publish_active
     ON publish_schedules(account_id, appmsgid)
     WHERE status IN ('pending', 'running');
+
+-- 每日多图文合并批次: 一个号的同一天只允许合并一次。
+-- ★ 幂等的第一道保险。调度器一天会扫很多轮, 没有这条唯一约束,
+--   同一批稿子会被反复合进不同的多图文草稿, 原稿还会被删掉, 无法恢复。
+-- ★ source_appmsgids 存原单篇草稿 id 清单, 是"删了哪些"的唯一账本 ——
+--   删除动作不可逆, 事后只能靠它去后台核对。
+CREATE TABLE IF NOT EXISTS merge_batches (
+    id               INTEGER PRIMARY KEY,
+    account_id       INTEGER NOT NULL,
+    merge_date       TEXT NOT NULL,              -- 本地 YYYY-MM-DD
+    item_count       INTEGER DEFAULT 0,
+    source_task_ids  TEXT DEFAULT '',            -- 逗号分隔 rewrite_tasks.id
+    source_appmsgids TEXT DEFAULT '',            -- 逗号分隔原草稿 appmsgid
+    merged_appmsgid  TEXT DEFAULT '',            -- 合并后新草稿 id
+    schedule_id      INTEGER DEFAULT 0,          -- publish_schedules.id
+    status           TEXT DEFAULT 'pending',     -- pending/merged/scheduled/sent/failed/unknown/skipped
+    error            TEXT DEFAULT '',
+    created_at       REAL,
+    updated_at       REAL,
+    UNIQUE(account_id, merge_date)
+);
+CREATE INDEX IF NOT EXISTS ix_merge_date ON merge_batches(merge_date, status);
 """
 
 
@@ -290,7 +314,8 @@ DEAD_RETS = (200003, 45166, 412)
 
 #: 表结构版本。改动 SCHEMA/迁移逻辑时 +1，老库连接时会自动跑一次。
 #: v2: 新增 publish_schedules（定时发表）
-SCHEMA_VERSION = 2
+#: v3: 新增 merge_batches（每日多图文合并）+ publish_schedules 两列
+SCHEMA_VERSION = 3
 
 
 def connect() -> sqlite3.Connection:
@@ -388,6 +413,13 @@ def _migrate(c: sqlite3.Connection) -> None:
     alcols = {r[1] for r in c.execute("PRAGMA table_info(alerts)")}
     if alcols and "last_seen" not in alcols:
         c.execute("ALTER TABLE alerts ADD COLUMN last_seen REAL DEFAULT 0")
+
+    # 定时发表后加的列（老库补齐）—— v2 库升级到 v3 时走这里
+    scols = {r[1] for r in c.execute("PRAGMA table_info(publish_schedules)")}
+    for col, ddl in (("notify", "INTEGER DEFAULT 0"),
+                     ("source_task_ids", "TEXT DEFAULT ''")):
+        if scols and col not in scols:
+            c.execute(f"ALTER TABLE publish_schedules ADD COLUMN {col} {ddl}")
 
 
 @contextmanager
@@ -1213,7 +1245,8 @@ PUBLISH_DONE = ("sent", "failed", "unknown", "canceled")
 def create_schedule(*, account_id: int, appmsgid: str, due_at: float,
                     task_id: int = 0, article_id: int = 0, html_path: str = "",
                     title: str = "", mode: str = "publish",
-                    confirm_mass: bool = False, created_by: str = "") -> int:
+                    confirm_mass: bool = False, notify: bool = False,
+                    source_task_ids: str = "", created_by: str = "") -> int:
     """建一条定时发表。返回新行 id；同一草稿已有在途记录时返回 0。
 
     ★ 唯一索引 `ux_publish_active` 挡住"同一草稿两条在途"——这是防重复发表
@@ -1225,11 +1258,13 @@ def create_schedule(*, account_id: int, appmsgid: str, due_at: float,
             cur = c.execute(
                 "INSERT INTO publish_schedules "
                 "(account_id, appmsgid, task_id, article_id, html_path, title, "
-                " mode, confirm_mass, due_at, status, created_by, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+                " mode, confirm_mass, notify, source_task_ids, due_at, status, "
+                " created_by, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
                 (int(account_id or 0), str(appmsgid or ""), int(task_id or 0),
                  int(article_id or 0), html_path or "", title or "", mode or "publish",
-                 1 if confirm_mass else 0, float(due_at), created_by or "", now, now),
+                 1 if confirm_mass else 0, 1 if notify else 0, source_task_ids or "",
+                 float(due_at), created_by or "", now, now),
             )
             return int(cur.lastrowid or 0)
     except sqlite3.IntegrityError:
@@ -1377,5 +1412,153 @@ def publish_stats() -> dict:
             "SELECT MIN(due_at) t FROM publish_schedules WHERE status='pending'"
         ).fetchone()
         out["next_due"] = float(row["t"] or 0) if row else 0.0
+    return out
+
+
+# ---------------------------------------------------------------- 多图文合并
+#: 合并批次里这些状态算"已终结"
+MERGE_DONE = ("merged", "sent", "failed", "unknown", "skipped")
+
+
+def create_merge_batch(*, account_id: int, merge_date: str, item_count: int = 0,
+                       source_task_ids: str = "", source_appmsgids: str = "",
+                       merged_appmsgid: str = "", schedule_id: int = 0,
+                       status: str = "pending") -> int:
+    """登记一条合并批次。同号同日已有记录时返回 0（UNIQUE 约束兜底）。
+
+    ★ 这条唯一约束是"一天只合并一次"的第一道保险：调度器每 5 分钟扫一轮，
+      没有它同一批稿子会被反复合进不同的多图文草稿，而原稿已被删掉。
+    """
+    now = time.time()
+    try:
+        with session() as c:
+            cur = c.execute(
+                "INSERT INTO merge_batches "
+                "(account_id, merge_date, item_count, source_task_ids, "
+                " source_appmsgids, merged_appmsgid, schedule_id, status, "
+                " created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (int(account_id or 0), str(merge_date or ""), int(item_count or 0),
+                 source_task_ids or "", source_appmsgids or "",
+                 str(merged_appmsgid or ""), int(schedule_id or 0),
+                 status or "pending", now, now),
+            )
+            return int(cur.lastrowid or 0)
+    except sqlite3.IntegrityError:
+        return 0
+
+
+def get_merge_batch(account_id: int, merge_date: str) -> sqlite3.Row | None:
+    with closing(connect()) as c:
+        return c.execute(
+            "SELECT * FROM merge_batches WHERE account_id=? AND merge_date=?",
+            (int(account_id), str(merge_date))).fetchone()
+
+
+def get_merge_batch_by_id(batch_id: int) -> sqlite3.Row | None:
+    with closing(connect()) as c:
+        return c.execute("SELECT * FROM merge_batches WHERE id=?",
+                         (int(batch_id),)).fetchone()
+
+
+def list_merge_batches(*, date: str = "", status: str = "",
+                       limit: int = 50) -> list[sqlite3.Row]:
+    """列出合并批次。date 传本地 `YYYY-MM-DD`，status 可传逗号分隔多值。"""
+    sql = "SELECT * FROM merge_batches WHERE 1=1"
+    args: list = []
+    if date:
+        sql += " AND merge_date=?"
+        args.append(str(date))
+    if status:
+        parts = [s.strip() for s in status.split(",") if s.strip()]
+        if parts:
+            sql += f" AND status IN ({','.join('?' * len(parts))})"
+            args.extend(parts)
+    sql += " ORDER BY merge_date DESC, id DESC LIMIT ?"
+    args.append(max(1, int(limit)))
+    with closing(connect()) as c:
+        return c.execute(sql, args).fetchall()
+
+
+def mark_merge_batch(batch_id: int, *, status: str | None = None,
+                     schedule_id: int | None = None,
+                     error: str | None = None) -> None:
+    """更新合并批次（只改传进来的项）。"""
+    sets: list[str] = []
+    args: list = []
+    if status is not None:
+        sets.append("status=?")
+        args.append(status)
+    if schedule_id is not None:
+        sets.append("schedule_id=?")
+        args.append(int(schedule_id))
+    if error is not None:
+        sets.append("error=?")
+        args.append(error[:1000])
+    if not sets:
+        return
+    sets.append("updated_at=?")
+    args.append(time.time())
+    args.append(int(batch_id))
+    with session() as c:
+        c.execute(f"UPDATE merge_batches SET {', '.join(sets)} WHERE id=?", args)
+
+
+def drafted_for_merge(*, window_days: int = 3) -> list[sqlite3.Row]:
+    """可参与多图文合并的成稿行（已进草稿箱、非重复稿、窗口期内）。
+
+    不做"是否已合并"过滤 —— 那要解析 `merge_batches.source_task_ids`，
+    由 `merged_task_ids()` 单独提供，调用方用集合差集排除，避免 SQL 里拼字符串。
+    按稿件分数降序：第 0 篇是多图文的头条，应该是最好的那篇。
+    """
+    since = time.time() - max(1, int(window_days)) * 86400
+    with closing(connect()) as c:
+        return c.execute(
+            "SELECT * FROM rewrite_tasks "
+            "WHERE status='drafted' AND COALESCE(pushed_accounts,'') <> '' "
+            "  AND COALESCE(dup,'') = '' AND COALESCE(updated_at,0) >= ? "
+            "ORDER BY COALESCE(orig_score,0) DESC, COALESCE(flavor_score,0) DESC, "
+            "         id ASC",
+            (since,)).fetchall()
+
+
+def merged_task_ids(days: int = 7) -> set[int]:
+    """已被合并过的 rewrite_tasks.id 集合（最近 N 天批次），供选稿时排除。
+
+    解析 source_task_ids 而不是建关联表：批次数很少（每天每号一条），
+    多一张表只会多一处可能对不上的地方。
+    """
+    since = time.time() - max(1, int(days)) * 86400
+    out: set[int] = set()
+    with closing(connect()) as c:
+        rows = c.execute(
+            "SELECT source_task_ids FROM merge_batches "
+            "WHERE COALESCE(created_at,0) >= ? AND status <> 'skipped'",
+            (since,)).fetchall()
+    for r in rows:
+        for part in str(r["source_task_ids"] or "").split(","):
+            part = part.strip()
+            if part.isdigit():
+                out.add(int(part))
+    return out
+
+
+def merge_stats(merge_date: str = "") -> dict:
+    """合并概况：今日各状态计数 + 条数与多图文上限无关，只是展示用。"""
+    day = merge_date or time.strftime("%Y-%m-%d")
+    out = {"date": day, "accounts": 0, "merged": 0, "failed": 0, "unknown": 0,
+           "pending": 0, "scheduled": 0, "items": 0}
+    with closing(connect()) as c:
+        rows = c.execute(
+            "SELECT status, COUNT(*) n, COALESCE(SUM(item_count),0) items "
+            "FROM merge_batches WHERE merge_date=? GROUP BY status",
+            (day,)).fetchall()
+    for r in rows:
+        st = str(r["status"] or "")
+        n = int(r["n"] or 0)
+        out["accounts"] += n
+        out["items"] += int(r["items"] or 0)
+        if st in out:
+            out[st] = n
     return out
 

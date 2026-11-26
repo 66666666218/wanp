@@ -72,6 +72,7 @@ function PublishModal({
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
   });
   const [confirmMass, setConfirmMass] = useState(false);
+  const [notify, setNotify] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -86,6 +87,7 @@ function PublishModal({
         at: toAt(at),
         task_id: v.id,
         confirm_mass: mode === "mass" && confirmMass,
+        notify: mode === "publish" && notify,
       });
       onDone(`已建定时：${r.title || title} · ${
         new Date(r.due_at * 1000).toLocaleString("zh-CN", { hour12: false })
@@ -142,6 +144,15 @@ function PublishModal({
             <input type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)}
               style={{ height: 32, fontSize: 13 }} />
           </div>
+
+          {mode === "publish" && (
+            <label className="row tight" style={{ fontSize: 13 }}
+              title="发表确认窗里勾上「群发通知」；控件找不到时不会阻断发表">
+              <input type="checkbox" checked={notify}
+                onChange={(e) => setNotify(e.target.checked)} />
+              发表时勾「群发通知」（给粉丝推一条提醒）
+            </label>
+          )}
 
           {mode === "mass" && (
             <>

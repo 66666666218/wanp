@@ -125,6 +125,9 @@
 | 建定时任务 | POST | `/publish/schedules` | 开关关闭 409；mass 需二把钥匙 + confirm |
 | 取消定时任务 | POST | `/publish/schedules/{id}/cancel` | 仅 pending 可取消 |
 | 立即执行 | POST | `/publish/schedules/{id}/now` | **会真的发出去**，同步返回 verdict |
+| 合并状态 | GET | `/publish/merge/status` | 开关 / 07:30 / 08:00 / 今日统计 |
+| 合并批次 | GET | `/publish/merge/batches` | `?date=&status=&limit=`，含 `titles` |
+| 立即合并 | POST | `/publish/merge/run` | 异步 job；**会建草稿+删原稿+排定时** |
 
 ---
 
@@ -827,6 +830,7 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 | `at` | `YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY/MM/DD HH:MM`；空 = 1 分钟后 |
 | `task_id` | 可选，成稿记录 id；带上才会补 `article_id`（卡密令牌用）与 `html_path`（内容 SHA 用） |
 | `confirm_mass` | `mode=mass` 时**必须** `true`，否则 400 |
+| `notify` | 发表时在确认窗勾「群发通知」；`mode=mass` 时忽略（群发本身推粉丝）。默认 `false` |
 
 错误：总开关关 → 409；mass 但 `PUBLISH_ALLOW_MASS=0` → 409；草稿不在箱 → 404；
 同一草稿已有一条在途 → 409（部分唯一索引 `ux_publish_active`）。
@@ -874,6 +878,89 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 | `PUBLISH_MAX_ATTEMPTS` | `3` | 未点击失败的重试上限 |
 
 CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--cancel`。
+
+---
+
+## 每日合并多图文 `/publish/merge/*`（2026-11-26 新增）
+
+把各号当天产出的多篇单篇草稿**合成一条多图文草稿**，然后排一条定时发表。
+合并线程（`server/merge_scheduler.py`）默认不启动，需要两个开关同时为真：
+`PUBLISH_AUTO_MERGE=1` **且** `WX_ALLOW_FREEPUBLISH=1`。
+
+**这一组接口会不可逆地删掉原单篇草稿** —— 只在多图文草稿建成功后才删，
+`merge_batches.source_appmsgids` 是唯一账本。
+
+### GET `/publish/merge/status` — 合并调度器状态
+
+```json
+{
+  "enabled": true, "auto_merge": true, "allow_freepublish": true,
+  "merge_at": "07:30", "send_at": "08:00",
+  "merge_max": 8, "merge_window_days": 3, "notify_first": true,
+  "scan_sec": 300, "thread_alive": true, "running": false,
+  "started_at": 1793230000.0, "last_run": 0.0, "last_finished": 0.0,
+  "last_error": "", "last_results": [],
+  "stats": {"date": "2026-11-26", "accounts": 0, "merged": 0, "failed": 0,
+            "unknown": 0, "pending": 0, "scheduled": 0, "items": 0},
+  "note": "每日自动合并已开启：…"
+}
+```
+
+### GET `/publish/merge/batches` — 批次列表
+
+`?date=YYYY-MM-DD&status=merged,scheduled&limit=50`（参数都可省）。
+`status` 可传逗号分隔多值。
+
+```json
+{"items": [{
+  "id": 1, "account_id": 1, "merge_date": "2026-11-26", "item_count": 3,
+  "source_task_ids": "11,12,13", "source_appmsgids": "1000001,1000002,1000003",
+  "merged_appmsgid": "1000009", "schedule_id": 7, "status": "scheduled",
+  "error": "", "created_at": 1793230000.0, "updated_at": 1793230100.0,
+  "titles": ["标题一", "标题二", "标题三"]
+}], "count": 1}
+```
+
+`status` 取值：`pending` / `merged`（草稿建好但定时没建成）/ `scheduled` /
+`sent` / `failed` / `unknown` / `skipped`。
+
+### POST `/publish/merge/run` — 立即合并（异步）
+
+```json
+{"account_id": 1, "dry_run": false}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `account_id` | `0` = 全部启用号；指定则只合并该号 |
+| `dry_run` | `true` = 只列出将合并哪些篇，**不建草稿、不删原稿、不排定时** |
+
+返回 `{"job_id": "...", "account_id": 1, "dry_run": false}`，轮询 `/jobs/{id}`。
+错误：`WX_ALLOW_FREEPUBLISH=0` 或 `PUBLISH_AUTO_MERGE=0` → 409。
+
+### 幂等与顺序（写进代码的硬约束）
+
+1. `merge_batches` 的 `UNIQUE(account_id, merge_date)`：**同号同日只能合一次**。
+   没有它，5 分钟一轮的调度器会把同一批稿子反复合进不同草稿，而原稿已删 —— 不可恢复。
+2. 顺序固定：**建多图文 → 排定时 → 才删原单篇**。建草稿失败一篇都不删。
+3. 合并失败也落一条 `status='failed'` 的批次，**当天不再自动重试**（避免刷草稿）。
+4. 选稿口径是「最近 `PUBLISH_MERGE_WINDOW_DAYS` 天内、尚未被任何批次合并过」，
+   而不是「今天」—— 否则超过 `PUBLISH_MERGE_MAX` 被留下的稿次日再也扫不到。
+
+### 配置
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `PUBLISH_AUTO_MERGE` | `0` | 合并线程总开关（还需 `WX_ALLOW_FREEPUBLISH=1`） |
+| `PUBLISH_MERGE_AT` | `07:30` | 每天几点扫描合并 |
+| `PUBLISH_SEND_AT` | `08:00` | 合并出的多图文排到几点发表 |
+| `PUBLISH_MERGE_MAX` | `8` | 每号每天最多合并几篇，多的留到次日 |
+| `PUBLISH_MERGE_WINDOW_DAYS` | `3` | 只自动合并最近几天的稿 |
+| `PUBLISH_NOTIFY_FIRST` | `1` | 首条带「群发通知」 |
+| `PUBLISH_MERGE_SCAN_SEC` | `300` | 合并扫描间隔（最小 60） |
+
+CLI 等价入口：
+`python main.py publish --merge [--dry-run] [--account N]`、`python main.py publish --merge-status`。
 
 ---
 

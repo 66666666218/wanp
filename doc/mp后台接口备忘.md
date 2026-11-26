@@ -191,6 +191,75 @@ python tools/probe_publish.py --account 1 --appmsgid <id> --mode publish
 DOM 快照、按钮 exists/visible/disabled、`wx.cgiData` 关键字段、可见弹窗、HTTP 预检结果。
 只有显式 `--go --i-understand` 才会真点。
 
+### 「群发通知」在确认窗里（2026-11-26 新增，**结论待真机确认**）
+
+用户确认它出现在**点「发表」之后弹出的确认窗**里。核对过的事实：
+本地抓包（`logs/` 全量）里 `群发通知` / `通知粉丝` / `is_notify` / `notify_fans` /
+`push_fans` **0 命中** —— 该模板不在 `appmsg_edit_v2_gray_fe.js` 里，**无法从源码定 selector**。
+所以实现走「按文案特征找 + 找不到不阻断」：
+
+- 候选控件：`input[type=checkbox]`、`input[type=radio]`、`.weui-desktop-switch`、
+  `[role=switch]`、`[role=checkbox]`（`mp_publish._NOTIFY_JS`）
+- 文案匹配：向上 4 层父节点 `innerText` 含 `群发通知` / `通知粉丝` / `推送通知` / `发送通知` / `通知`
+- 已勾选 → 不动；未勾选 → 点 `closest('label')`（或 switch 内部 `[role=switch]`）
+- **找不到只落 `hint`，不阻断发表**（主按钮已经点过了，通知只是附加项）
+- 只在 `mode=publish` 生效；`mode=mass` 静默降级（群发本身就推粉丝）
+
+**拿到 selector 的唯一办法**（人工跑一次，不会真的发出去）：
+
+```bash
+python tools/probe_publish.py --account 1 --appmsgid <真实草稿id> \
+    --mode publish --click-and-probe
+```
+
+它会点发表按钮 → 抓确认窗全部 checkbox/switch 的 `checked` 状态与邻近文案 →
+**立刻关页，不点任何确认按钮**，输出 `logs/publish_probe_<ts>.json` 的 `confirm_dom`。
+把控制台里带「通知」字样的那条 `near` 文案贴回来即可定稿。
+
+⚠️ 未确认前注意：若「群发通知」真的**消耗群发额度**（订阅号每月 4 次），
+`PUBLISH_NOTIFY_FIRST=1` 每号每天勾一次就会吃满额度。先在少数号上验证再全量开。
+
+## 多图文草稿（2026-11-26 新增）
+
+一条草稿里含多篇图文（multi-appmsg）。**依据是编辑器源码，不是抓包**：
+
+`logs/appmsg_edit_v2_gray_fe.js` @2961214 `getPostData`（编辑器自己拼保存表单的地方）：
+
+```js
+var Ln={AppMsgId:..., count:cn.length, articlenum:cn.length, ...}
+$.each(cn, function(Gr, qr){ ... ii[Fi+Gr]=Si ... });   // 字段名 + 文章序号
+Ln.req=JSON.stringify({idx_infos:mn, appmsg_id:Ln.AppMsgId*1, ...});
+// 有文章的槽位 mn.push(完整对象); 空槽位 mn.push({save_old:1})
+```
+
+即：
+
+| 项 | 规则 |
+|---|---|
+| 篇数 | 顶层 `count` = `articlenum` = 篇数 |
+| 每篇字段 | `字段名 + 序号`（`title0/title1/…`、`content0/content1/…`） |
+| `req.idx_infos` | 每篇一项；真实文章槽位放完整对象 |
+| 提交 | 仍是 multipart 到 `operate_appmsg`，复用 `mp_draft._submit_form` |
+
+单篇模板 127 字段 = **18 全局**（`token/lang/f/ajax/fingerprint/random/AppMsgId/count/
+data_seq/operate_from/isnew/articlenum/pre_timesend_set/req/remind_flag/
+is_auto_type_setting/save_type/isneedsave`）+ **109 每篇**（全部以 `0` 结尾）。
+`publishers/mp_draft_multi.py` 就是按「末尾是 0 → 按篇展开」这条规则拼表单的。
+
+**单条最多几篇**：现有 JS 里**没有直接证据**（`maxMsgLength` 是发表选择框的可选数，
+不是草稿条数）。所以由 `PUBLISH_MERGE_MAX`（默认 8）在上层截断，本模块不静默截断。
+
+**先验证再上线**（人工一次，不发表、不删任何东西）：
+
+```bash
+python tools/probe_merge.py --account 1 --limit 2           # 只看表单摘要
+python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇草稿
+```
+
+`--go` 成功后**立刻去公众号后台草稿箱人工核对**：是否一条草稿里有 2 篇、
+标题/正文/封面是否正确。**核对通过之前不要开 `PUBLISH_AUTO_MERGE=1`**
+——合并会删原单篇草稿，删了不可逆。
+
 ## 错误码
 | 码 | 含义 | 处理 |
 |---|---|---|

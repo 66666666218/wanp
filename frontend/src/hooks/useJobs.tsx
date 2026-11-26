@@ -24,6 +24,7 @@ const KIND_LABEL: Record<string, string> = {
   decide: "智能决策出稿",
   push_all: "批量投草稿",
   nurture: "养号稿",
+  merge_today: "每日合并多图文",
 };
 
 export function kindLabel(k: string): string {

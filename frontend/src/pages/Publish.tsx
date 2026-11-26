@@ -2,8 +2,9 @@ import { useState } from "react";
 import { api } from "../api";
 import { useFetch } from "../hooks/useFetch";
 import { useAccount } from "../hooks/useAccount";
+import { useJob } from "../hooks/useJobs";
 import { Card, Empty, Loading, Notice, Stat, Tag } from "../components/ui";
-import type { PublishSchedule } from "../types";
+import type { MergeBatch, PublishSchedule } from "../types";
 
 const fmt = (ts?: number | null) =>
   ts ? new Date(ts * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
@@ -18,6 +19,16 @@ const STATUS_TAG: Record<string, { k: "" | "ok" | "warn" | "err" | "info" | "pla
 };
 
 const MODE_TAG: Record<string, string> = { publish: "发表", mass: "群发" };
+
+const MERGE_TAG: Record<string, { k: "" | "ok" | "warn" | "err" | "info" | "plain"; t: string }> = {
+  pending: { k: "info", t: "待合并" },
+  merged: { k: "warn", t: "已合并(未排定时)" },
+  scheduled: { k: "ok", t: "已排定时" },
+  sent: { k: "ok", t: "已发出" },
+  failed: { k: "err", t: "失败" },
+  unknown: { k: "err", t: "结果未知" },
+  skipped: { k: "plain", t: "跳过" },
+};
 
 function Result({ item }: { item: PublishSchedule }) {
   const st = STATUS_TAG[item.status] || { k: "" as const, t: item.status };
@@ -37,6 +48,191 @@ function Result({ item }: { item: PublishSchedule }) {
         </div>
       )}
     </td>
+  );
+}
+
+function MergeRow({ it }: { it: MergeBatch }) {
+  const st = MERGE_TAG[it.status] || { k: "plain" as const, t: it.status };
+  return (
+    <tr>
+      <td className="num">{it.id}</td>
+      <td>{it.merge_date}</td>
+      <td className="num">号 {it.account_id}</td>
+      <td className="num">{it.item_count}</td>
+      <td>
+        <div className="t-sub truncate" title={it.titles.join(" / ")}>
+          {it.titles.length ? it.titles.join(" / ") : "（无标题快照）"}
+        </div>
+        <div className="t-sub">
+          多图文 {it.merged_appmsgid || "—"}
+          {it.schedule_id ? ` · 定时 ${it.schedule_id}` : ""}
+        </div>
+      </td>
+      <td>
+        <Tag kind={st.k}>{st.t}</Tag>
+        {it.error && (
+          <div style={{ fontSize: 11.5, color: "var(--danger)", marginTop: 4 }} title={it.error}>
+            {it.error.slice(0, 120)}
+          </div>
+        )}
+      </td>
+    </tr>
+  );
+}
+
+function MergeCard() {
+  const { currentId } = useAccount();
+  const { job, refresh } = useJob();
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [err, setErr] = useState("");
+
+  const st = useFetch(api.publishMergeStatus, []);
+  const list = useFetch(() => api.publishMergeBatches("", "", 30), []);
+  const status = st.data;
+  const items = list.data?.items ?? [];
+
+  const running = job?.kind === "merge_today" && (job.state === "running" || job.state === "queued");
+  const finished = job?.kind === "merge_today" && job.state === "done";
+
+  const run = async (dryRun: boolean) => {
+    if (!dryRun) {
+      const ok = window.confirm(
+        "立即合并会做三件**不可逆**的事：\n\n" +
+        "① 把该号前 N 篇草稿合成一条多图文草稿\n" +
+        "② 删掉被合并的原单篇草稿\n" +
+        "③ 排一条到点自动发表的定时任务\n\n" +
+        `范围：${currentId ? `号 ${currentId}` : "全部启用号"}\n\n确定现在合并？`,
+      );
+      if (!ok) return;
+    }
+    setBusy(true);
+    setErr("");
+    setMsg("");
+    try {
+      const r = await api.runPublishMerge({
+        account_id: currentId ?? 0,
+        dry_run: dryRun,
+      });
+      setMsg(`${dryRun ? "预演" : "合并"}任务已提交（${r.job_id}），进度看右下角浮层`);
+      refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card
+      title="每日自动合并（多图文）"
+      sub="把各号当天产出的多篇草稿合成一条多图文，到点自动发表 —— 默认关闭"
+      extra={
+        <button className="btn ghost sm" disabled={st.loading}
+          onClick={() => { st.reload(); list.reload(); }}>
+          {st.loading ? "加载中…" : "刷新"}
+        </button>
+      }
+    >
+      {err && <Notice kind="err">{err}</Notice>}
+      {msg && <Notice kind="ok">{msg}</Notice>}
+      {st.loading && !status && <Loading rows={3} />}
+      {st.error && <Notice kind="err">{st.error}</Notice>}
+      {status && (
+        <>
+          <div className="row" style={{ marginBottom: 12 }}>
+            <Tag kind={status.enabled ? "ok" : "plain"}>
+              自动合并 {status.enabled ? "已开启" : "关闭"}
+            </Tag>
+            <Tag kind="plain">每天 {status.merge_at} 合并 → {status.send_at} 发表</Tag>
+            <Tag kind="plain">每号最多 {status.merge_max} 篇 · 只取最近 {status.merge_window_days} 天</Tag>
+            <Tag kind={status.notify_first ? "warn" : "plain"}>
+              首条{status.notify_first ? "带" : "不带"}「群发通知」
+            </Tag>
+            <Tag kind={status.thread_alive ? "ok" : "plain"}>
+              线程 {status.thread_alive ? "运行中" : "未运行"}
+            </Tag>
+          </div>
+
+          <div className="row" style={{ marginBottom: 12 }}>
+            <Stat label="今日批次" value={status.stats.accounts ?? 0} />
+            <Stat label="已排定时" value={status.stats.scheduled ?? 0} />
+            <Stat label="仅合并" value={status.stats.merged ?? 0} />
+            <Stat label="失败" value={status.stats.failed ?? 0} accent={(status.stats.failed ?? 0) > 0} />
+            <Stat label="今日合并篇数" value={status.stats.items ?? 0} unit="篇" />
+          </div>
+
+          {!status.enabled && (
+            <Notice kind="warn">
+              每日自动合并<b>未开启</b>：合并线程不存在。需要同时满足
+              <code>PUBLISH_AUTO_MERGE=1</code> 与 <code>WX_ALLOW_FREEPUBLISH=1</code>。
+              {" "}{status.note}
+            </Notice>
+          )}
+
+          <Notice kind="err">
+            合并会把当天该号的前 <b>{status.merge_max}</b> 篇合成一条多图文草稿，
+            <b>并删除被合并的原单篇草稿</b>（不可逆）。超出 {status.merge_max} 篇的留到次日。
+            每号每天只合并一次。
+          </Notice>
+
+          {status.last_error && <Notice kind="err">上一轮合并异常：{status.last_error}</Notice>}
+
+          <div className="row tight" style={{ margin: "10px 0 14px" }}>
+            <button className="btn ghost sm" disabled={!status.enabled || busy || running}
+              title={status.enabled ? "只列出将合并哪些篇，不建草稿、不删稿" : "自动合并未开启"}
+              onClick={() => run(true)}>
+              预演（只看不合并）
+            </button>
+            <button className="btn danger sm" disabled={!status.enabled || busy || running}
+              title={status.enabled ? "真的合并并排定时" : "自动合并未开启"}
+              onClick={() => run(false)}>
+              {running ? "合并中…" : "立即合并今天的"}
+            </button>
+            {running && <Tag kind="warn">{job?.message || "执行中"}</Tag>}
+            {finished && !running && <Tag kind="ok">上一次合并已完成</Tag>}
+          </div>
+
+          {status.last_results.length > 0 && (
+            <div style={{ marginBottom: 12 }}>
+              {status.last_results.map((r) => (
+                <div key={`${r.account_id}-${r.date || ""}`} className="t-sub" style={{ lineHeight: 1.8 }}>
+                  号 {r.account_id}{r.account_name ? `（${r.account_name}）` : ""}：
+                  {r.status} · {r.message || "—"}
+                  {r.errors.length > 0 && (
+                    <span style={{ color: "var(--danger)" }}> · {r.errors.join("；").slice(0, 160)}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+
+      {list.error && <Notice kind="err">{list.error}</Notice>}
+      {list.loading && items.length === 0 && <Loading rows={3} />}
+      {!list.loading && items.length === 0 && (
+        <Empty title="还没有合并批次"
+          hint="开启后每天到点自动合并；也可以点上面的「预演」看看今天会合并哪些篇" />
+      )}
+      {items.length > 0 && (
+        <table>
+          <thead>
+            <tr>
+              <th style={{ width: 52 }}>#</th>
+              <th style={{ width: 100 }}>日期</th>
+              <th style={{ width: 70 }}>号</th>
+              <th style={{ width: 60 }}>篇数</th>
+              <th>合并内容</th>
+              <th style={{ width: 180 }}>状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            {items.map((it) => <MergeRow key={it.id} it={it} />)}
+          </tbody>
+        </table>
+      )}
+    </Card>
   );
 }
 
@@ -226,6 +422,8 @@ export default function Publish() {
           </table>
         )}
       </Card>
+
+      <MergeCard />
 
       <Card title="这条链路怎么保证不重复发文" sub="比准时更重要的是幂等">
         <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.9, fontSize: 13 }}>

@@ -805,6 +805,10 @@ export interface PublishSchedule {
   title: string;
   mode: "publish" | "mass";
   confirm_mass: boolean;
+  /** 发表确认窗里勾「群发通知」 */
+  notify: boolean;
+  /** 多图文时被合并的 rewrite_tasks.id（逗号分隔） */
+  source_task_ids: string;
   due_at: number;
   status: "pending" | "running" | "sent" | "failed" | "unknown" | "canceled" | string;
   attempts: number;
@@ -847,5 +851,68 @@ export interface PublishStatus {
   last_error: string;
   last_results: { id: number; ok: boolean; verdict: string; error?: string; title?: string }[];
   stats: PublishStats;
+  note: string;
+}
+
+/* ------------------------------------------------------------ 每日合并 */
+export interface MergeBatch {
+  id: number;
+  account_id: number;
+  merge_date: string;
+  item_count: number;
+  source_task_ids: string;
+  source_appmsgids: string;
+  merged_appmsgid: string;
+  schedule_id: number;
+  status: "pending" | "merged" | "scheduled" | "sent" | "failed" | "unknown" | "skipped" | string;
+  error: string;
+  created_at: number;
+  updated_at: number;
+  /** 被合并的稿件标题（后端按 source_task_ids 回查） */
+  titles: string[];
+}
+
+export interface MergeStats {
+  date: string;
+  accounts: number;
+  merged: number;
+  failed: number;
+  unknown: number;
+  pending: number;
+  scheduled: number;
+  items: number;
+}
+
+export interface MergeStatus {
+  enabled: boolean;
+  auto_merge: boolean;
+  allow_freepublish: boolean;
+  merge_at: string;
+  send_at: string;
+  merge_max: number;
+  merge_window_days: number;
+  notify_first: boolean;
+  scan_sec: number;
+  thread_alive: boolean;
+  running: boolean;
+  started_at: number;
+  last_run: number;
+  last_finished: number;
+  last_error: string;
+  last_results: {
+    ok: boolean;
+    status: string;
+    account_id: number;
+    account_name: string;
+    item_count: number;
+    merged_appmsgid: string;
+    schedule_id: number;
+    deleted: string[];
+    errors: string[];
+    titles: string[];
+    message: string;
+    date?: string;
+  }[];
+  stats: MergeStats;
   note: string;
 }

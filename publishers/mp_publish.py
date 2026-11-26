@@ -151,6 +151,66 @@ _CLICK_CONFIRM_JS = """
 """
 
 
+#: 「群发通知」勾选 —— 位于点发表后弹出的确认窗里（用户确认过的位置）。
+#: ★ 现有抓包里 0 命中该控件（模板不在本地 bundle），所以这里按文案特征找，
+#:   找不到**绝不阻断发表**（发表主按钮已经点了，通知只是附加项）。
+_NOTIFY_WORDS = ("群发通知", "通知粉丝", "推送通知", "发送通知", "通知")
+_NOTIFY_JS = """
+(words) => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  };
+  const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
+                 '[role="dialog"], .dialog, .modal';
+  const scope = [...document.querySelectorAll(dlgSel)].filter(vis);
+  const roots = scope.length ? scope : [document];
+  const nearText = (el) => {
+    let p = el;
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+      const t = (p.innerText || '').replace(/\\s+/g, ' ').trim();
+      if (t) return t.slice(0, 120);
+    }
+    return '';
+  };
+  const cands = [];
+  for (const root of roots) {
+    for (const el of root.querySelectorAll(
+        'input[type="checkbox"], input[type="radio"], ' +
+        '.weui-desktop-switch, [role="switch"], [role="checkbox"]')) {
+      if (!vis(el)) continue;
+      cands.push({el: el, txt: nearText(el)});
+    }
+  }
+  const labels = cands.map((c) => c.txt).slice(0, 10);
+  const isOn = (el) => (el.tagName === 'INPUT')
+    ? !!el.checked
+    : (el.getAttribute('aria-checked') === 'true'
+       || el.classList.contains('weui-desktop-switch__checked'));
+  for (const w of words) {
+    for (const c of cands) {
+      if (!c.txt.includes(w)) continue;
+      const el = c.el;
+      if (isOn(el)) {
+        return {found: true, word: w, checked_before: true,
+                checked_after: true, clicked: false, text: c.txt, labels: labels};
+      }
+      const hit = (el.tagName === 'INPUT')
+        ? (el.closest('label') || el)
+        : (el.querySelector('[role="switch"], input') || el);
+      try { hit.click(); } catch (e) {}
+      return {found: true, word: w, checked_before: false,
+              checked_after: isOn(el), clicked: true, text: c.txt, labels: labels};
+    }
+  }
+  return {found: false, labels: labels};
+}
+"""
+
+
 @dataclass
 class PublishResult:
     ok: bool = False
@@ -409,6 +469,7 @@ def _open_page(p, acct: MPAccount, headless: bool):
 
 def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                  expected_title: str = "", dry_run: bool = False,
+                 notify: bool = False,
                  on_before_click: Callable[[], None] | None = None,
                  timeout: int = 180, headless: bool = True,
                  screenshots: bool = True) -> PublishResult:
@@ -531,6 +592,22 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
 
             # 确认弹窗：只点一次白名单按钮；看不懂的弹窗一律中止
             pg.wait_for_timeout(1800)
+
+            # 「群发通知」在确认窗里（用户确认的位置）。找不到只记提示，不阻断发表。
+            if notify:
+                try:
+                    nr = pg.evaluate(_NOTIFY_JS, [list(_NOTIFY_WORDS)])
+                except Exception as e:  # noqa: BLE001
+                    nr = {"found": False, "error": f"{type(e).__name__}: {e}"}
+                res.dialogs.append("notify:" + json.dumps(nr, ensure_ascii=False)[:300])
+                if not nr.get("found"):
+                    res.hint = (res.hint + "；" if res.hint else "") + (
+                        "确认窗里没找到「群发通知」勾选项，本次按未通知发表"
+                        "（用 tools/probe_publish.py --click-and-probe 核对 selector）")
+                elif nr.get("clicked") and not nr.get("checked_after"):
+                    res.hint = (res.hint + "；" if res.hint else "") + (
+                        "「群发通知」点了但状态未变成已勾选，本次可能未带通知")
+
             cf = pg.evaluate(_CLICK_CONFIRM_JS, [list(CONFIRM_WORDS), list(BLOCK_WORDS)])
             if cf.get("found"):
                 res.dialogs.extend([d for d in (cf.get("dialogs") or [])
@@ -630,7 +707,7 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
 def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
             expected_title: str = "", html: str = "", digest: str = "",
             my_links: list[str] | None = None, article_id: int = 0,
-            dry_run: bool = False,
+            dry_run: bool = False, notify: bool = False,
             on_before_click: Callable[[], None] | None = None,
             timeout: int = 180, headless: bool = True,
             screenshots: bool = True) -> PublishResult:
@@ -638,6 +715,9 @@ def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
 
     acct=None 时用默认 mp 号。所有闸门在打开浏览器之前完成；
     `dry_run=True` 会打开编辑器、核对标题、跑预检，但**绝不点按钮**。
+
+    `notify=True` 时在发表确认窗里勾上「群发通知」（仅 MODE_PUBLISH 有意义；
+    群发本身就会推粉丝，不再叠通知）。
     """
     if acct is None:
         acct = mp_store.default()
@@ -647,6 +727,8 @@ def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
     mode = (mode or MODE_PUBLISH).strip().lower()
     if not appmsgid:
         return _blocked("参数", "appmsgid 为空", acct, mode)
+    if notify and mode != MODE_PUBLISH:
+        notify = False          # 群发不叠加通知，静默降级
 
     gate = preflight(acct, appmsgid, mode, expected_title=expected_title,
                      html=html, digest=digest, my_links=my_links,
@@ -673,7 +755,7 @@ def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
     try:
         return _run_browser(
             acct, appmsgid, mode, expected_title=expected_title,
-            dry_run=dry_run, on_before_click=on_before_click,
+            dry_run=dry_run, notify=notify, on_before_click=on_before_click,
             timeout=timeout, headless=headless, screenshots=screenshots,
         )
     except Exception as e:  # noqa: BLE001 - playwright 缺失等

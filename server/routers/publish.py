@@ -14,8 +14,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from config.settings import settings
 from core import db, team
-from server import publish_scheduler
-from server.schemas import PublishScheduleIn
+from server import jobs, publish_scheduler
+from server.merge_scheduler import scheduler as merge_scheduler
+from server.schemas import MergeRunIn, PublishScheduleIn
 
 router = APIRouter(tags=["publish"])
 
@@ -33,6 +34,7 @@ def _as_dict(r) -> dict:
     """sqlite Row → dict，并把布尔化字段转好（前端直接展示）。"""
     d = dict(r)
     d["confirm_mass"] = bool(d.get("confirm_mass"))
+    d["notify"] = bool(d.get("notify"))
     d["clicked"] = float(d.get("clicked_at") or 0) > 0
     return d
 
@@ -113,7 +115,9 @@ def create_schedule(body: PublishScheduleIn, request: Request) -> dict:
     sid = db.create_schedule(
         account_id=int(acct.id or 0), appmsgid=body.appmsgid.strip(), due_at=due_at,
         task_id=task_id, article_id=article_id, html_path=html_path, title=title,
-        mode=body.mode, confirm_mass=body.confirm_mass, created_by=_actor(request),
+        mode=body.mode, confirm_mass=body.confirm_mass,
+        notify=bool(body.notify) and body.mode == "publish",
+        created_by=_actor(request),
     )
     if not sid:
         raise HTTPException(409, detail="这个草稿已经有一条在途的定时任务了")
@@ -150,3 +154,65 @@ def run_now(sid: int, request: Request) -> dict:
     team.audit(_actor(request), "publish.schedule.run_now", target=str(sid),
                detail=res.get("verdict", ""))
     return {"ok": bool(res.get("ok")), **res}
+
+
+# ---------------------------------------------------------------- 每日合并
+@router.get("/publish/merge/status")
+def merge_status() -> dict:
+    """合并调度器状态：开关 / 两个时间点 / 今日各号批次 / 统计。"""
+    return merge_scheduler.status()
+
+
+@router.get("/publish/merge/batches")
+def list_merge_batches(date: str = Query("", description="YYYY-MM-DD；空 = 全部"),
+                       status: str = Query("", description="pending/merged/scheduled/failed"),
+                       limit: int = Query(50, ge=1, le=200)) -> dict:
+    rows = db.list_merge_batches(date=date, status=status, limit=limit)
+    items = []
+    for r in rows:
+        d = dict(r)
+        titles: list[str] = []
+        for tid in str(d.get("source_task_ids") or "").split(","):
+            tid = tid.strip()
+            if not tid.isdigit():
+                continue
+            t = db.task_by_id(int(tid))
+            if t is not None:
+                titles.append(str(t["new_title"] or t["src_title"] or ""))
+        d["titles"] = titles
+        items.append(d)
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/publish/merge/run")
+def run_merge(body: MergeRunIn, request: Request) -> dict:
+    """立即排今天的合并（异步）。仍需开总开关：它最终会真的发表。"""
+    _require_enabled()
+    if not getattr(settings, "publish_auto_merge", False):
+        raise HTTPException(
+            409, detail="每日自动合并未开启（PUBLISH_AUTO_MERGE=0）。"
+                        "确认要让本机自动合并草稿后设为 1 并重启。")
+    from publishers import mp_merge
+
+    def work(job: jobs.Job) -> dict:
+        job.update(message="扫描待合并稿件")
+        day = mp_merge.local_today()
+        results = mp_merge.merge_all(
+            limit=int(getattr(settings, "publish_merge_max", 8) or 8),
+            due_at=mp_merge.send_due_of_today(),
+            notify=bool(getattr(settings, "publish_notify_first", True)),
+            window_days=int(getattr(settings, "publish_merge_window_days", 3) or 3),
+            account_id=int(body.account_id or 0),
+            dry_run=bool(body.dry_run),
+        )
+        job.update(total=len(results), done=len(results),
+                   message=f"完成 {len(results)} 个号")
+        return {"date": day,
+                "results": [dict(r.as_dict(), date=day) for r in results]}
+
+    job = jobs.runner.submit("merge_today", work, message="准备合并")
+    team.audit(_actor(request), "publish.merge.run",
+               target=f"account:{body.account_id or 'all'}",
+               detail=f"job={job.id} dry_run={body.dry_run}")
+    return {"job_id": job.id, "account_id": body.account_id,
+            "dry_run": body.dry_run}

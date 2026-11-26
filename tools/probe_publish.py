@@ -16,6 +16,11 @@
     # 真的点一次(确认标题无误后再执行)
     python tools/probe_publish.py --account 1 --appmsgid 100000123 --mode mass --go --i-understand
 
+探确认窗（新）:
+    # 点发表 → 抓确认窗 DOM（含「群发通知」控件）→ 立刻关页，**绝不点确认**
+    python tools/probe_publish.py --account 1 --appmsgid 100000123 \
+        --mode publish --click-and-probe
+
 产出:
     logs/publish_probe_<ts>.json  —— DOM 快照 / 按钮状态 / cgiData / 预检 / 抓到的请求
     logs/publish_probe_<ts>.png   —— 点击前后的页面截图
@@ -75,6 +80,7 @@ INFO_JS = """
     'service_type', 'massSendAppmsgType', 'appmsgid', 'appmsg_type',
     'is_only_publish_content', 'send_all', 'nickname', 'is_need_profile_complete',
     'has_profile_complete', 'open_publish_page', 'user_name', 'token',
+    'maxMsgLength', 'is_mul', 'isMul', 'use_breakpoint',
   ];
   const snapshot = {};
   for (const k of keys) {
@@ -116,6 +122,67 @@ INFO_JS = """
 """
 
 
+#: 确认窗采集（`--click-and-probe` 专用）。点发表后不确认，只看 DOM 就关窗：
+#:   * 所有可见 checkbox / radio / switch 的勾选状态与邻近文案
+#:   * 所有可见按钮的文案（判断哪个是「确定」、有没有「群发通知」）
+#: 这是唯一能拿到「群发通知」控件的地方 —— 本地抓包里 0 命中，模板在远端。
+CONFIRM_DOM_JS = """
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  };
+  const near = (el) => {
+    let p = el;
+    for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
+      const t = (p.innerText || '').replace(/\\s+/g, ' ').trim();
+      if (t) return t.slice(0, 120);
+    }
+    return '';
+  };
+  const controls = [];
+  for (const el of document.querySelectorAll(
+      'input[type="checkbox"], input[type="radio"], ' +
+      '.weui-desktop-switch, [role="switch"], [role="checkbox"]')) {
+    if (!vis(el)) continue;
+    controls.push({
+      tag: el.tagName.toLowerCase(),
+      type: el.getAttribute('type') || '',
+      cls: String(el.className || '').slice(0, 80),
+      id: el.id || '',
+      name: el.getAttribute('name') || '',
+      aria_checked: el.getAttribute('aria-checked'),
+      checked: (el.tagName === 'INPUT') ? !!el.checked : null,
+      on: (el.tagName === 'INPUT') ? null
+          : (el.getAttribute('aria-checked') === 'true'
+             || el.classList.contains('weui-desktop-switch__checked')),
+      near: near(el),
+    });
+  }
+  const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
+                 '[role="dialog"], .dialog, .modal';
+  const dialogs = [...document.querySelectorAll(dlgSel)].filter(vis)
+    .map((el) => {
+      const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 500);
+      const btns = [...el.querySelectorAll(
+        'button, a.weui-desktop-btn, .weui-desktop-btn, input[type="button"]')]
+        .filter(vis).map((b) => ({
+          text: (b.innerText || b.value || '').trim().slice(0, 30),
+          cls: String(b.className || '').slice(0, 80),
+        }));
+      return {text: txt, buttons: btns};
+    });
+  const hasNotifyWord = /群发通知|通知粉丝|推送通知|发送通知/.test(
+    document.body ? document.body.innerText : '');
+  return {controls: controls, dialogs: dialogs, has_notify_word: hasNotifyWord,
+          url: location.href};
+}
+"""
+
+
 def _http_precheck(acct, appmsgid: str) -> dict:
     """发一次预检(不会发布), 把原始响应留档。
 
@@ -151,7 +218,14 @@ def main() -> int:
                     help="与 --go 同时给, 表示确认要真的发出去")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--wait", type=int, default=12, help="点击后等待秒数")
+    ap.add_argument("--click-and-probe", dest="click_and_probe",
+                    action="store_true",
+                    help="点发表按钮 → 抓确认窗 DOM（含「群发通知」）→ 立刻关页，"
+                         "绝不点确认、不会真的发出去")
     a = ap.parse_args()
+    if a.click_and_probe and a.go:
+        print("  ✗ --click-and-probe 与 --go 不能同时给（前者只探测确认窗）")
+        return 1
 
     acct = mp_store.get(a.account) if a.account else mp_store.default()
     if acct is None:
@@ -269,6 +343,44 @@ def main() -> int:
         # 4) 默认到此为止: 绝不点按钮
         clicked = False
         after = {}
+        confirm_dom: dict = {}
+        if a.click_and_probe:
+            # 点主按钮 → 只读确认窗 → 立刻关浏览器（不点任何确认按钮）
+            sel = SEL_PUBLISH if a.mode == "publish" else SEL_SEND
+            el = pg.query_selector(sel)
+            if el is None:
+                print(f"  ✗ 找不到按钮 {sel}")
+                b.close()
+                return 1
+            print(f"  → 点击 {sel} 打开确认窗（只探测，不确认）…")
+            el.click()
+            pg.wait_for_timeout(1800)
+            confirm_dom = pg.evaluate(CONFIRM_DOM_JS)
+            pg.screenshot(path=f"logs/publish_probe_{ts}_confirm.png")
+            print(f"  确认窗: {len(confirm_dom.get('dialogs') or [])} 个 / "
+                  f"控件 {len(confirm_dom.get('controls') or [])} 个 / "
+                  f"页面有「群发通知」字样={confirm_dom.get('has_notify_word')}")
+            for c in (confirm_dom.get("controls") or [])[:20]:
+                print(f"    · {c['tag']}/{c['type'] or c['cls'][:30]} "
+                      f"checked={c['checked']} on={c['on']} near={c['near'][:60]!r}")
+            for d in (confirm_dom.get("dialogs") or [])[:5]:
+                print(f"    弹窗: {d['text'][:150]!r} 按钮={[x['text'] for x in d['buttons']]}")
+            clicks.append({"selector": sel, "probe_only": True})
+            b.close()
+            out = {
+                "account": acct.name, "account_id": int(acct.id or 0),
+                "appmsgid": appmsgid, "title": title, "mode": a.mode,
+                "clicked": False, "click_and_probe": True, "precheck": pre,
+                "before": before, "confirm_dom": confirm_dom,
+                "clicks": clicks, "dialogs": dialogs, "captures": caps,
+            }
+            fp = f"logs/publish_probe_{ts}.json"
+            with open(fp, "w", encoding="utf-8") as f:
+                json.dump(out, f, ensure_ascii=False, indent=2)
+            print(f"\n完整留档: {fp}")
+            print("  ★ 没有点任何确认按钮，不会发出去。把上面控制台里带"
+                  "「通知」字样的那条 near 文案贴回来，即可定稿 selector。")
+            return 0
         if not go:
             print("\n  (未点提交。确认标题无误后加 --go --i-understand 才会真发)")
         else:

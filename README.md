@@ -79,6 +79,7 @@ server/            FastAPI + uvicorn, 全部接口在 /api/*
 | **选稿洗稿** | 按关键词/天数筛候选，勾选后定版数、文风、排版、改写模式，提交后台任务 |
 | **成稿管理** | 按文章折叠的版本列表，手机样式预览、挑版、投草稿、删除重跑、批量投（仅安全版） |
 | **定时发表** | 到点自动点公众号后台的「发表」或「群发」；默认关闭，群发需第二把钥匙 + 逐条确认 |
+| **每日合并** | 07:30 把当天各号产出的草稿合成一条**多图文**、08:00 定时发表；默认关闭，且会删除已合并的原单篇草稿 |
 | **养号稿** | 节奏/倒计时/上次下次、生成（可指定立意/版数）、历史稿列表与预览 |
 | **设置自检** | 公众号账号管理（多号）、连通性检测、洗稿参数、草稿箱状态、路径、API_TOKEN |
 
@@ -263,7 +264,10 @@ redian(只读)             gzhzdfw(本项目)
 | `pipeline/formatter.py` | 微信内联样式 HTML + 手机预览页 |
 | `publishers/wechat_draft.py` | token → 传图 → draft/add → 回读核验（**无群发实现**） |
 | `publishers/mp_publish.py` | 到点发表/群发：预检 → 标题二次核对 → 点真实按钮 → 三态判定（默认关闭） |
+| `publishers/mp_draft_multi.py` | 多图文草稿：按 `字段名+序号` 展开单篇模板，`count/articlenum` = 篇数 |
+| `publishers/mp_merge.py` | 每日合并：选稿 → 取草稿内容 → 建多图文 → 排定时 → 才删原单篇 |
 | `server/publish_scheduler.py` | 定时发表调度线程；**点过提交永不重试**，崩溃遗留一律转人工 |
+| `server/merge_scheduler.py` | 每日合并调度线程；07:30 触发，一个号一天只合一次（唯一约束兜底） |
 
 ## 三个关键设计
 
@@ -1465,6 +1469,50 @@ python main.py publish --add --account 1 --appmsgid <id> --mode publish --at "20
 ```
 
 回滚：把 `WX_ALLOW_FREEPUBLISH` 改回 `0` 并重启，功能等同不存在。
+
+## 每日自动合并多图文（默认关闭，第三道钥匙）
+
+一天产出好几篇时，逐篇发会刷屏、也占草稿箱。这个功能把**每个号当天产出的前 N 篇**
+合成**一条多图文草稿**，排一条 08:00 的定时发表，只发这一条。
+
+```
+07:30  扫描各号「已投草稿」→ 合成一条多图文 → 建 08:00 定时任务
+08:00  publish_scheduler 到点发表（首条可勾「群发通知」）
+```
+
+| 开关 | 默认 | 作用 |
+|---|---|---|
+| `PUBLISH_AUTO_MERGE` | `0` | 第三把钥匙。必须**同时**开 `WX_ALLOW_FREEPUBLISH=1`，任一为 0 则合并线程不启动 |
+| `PUBLISH_MERGE_AT` / `PUBLISH_SEND_AT` | `07:30` / `08:00` | 合并时点 / 发表时点（本地时间） |
+| `PUBLISH_MERGE_MAX` | `8` | 每号每天最多合几篇，多出来的**留到次日** |
+| `PUBLISH_MERGE_WINDOW_DAYS` | `3` | 只捞最近 N 天的未合并稿，再老的不自动发（需手工补） |
+| `PUBLISH_NOTIFY_FIRST` | `1` | 每条多图文的第一篇发表时勾「群发通知」 |
+
+**不可逆点**：合并成功后会把**原来的单篇草稿删掉**（避免草稿箱 100 条上限与重复发）。
+顺序是「建多图文草稿 → 落批次账本 → 建定时任务 → 才删原稿」，中途失败不删；
+`merge_batches` 表留着原 `appmsgid` 全清单可追溯，一个号一天只允许合并一次（唯一约束兜底）。
+
+**开通前必须先人工验证两步**（都默认不发表、不删任何东西）：
+
+```bash
+# 1) 真建一条 2 篇的多图文草稿 → 去后台草稿箱人工核对两条都在、标题正文封面都对
+python tools/probe_merge.py --account 1 --limit 2 --go
+# 2) 点发表看确认窗里「群发通知」长什么样（只探测，不点确认，不会发出去）
+python tools/probe_publish.py --account 1 --appmsgid <草稿id> --mode publish --click-and-probe
+```
+
+核对通过后再设 `PUBLISH_AUTO_MERGE=1`。若「群发通知」实际消耗群发额度（订阅号每月 4 次），
+把 `PUBLISH_NOTIFY_FIRST` 设 `0`，或只在少数号上先验证。
+
+手动触发与查看（等价于网页「定时发表 → 每日自动合并」区块）：
+
+```bash
+python main.py publish --merge --account 1 --dry-run   # 只预演, 不建草稿
+python main.py publish --merge --account 1            # 真合并并排定时
+python main.py publish --merge-status                 # 今天的批次
+```
+
+回滚：`PUBLISH_AUTO_MERGE=0` 并重启；已经合并过的批次留在 `merge_batches` 里，不影响手工操作。
 
 ## 合规提醒
 

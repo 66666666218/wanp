@@ -212,3 +212,12 @@ class PublishScheduleIn(BaseModel):
                     description='YYYY-MM-DD HH:MM；空 = 尽快(1 分钟后)')
     task_id: int = Field(0, ge=0, description="rewrite_tasks.id，用于补标题/白名单")
     confirm_mass: bool = Field(False, description="群发必须显式 true")
+    notify: bool = Field(False, description="发表时在确认窗勾「群发通知」(仅 mode=publish)")
+
+
+# ---------------------------------------------------------------- 每日合并
+class MergeRunIn(BaseModel):
+    """立即把今天各号待合并的草稿合成多图文（异步任务）。"""
+
+    account_id: int = Field(0, ge=0, description="只合并这个号；0 = 全部启用号")
+    dry_run: bool = Field(False, description="只列出将合并哪些篇，不建草稿不删原稿")

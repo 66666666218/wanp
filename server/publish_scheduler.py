@@ -126,6 +126,7 @@ def _run_one(row) -> dict[str, Any]:
         expected_title=title, html=html,
         my_links=my_links,
         article_id=int(row["article_id"] or 0),
+        notify=bool(row["notify"]),
         on_before_click=_on_before_click,
     )
 
