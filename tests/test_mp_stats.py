@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from publishers import mp_stats
 from publishers.mp_session import MPAccount
@@ -272,8 +273,10 @@ def _patch_interactions_env(monkeypatch, tmp_path, *, rows_by_acct,
 
 def test_maybe_interactions_skips_done_and_old(monkeypatch, tmp_path):
     """已采过的篇目、超出天数窗口的旧文都要跳过，不能白打接口。"""
-    today_rows = [{"msg_id": 1, "item_idx": 1, "title": "今天", "ref_date": "2026/11/23"},
-                  {"msg_id": 2, "item_idx": 1, "title": "采过", "ref_date": "2026/11/23"},
+    # ★ ref_date 不能写死日期：写死会被 days 窗口过滤, 到某个日期后必然假失败
+    today = time.strftime("%Y/%m/%d")
+    today_rows = [{"msg_id": 1, "item_idx": 1, "title": "今天", "ref_date": today},
+                  {"msg_id": 2, "item_idx": 1, "title": "采过", "ref_date": today},
                   {"msg_id": 3, "item_idx": 1, "title": "很旧", "ref_date": "2026/01/01"}]
     sent, saved = _patch_interactions_env(
         monkeypatch, tmp_path, rows_by_acct={1: today_rows},
@@ -297,7 +300,7 @@ def test_maybe_interactions_reuses_rows_without_refetch(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mp_stats, "fetch_article_stats", boom)
     reuse = {1: [{"msg_id": 9, "item_idx": 1, "title": "t",
-                  "ref_date": "2026/11/23", "total": 5, "channels": {}}]}
+                  "ref_date": time.strftime("%Y/%m/%d"), "total": 5, "channels": {}}]}
     res = mp_stats.maybe_interactions(days=3, min_interval=0, rows_by_acct=reuse)
     assert called == []
     assert sent == [(1, [9])]

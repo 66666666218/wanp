@@ -1138,6 +1138,21 @@ def _looks_invalid_session(body: str) -> bool:
     return "invalid session" in b or bool(_INVALID_RET.search(b))
 
 
+def _looks_error_page(body: str) -> bool:
+    """识别会话失效时的**通用错误页**(第三种失效形态)。
+
+    ★ 2026-11-27 实测: cookie 全部过期后, /cgi-bin/appmsg?t=media/list 返回
+      HTTP 200 + ~15KB 错误页(head 引 `layout/error.*.css`, 正文
+      "登录超时， 请重新登录"), 既不是登录页(文案位置在 head 4000 字符之外,
+      `_looks_logged_out` 只查 head, 漏)也不是 200003 JSON
+      (`_looks_invalid_session` 漏) —— probe 于是假阳性放行,
+      到建草稿(operate_appmsg 返回 200003)才炸。
+      判据刻意双关键词, 避免误杀后台页里可能内嵌的"登录超时"JS 常量。
+    """
+    b = body or ""
+    return "layout/error" in b or ("登录超时" in b and "重新登录" in b)
+
+
 EDITOR_URL = "/cgi-bin/appmsg?t=media/appmsg_edit_v2&action=edit&isNew=1&type=10&lang=zh_CN"
 
 
@@ -1208,6 +1223,8 @@ def probe(acct: MPAccount) -> tuple[bool, str]:
         return False, f"HTTP {r.status_code}"
     if _looks_invalid_session(body):
         return False, "session 失效(200003), 需重新扫码"
+    if _looks_error_page(body):
+        return False, "登录超时错误页(会话已失效), 需重新扫码"
     return True, f"有效({acct.age_text()}更新)"
 
 

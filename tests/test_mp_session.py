@@ -218,6 +218,40 @@ def test_probe_fails_when_root_has_no_token():
     assert "token" in msg
 
 
+# ---------- 通用错误页识别(2026-11-27 实测的第三种失效形态) ----------
+ERRORPAGE_HTML = ('<link href="https://res.wx.qq.com/mpres/zh_CN/htmledition/'
+                  'js/layout/error.79944737.css" rel="stylesheet">'
+                  '<!DOCTYPE html><html><head></head><body>'
+                  '<div class="weui-desktop-dialog">'
+                  '<p class="weui-desktop-dialog__desc">登录超时， 请重新登录</p>'
+                  '</div></body></html>')
+
+
+def test_looks_error_page_catches_timeout_page():
+    """cookie 全过期后 list 接口返回 HTTP 200 + error.css + "登录超时"页,
+    既不是登录页也不是 200003 JSON —— 必须单独识别。"""
+    assert mp_session._looks_error_page(ERRORPAGE_HTML) is True
+
+
+def test_looks_error_page_false_on_normal_page():
+    real = ('<html><script>window.wx={uin:"3686452923"}</script>'
+            '<div class="nickname">干嘛呢8289</div></html>')
+    assert mp_session._looks_error_page(real) is False
+
+
+def test_probe_fails_on_error_page_even_with_token():
+    """回归 2026-11-27: 三个号 probe 全部假阳性放行, 到建草稿才报 200003。
+    错误页形态必须直接判死。"""
+    acct = MPAccount(name="死号B", bizuin="3686452923",
+                     cookies={"slave_sid": "x", "data_ticket": "y"})
+    s = _FakeSession(root_text=ROOT_HTML, appmsg_text=ERRORPAGE_HTML)
+    import unittest.mock as mock
+    with mock.patch.object(mp_session, "session_from", lambda a: s):
+        ok, msg = mp_session.probe(acct)
+    assert ok is False
+    assert "重新扫码" in msg
+
+
 # ---------- 自动续期: token 轮换 + 4 天滚动窗口 ----------
 class _Cookie:
     def __init__(self, name, value, expires=None):
