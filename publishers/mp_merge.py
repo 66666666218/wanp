@@ -301,7 +301,13 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
 def merge_all(*, limit: int, due_at: float, notify: bool = True,
               window_days: int = 3, account_id: int = 0,
               dry_run: bool = False) -> list[MergeResult]:
-    """给全部启用号（或指定号）各合并一条。单号失败不影响其它号。"""
+    """给启用号（或指定号）各合并一条。单号失败不影响其它号。
+
+    ★ 自动流程只碰「全自动发表」组（2026-11-27 逐号真发表实测圈出）：
+      `PUBLISH_AUTO_TAG`（默认 `全自动发表`）非空时，只合并带该标签的号 ——
+      需扫码组（号1/2/4/8）发表会被平台扫码墙拦，不能进自动流程。
+      显式指定 account_id 时不过滤（人工操作不设限）。
+    """
     from publishers import mp_store
 
     if account_id:
@@ -313,6 +319,14 @@ def merge_all(*, limit: int, due_at: float, notify: bool = True,
         accts = [acct]
     else:
         accts = list(mp_store.list_enabled())
+        auto_tag = str(getattr(settings, "publish_auto_tag", "") or "").strip()
+        if auto_tag:
+            tagged = [a for a in accts if auto_tag in (a.tags or "")]
+            skipped = len(accts) - len(tagged)
+            accts = tagged
+            if skipped and not dry_run:
+                _log(f"  · 自动合并: 跳过 {skipped} 个非「{auto_tag}」标签的号"
+                     "（未逐号实测免扫码前不进自动流程）")
 
     out: list[MergeResult] = []
     for acct in accts:

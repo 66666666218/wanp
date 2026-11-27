@@ -271,6 +271,7 @@ def test_merge_multi_accounts_each_one_batch(merge_db, monkeypatch):
     created, deleted = _fake_draft(monkeypatch)
     accts = [MPAccount(id=1, name="号A"), MPAccount(id=2, name="号B")]
     monkeypatch.setattr("publishers.mp_store.list_enabled", lambda: accts)
+    monkeypatch.setattr(settings, "publish_auto_tag", "")   # 本测关注点与标签过滤无关
 
     results = mp_merge.merge_all(limit=8, due_at=time.time() + 3600)
     assert len(results) == 2 and all(r.ok for r in results)
@@ -295,6 +296,7 @@ def test_merge_one_account_failure_does_not_block_others(merge_db, monkeypatch):
     monkeypatch.setattr(mp_merge, "merge_today", boom_if_a)
     accts = [MPAccount(id=1, name="号A"), MPAccount(id=2, name="号B")]
     monkeypatch.setattr("publishers.mp_store.list_enabled", lambda: accts)
+    monkeypatch.setattr(settings, "publish_auto_tag", "")   # 本测关注点与标签过滤无关
 
     results = mp_merge.merge_all(limit=8, due_at=time.time() + 3600)
     by_id = {r.account_id: r for r in results}
@@ -508,6 +510,42 @@ def test_merge_no_ori_off_its_day(merge_db, acct, monkeypatch):
     r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
     assert r.ok
     assert "applyori" not in (created[0][0].get("extra") or {})
+
+
+def test_merge_all_filters_by_auto_tag(merge_db, monkeypatch):
+    """自动合并只碰「全自动发表」标签的号（2026-11-27 逐号实测圈组）。"""
+    from publishers import mp_merge, mp_store
+
+    # 测试库自给自足: 两个带标签 + 一个不带（save 按自增回填 id）
+    real_ids: dict[str, int] = {}
+    for name, tags in (("甲", "全自动发表"), ("乙", "全自动发表"), ("丙", "")):
+        a = MPAccount(id=0, name=name, nickname=name, bizuin=f"9{len(real_ids)}{name}",
+                      cookies={"x": "1"}, token="t", tags=tags)
+        real_ids[name] = int(mp_store.save(a))
+
+    monkeypatch.setattr(settings, "publish_auto_tag", "全自动发表")
+    seen_ids: list[int] = []
+
+    def fake_merge(acct, **kw):
+        seen_ids.append(int(acct.id or 0))
+        return mp_merge.MergeResult(account_id=int(acct.id or 0),
+                                    status="skipped", message="x")
+
+    monkeypatch.setattr(mp_merge, "merge_today", fake_merge)
+    mp_merge.merge_all(limit=8, due_at=time.time() + 3600)
+    assert sorted(seen_ids) == [real_ids["甲"], real_ids["乙"]], seen_ids
+
+    # 显式指定 account_id 时不过滤
+    seen_ids.clear()
+    mp_merge.merge_all(limit=8, due_at=time.time() + 3600,
+                       account_id=real_ids["丙"])
+    assert seen_ids == [real_ids["丙"]]
+
+    # 标签置空 = 不过滤
+    monkeypatch.setattr(settings, "publish_auto_tag", "")
+    seen_ids.clear()
+    mp_merge.merge_all(limit=8, due_at=time.time() + 3600)
+    assert sorted(seen_ids) == sorted(real_ids.values())
 
 
 def test_applyori_in_per_item_bases():

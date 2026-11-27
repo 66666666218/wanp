@@ -188,6 +188,10 @@ class Settings:
     # 哪两天用「号+年+周」做种子随机 —— 同一周内稳定，不同号/周互不相同。
     publish_ori_per_week: int = field(
         default_factory=lambda: int(_get("PUBLISH_ORI_PER_WEEK", "2") or 2))
+    # 自动合并只碰带这个标签的号（2026-11-27 逐号真发表实测圈出的「全自动组」，
+    # 现为 6/7/9/10/11/12/13/15/16）。置空 = 不过滤（全部启用号都自动合并）。
+    publish_auto_tag: str = field(
+        default_factory=lambda: _get("PUBLISH_AUTO_TAG", "全自动发表"))
     wx_source_url: str = field(default_factory=lambda: _get("WX_SOURCE_URL", ""))
     # 微信 API 的出口方式 —— 用来根治家宽动态 IP 导致的 40164。
     # ★ 首选 WX_PROXY(正向代理): HTTPS 走 CONNECT 隧道, 中转机只看到你连了
