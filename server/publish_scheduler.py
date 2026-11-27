@@ -10,7 +10,7 @@
     **永不自动重试**，无论结果是 failed 还是 unknown。
   * `recover_stale()` 把崩溃遗留的 running 一律落 `unknown`（可能已发出去），
     绝不重排 —— 宁可少发一篇转人工，也不能同一篇发两遍。
-  * 只有"没点过就失败"的任务才按 `PUBLISH_MAX_ATTEMPTS` 退避重试。
+  * 只有未点击且可重试的失败才退避；逐篇审查拦截不自动重试。
 
 ## 每条结果的去向
 
@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from config.settings import settings
@@ -101,32 +100,10 @@ def _run_one(row) -> dict[str, Any]:
         return {"id": sid, "ok": False, "verdict": "failed",
                 "error": "没有可用的 mp 账号"}
 
-    html = ""
-    if row["html_path"]:
-        try:
-            html = Path(row["html_path"]).read_text(encoding="utf-8")
-        except Exception as e:  # noqa: BLE001
-            db.mark_schedule(sid, status="failed",
-                             last_error=f"读不到成稿文件: {e}")
-            return {"id": sid, "ok": False, "verdict": "failed",
-                    "error": f"读不到成稿文件: {e}"}
-
-    my_links: list[str] = []
-    if row["task_id"]:
-        try:
-            t = db.task_by_id(int(row["task_id"]))
-            if t is not None:
-                my_links = db.my_links_of(t)
-                title = title or str(t["new_title"] or t["src_title"] or "")
-        except Exception:  # noqa: BLE001 - 任务行读不到不影响发表
-            pass
-
     res = mp_publish.publish(
         acct, appmsgid, mode,
-        expected_title=title, html=html,
-        my_links=my_links,
-        article_id=int(row["article_id"] or 0),
-        notify=bool(row["notify"]),
+        expected_title=title, task_id=int(row["task_id"] or 0), schedule_id=sid,
+        confirm_mass=bool(row["confirm_mass"]), notify=bool(row["notify"]),
         on_before_click=_on_before_click,
     )
 
@@ -151,8 +128,8 @@ def _run_one(row) -> dict[str, Any]:
             db.mark_schedule(sid, status="pending", attempts=attempts,
                              next_try_at=time.time() + backoff,
                              last_error=detail, result=res.raw[:2000])
-    elif res.verdict == "failed":
-        # 点过提交的失败：不再自动重试
+    elif res.verdict == "failed" or (res.verdict == "blocked" and not clicked_at):
+        # 点击前的明确拦截是已知未发表；点过提交的失败同样不重试。
         db.mark_schedule(sid, status="failed", attempts=attempts,
                          last_error=detail, result=res.raw[:2000])
     else:

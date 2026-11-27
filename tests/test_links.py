@@ -12,10 +12,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import main as cli
 from core.constants import find_pan_urls, is_pan_url, normalize_pan, pan_identity
 from core.db import Task
 from pipeline import link_swap
+from publishers.mp_editor_snapshot import EditorItem
+from publishers.mp_link_targets import LinkAudit, LinkError
+from publishers.mp_publish_links import ItemSource, audit_item
 from sources.redian_source import _split_links
 
 MINE = "https://pan.quark.cn/s/5433e7a8a3b3"
@@ -421,6 +426,98 @@ def test_mpdraft_rejects_foreign_link(tmp_path, monkeypatch, capsys):
     assert rc == 1, f"有别人的链接必须拒绝投放, 实际 rc={rc}\n{out}"
     assert "create" not in seen, "被拦下时不许真去建草稿"
     assert "网盘链接" in out, f"报错要说清是链接问题: {out}"
+
+
+OWNED_SHARE = "https://pan.baidu.com/s/DemoAbC?pwd=abcd"
+
+
+@pytest.mark.parametrize("content", [
+    f'<p><a href="{OWNED_SHARE}">自家资料</a></p>',
+    "<p>资料：ＰＡＮ．ＢＡＩＤＵ．ＣＯＭ/s/DemoAbC?pwd=abcd。</p>",
+    "<p>资料：ＰＡＮ。ＢＡＩＤＵ｡ＣＯＭ/s/DemoAbC?pwd=abcd！</p>",
+    '<p><a href="//pan.baidu.com/s/DemoAbC?pwd=abcd">资料</a></p>',
+    "<p>不含链接</p>",
+    '<p><img src="https://img.example.test/cover.png" alt="封面"></p>',
+    '<p id="tip"><a href="#tip">查看提示</a></p>',
+])
+def test_publish_allows_exact_own_share_and_passive_content(content: str):
+    LinkAudit([f"{OWNED_SHARE} (提取码 abcd)"]).body(content)
+
+
+@pytest.mark.parametrize("target", [
+    "https://pan.baidu.com/s/Other?pwd=abcd",
+    "https://pan.baidu.com/s/demoabc?pwd=abcd",
+    "http://pan.baidu.com/s/DemoAbC?pwd=abcd",
+    "https://pan.baidu.com/s/DemoAbC?pwd=other",
+    "https://pan.baidu.com/s/DemoAbC",
+    "https://pan.baidu.com/s/DemoAbC?pwd=abcd#other",
+    "https://pan.baidu.com/s/DemoAbC?pwd=abcd&amp;next=other",
+    "https://pan.baidu.com/s/DemoAbC?pwd=abcd&amp;pwd=abcd",
+    "https://pan.baidu.com/s/DemoAbC/extra?pwd=abcd",
+    "https://pan.baidu.com/s/DemoAbC资料?pwd=abcd",
+    "https://short.example.test/a",
+    "https://pan.baidu.com@other.example.test/s/DemoAbC?pwd=abcd",
+    "https：//pan.baidu.com/s/DemoAbC?pwd=abcd",
+    "pan.baidu.com/s/DemoAbC?pwd=abcd",
+    "javascript:void(0)",
+])
+def test_publish_checks_actual_href_independently_of_display(target: str):
+    with pytest.raises(LinkError, match="正文：跳转地址") as exc:
+        LinkAudit([OWNED_SHARE]).body(f'<a href="{target}">{OWNED_SHARE}</a>')
+    assert target not in str(exc.value)
+    assert OWNED_SHARE not in str(exc.value)
+
+
+@pytest.mark.parametrize("text", [
+    "去看看 other.example.test/share。",
+    "去看看other。example。test/share",
+    "去看看ｏｔｈｅｒ。ｅｘａｍｐｌｅ｡ｔｅｓｔ/share",
+    "去看看 ｈｔｔｐｓ：／／ｏｔｈｅｒ．ｅｘａｍｐｌｅ．ｔｅｓｔ／ｓｈａｒｅ",
+    "other.example.test/资料",
+    "192.0.2.1/share",
+    "[2001:db8::1]/share",
+    "<span>other.example</span><b>.test/share</b>",
+    "https&#58;&#47;&#47;other.example.test/share",
+    "https%3A%2F%2Fother%2Eexample%2Etest%2Fshare",
+    "https%253A%252F%252Fother%252Eexample%252Etest%252Fshare",
+    "https&amp;amp;colon;&amp;amp;sol;&amp;amp;sol;other.example.test/share",
+    "other.exa\u200bmple.test/share",
+])
+def test_publish_blocks_visible_external_addresses(text: str):
+    with pytest.raises(LinkError, match="显示文字"):
+        LinkAudit([OWNED_SHARE]).body(f"<p>{text}</p>")
+
+
+@pytest.mark.parametrize("suffix", ["？pwd=other", "？ｐｗｄ＝other", "。/extra", "｡#extra"])
+def test_publish_does_not_truncate_a_punctuated_address(suffix: str):
+    share = "https://pan.baidu.com/s/DemoAbC"
+    with pytest.raises(LinkError, match="显示文字"):
+        LinkAudit([share]).body(f"<p>{share}{suffix}</p>")
+
+
+@pytest.mark.parametrize("content", [
+    '<a href="https://other.example.test/"><img src="https://img.example.test/a.png"></a>',
+    '<span data-href="https://other.example.test/">资料</span>',
+    '<p><span class="mp-link-card">未知卡片</span></p>',
+    '<iframe src="https://other.example.test/"></iframe>',
+    '<meta http-equiv="refresh" content="0;url=https://other.example.test/">',
+    '<a href="#ok" href="https://other.example.test/">重复属性</a>',
+    '<img src="java&#10;script:void(0)">',
+    '<div style="background: url(https://other.example.test/x)">资料</div>',
+])
+def test_publish_fails_closed_on_unverified_navigation(content: str):
+    with pytest.raises(LinkError, match="正文"):
+        LinkAudit([]).body(content)
+
+
+@pytest.mark.parametrize(("field", "label"), [
+    ("title", "标题"), ("digest", "摘要"), ("author", "作者"), ("source_url", "阅读原文"),
+])
+def test_publish_audits_non_body_fields(field: str, label: str):
+    values = dict(title="自家资料", content="<p>正文</p>", digest="", author="", source_url="")
+    values[field] = "https://other.example.test/share"
+    with pytest.raises(LinkError, match=label):
+        audit_item(EditorItem(**values), ItemSource(1, "100", 9, (OWNED_SHARE,)))
 
 
 if __name__ == "__main__":

@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     source_task_ids  TEXT DEFAULT '',            -- 逗号分隔 rewrite_tasks.id
     source_appmsgids TEXT DEFAULT '',            -- 逗号分隔原草稿 appmsgid
     merged_appmsgid  TEXT DEFAULT '',            -- 合并后新草稿 id
+    item_binding     TEXT NOT NULL DEFAULT '',   -- 已核实的有序逐篇摘要；历史批次留空
     schedule_id      INTEGER DEFAULT 0,          -- publish_schedules.id
     status           TEXT DEFAULT 'pending',     -- pending/merged/scheduled/sent/failed/unknown/skipped
     error            TEXT DEFAULT '',
@@ -305,6 +306,7 @@ CREATE TABLE IF NOT EXISTS merge_batches (
     UNIQUE(account_id, merge_date)
 );
 CREATE INDEX IF NOT EXISTS ix_merge_date ON merge_batches(merge_date, status);
+CREATE INDEX IF NOT EXISTS ix_merge_draft ON merge_batches(account_id, merged_appmsgid);
 """
 
 
@@ -315,7 +317,8 @@ DEAD_RETS = (200003, 45166, 412)
 #: 表结构版本。改动 SCHEMA/迁移逻辑时 +1，老库连接时会自动跑一次。
 #: v2: 新增 publish_schedules（定时发表）
 #: v3: 新增 merge_batches（每日多图文合并）+ publish_schedules 两列
-SCHEMA_VERSION = 3
+#: v4: 合并批次保存已核实的有序逐篇摘要
+SCHEMA_VERSION = 4
 
 
 def connect() -> sqlite3.Connection:
@@ -420,6 +423,10 @@ def _migrate(c: sqlite3.Connection) -> None:
                      ("source_task_ids", "TEXT DEFAULT ''")):
         if scols and col not in scols:
             c.execute(f"ALTER TABLE publish_schedules ADD COLUMN {col} {ddl}")
+
+    mcols = {r[1] for r in c.execute("PRAGMA table_info(merge_batches)")}
+    if "item_binding" not in mcols:
+        c.execute("ALTER TABLE merge_batches ADD COLUMN item_binding TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager
@@ -634,7 +641,7 @@ def get_task(article_id: int, variant_no: int) -> sqlite3.Row | None:
 
 
 def task_by_id(task_id: int) -> sqlite3.Row | None:
-    """按 rewrite_tasks.id 取一行（定时发表要用它补标题/白名单/原稿路径）。"""
+    """按 rewrite_tasks.id 取一行，用于核对草稿所属任务和我方链接。"""
     with closing(connect()) as c:
         return c.execute("SELECT * FROM rewrite_tasks WHERE id=?",
                          (int(task_id),)).fetchone()
@@ -1242,31 +1249,39 @@ def pick_proxy(seed: str, group_name: str = "") -> str:
 PUBLISH_DONE = ("sent", "failed", "unknown", "canceled")
 
 
+def _insert_schedule(c: sqlite3.Connection, *, account_id: int, appmsgid: str,
+                     due_at: float, task_id: int = 0, article_id: int = 0,
+                     html_path: str = "", title: str = "", mode: str = "publish",
+                     confirm_mass: bool = False, notify: bool = False,
+                     source_task_ids: str = "", created_by: str = "") -> int:
+    now = time.time()
+    cur = c.execute(
+        "INSERT INTO publish_schedules "
+        "(account_id, appmsgid, task_id, article_id, html_path, title, "
+        " mode, confirm_mass, notify, source_task_ids, due_at, status, "
+        " created_by, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
+        (int(account_id or 0), str(appmsgid or ""), int(task_id or 0),
+         int(article_id or 0), html_path or "", title or "", mode or "publish",
+         int(bool(confirm_mass)), int(bool(notify)), source_task_ids or "",
+         float(due_at), created_by or "", now, now),
+    )
+    return int(cur.lastrowid or 0)
+
+
 def create_schedule(*, account_id: int, appmsgid: str, due_at: float,
                     task_id: int = 0, article_id: int = 0, html_path: str = "",
                     title: str = "", mode: str = "publish",
                     confirm_mass: bool = False, notify: bool = False,
                     source_task_ids: str = "", created_by: str = "") -> int:
-    """建一条定时发表。返回新行 id；同一草稿已有在途记录时返回 0。
-
-    ★ 唯一索引 `ux_publish_active` 挡住"同一草稿两条在途"——这是防重复发表
-      的最后一道数据库级保险，应用层检查可能被并发绕过，这里不会。
-    """
-    now = time.time()
+    """建一条定时发表。返回新行 id；同一草稿已有在途记录时返回 0。"""
     try:
         with session() as c:
-            cur = c.execute(
-                "INSERT INTO publish_schedules "
-                "(account_id, appmsgid, task_id, article_id, html_path, title, "
-                " mode, confirm_mass, notify, source_task_ids, due_at, status, "
-                " created_by, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
-                (int(account_id or 0), str(appmsgid or ""), int(task_id or 0),
-                 int(article_id or 0), html_path or "", title or "", mode or "publish",
-                 1 if confirm_mass else 0, 1 if notify else 0, source_task_ids or "",
-                 float(due_at), created_by or "", now, now),
-            )
-            return int(cur.lastrowid or 0)
+            return _insert_schedule(
+                c, account_id=account_id, appmsgid=appmsgid, due_at=due_at,
+                task_id=task_id, article_id=article_id, html_path=html_path, title=title,
+                mode=mode, confirm_mass=confirm_mass, notify=notify,
+                source_task_ids=source_task_ids, created_by=created_by)
     except sqlite3.IntegrityError:
         return 0
 
@@ -1459,6 +1474,46 @@ def get_merge_batch_by_id(batch_id: int) -> sqlite3.Row | None:
     with closing(connect()) as c:
         return c.execute("SELECT * FROM merge_batches WHERE id=?",
                          (int(batch_id),)).fetchone()
+
+
+def merge_batches_for_draft(account_id: int, appmsgid: str) -> list[sqlite3.Row]:
+    """按号查稿；两行就足以判定绑定不唯一。"""
+    with closing(connect()) as c:
+        return c.execute(
+            "SELECT * FROM merge_batches WHERE account_id=? AND merged_appmsgid=? LIMIT 2",
+            (account_id, appmsgid)).fetchall()
+
+
+def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: str,
+                                due_at: float, title: str, notify: bool,
+                                task_ids: list[int], source_appmsgids: list[str],
+                                item_binding: str) -> int:
+    """原子登记已核实的逐篇绑定和排程；任一冲突都回滚，返回 0。"""
+    if (not item_binding or not task_ids or len(task_ids) != len(source_appmsgids)
+            or not appmsgid or appmsgid in source_appmsgids):
+        return 0
+    sources = ",".join(map(str, task_ids))
+    try:
+        with session() as c:
+            sid = _insert_schedule(
+                c, account_id=account_id, appmsgid=appmsgid, due_at=due_at,
+                task_id=task_ids[0], title=title, notify=notify,
+                source_task_ids=sources, created_by="merge_scheduler")
+            if c.execute("SELECT 1 FROM merge_batches WHERE account_id=? AND merged_appmsgid=?",
+                         (account_id, appmsgid)).fetchone():
+                raise sqlite3.IntegrityError("草稿已绑定其他批次")
+            now = time.time()
+            c.execute(
+                "INSERT INTO merge_batches "
+                "(account_id, merge_date, item_count, source_task_ids, source_appmsgids, "
+                " merged_appmsgid, item_binding, schedule_id, status, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,'scheduled',?,?)",
+                (account_id, merge_date, len(task_ids), sources, ",".join(source_appmsgids),
+                 appmsgid, item_binding, sid, now, now),
+            )
+            return sid
+    except sqlite3.IntegrityError:
+        return 0
 
 
 def list_merge_batches(*, date: str = "", status: str = "",

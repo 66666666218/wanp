@@ -162,15 +162,33 @@ form: appmsgid=<id>
 /cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0&appmsgid=<id>&token=..&lang=zh_CN
 ```
 
-选择器：正文 `.rich_media_content .ProseMirror`、标题二次核对 `.title-editor__input .ProseMirror`。
+### 全稿只读快照与逐篇校验
+
+`mp_editor_snapshot.py` 仅接收已核对的编辑器 `79944763` / `appmsg_edit_v2_gray_fe.2f9bcd3e.js`。
+在同页核对 `wx.cgiData` 的账号、草稿 ID、`data_seq`；将 `appmsg_data.multi_item`、目录
+`#js_appmsg_preview .js_appmsg_item` 和目录元素上的 `article.data.getData()` 模型一一对应，
+按实际篇序检查。当前篇还要与标题/正文 ProseMirror、摘要、作者、阅读原文和当前编辑器视图一致。
+只调用只读 getter；`article.getData()`、`flush()`、`getEditorData()` 都不是只读，不能用。
+只读核验需要 Playwright 1.48 或更新版本及对应 Chromium，以拦截 WebSocket 和其他非白名单请求。
+编辑器核验阶段只取指定文档和微信静态资源，不跟随重定向、不保存、不切篇。
+`dry_run=True` 不发起发表预检请求、不调用云端发布授权、也不点击；探针仅核对编辑器结构。
+
+任一篇缺少正文、跳转字段或可信绑定，或编辑器版本、组件、跳转目标无法确认，就不点击提交。
+链接对比保留实际目标的协议、主机、路径、分享码大小写与查询含义；不访问链接、不自动替换。
+普通图片资源不是读者跳转；图片外层的链接仍须校验。合并稿必须有核实过的有序逐篇绑定，
+不能给旧批次用当前内容补造证据。安装版仅在整稿通过后按真实内容逐篇授权，授权后同页再次核对。
+
+现有真机只读证据是该版本的单篇结构，多篇和迁移用离线样本回归。现场不兼容就拦截；
+不覆盖手工在微信后台发表、图内二维码、平台动态增加内容，也不依赖最后核验和提交之间的原子性。
 
 ### 三态判定表
 
 | 情况 | verdict | 自动重试 |
 |---|---|---|
-| 预检 / 标题 / 闸门失败，**未点击** | `failed` | 可（≤ `PUBLISH_MAX_ATTEMPTS`） |
-| 已点击，收到 `ret==0` 或成功提示 | `sent` | 否 |
-| 已点击，明确错误码 | publish → `failed`（可重试）；mass → `unknown` | mass 一律不重试 |
+| 预检 / 按钮失败，**未点击且可重试** | `failed` | 可（≤ `PUBLISH_MAX_ATTEMPTS`） |
+| 未点击，编辑器快照、逐篇校验、标题或授权未通过 | `blocked`（任务状态 `failed`） | 否 |
+| 已点击，取得发表成功证据 | `sent` | 否 |
+| 已点击，明确错误码 | publish → `failed`；mass → `unknown` | 否 |
 | 已点击，发表后跳到 `appmsgpublish` | `sent` | 否 |
 | 已点击，**群发**跳到 `masssendpage` | `unknown`（最终提交在另一页完成，这边看不见） | **否，转人工** |
 | 已点击，超时 / 断网 / 崩溃 / 看不懂的弹窗 | `unknown` | **否，转人工 + 告警** |
@@ -179,17 +197,16 @@ form: appmsgid=<id>
 
 - 点提交**之前**写 `clicked_at`；`clicked_at>0` 的**永不自动重试**，无论结果是 failed 还是 unknown。
 - 崩溃遗留的 `running` 一律落 `unknown`（`recover_stale`），**绝不重排**。宁可少发一篇转人工，也不能发两遍。
-- 只有「没点过就失败」的才按 `300s × 已尝试次数` 退避重试。
+- 只有未点击且可重试的失败才按 `300s × 已尝试次数` 退避重试；逐篇校验拦截不重试。
 
-### 抓包工具
+### 只读探针
 
 ```bash
-python tools/probe_publish.py --account 1 --appmsgid <id> --mode publish
+python tools/probe_publish.py --account 1 --appmsgid <id> --headless
 ```
 
-默认**不点任何按钮**，打到「按钮可见即停」，输出 `logs/publish_probe_<ts>.json`：
-DOM 快照、按钮 exists/visible/disabled、`wx.cgiData` 关键字段、可见弹窗、HTTP 预检结果。
-只有显式 `--go --i-understand` 才会真点。
+只输出核实的总篇数、当前篇号或固定错误。不点击、不授权、不保存、不记录正文和凭证；
+以前会先点按钮的 `--go` 和 `--click-and-probe` 已禁用。这里仅核验快照结构，不判定链接归属。
 
 ### 「群发通知」确认窗（2026-11-27 真机实锤，全部结论已验证）
 
@@ -218,12 +235,7 @@ DOM 快照、按钮 exists/visible/disabled、`wx.cgiData` 关键字段、可见
 原生文章定时功能。若验证可用，可替代「本地调度到点 + Playwright 点按钮」整套方案，
 可靠性大幅提升。待下一轮探测其交互形态（点开后是否出现时间选择器、提交端点）。
 
-**探测命令**（不点任何确认按钮，不会发出去）：
-
-```bash
-python tools/probe_publish.py --account 1 --appmsgid <真实草稿id> \
-    --mode publish --click-and-probe
-```
+以上是历史观察。现在的只读探针不打开确认窗，也不测试「群发通知」。
 
 ## 多图文草稿（2026-11-26 新增；2026-11-27 真机验证通过）
 
@@ -269,7 +281,8 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 **2026-11-27 真机验证结论（号 1 实测）**：`probe_merge --go` 一次 `create(count=2)`
 即成功 —— 草稿箱 UI 显示头图=第 1 篇标题 + 摘要行=第 2 篇标题（标准双图文卡片）。
 ⚠️ **验证篇数不要用 `operate_appmsg?sub=edit`**：它的 `Count`/`AppMsgItemList`
-**只返回第 1 篇**（本次排查绕了一大圈就是被它误导）。独立证据源以草稿箱列表 UI 为准。
+**只返回第 1 篇**。草稿箱列表 UI 可人工确认篇数，但不能证明全文一致。现在程序用上文的只读编辑器快照逐篇回读；
+篇数、内容或顺序对不上，或无法登记逐篇绑定和排程时，均保留原稿。
 
 **原创声明周配额**（用户指令 2026-11-27：每周随机两天发原创）：
 `mp_merge.ori_today(bizuin, date)` 用「号+年+周号」做稳定种子随机挑

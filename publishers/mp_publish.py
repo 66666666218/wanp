@@ -27,19 +27,25 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from config.settings import settings
 from core.log import log as _log
 from publishers import mp_draft, mp_store
-from publishers.mp_session import (
-    MP,
-    MPAccount,
-    browser_profile,
-    chromium_proxy,
-    profile_init_script,
-    relogin_hint,
-    session_from,
+from publishers.mp_editor_snapshot import (
+    EditorSnapshot,
+    SnapshotError,
+    load_readonly_editor,
+    open_editor_page,
+    read_snapshot,
+    valid_draft_id,
 )
+from publishers.mp_link_targets import LinkError
+from publishers.mp_publish_links import audit_snapshot
+from publishers.mp_session import MP, MPAccount, session_from
+
+if TYPE_CHECKING:
+    from playwright.sync_api import ElementHandle, Page
 
 MODE_PUBLISH = "publish"   # 发表: 进推荐流, 不推粉丝, 不占群发额度
 MODE_MASS = "mass"         # 群发: 推全部粉丝, 订阅号每月 4 次
@@ -52,11 +58,6 @@ SEL_SEND = "#js_send"
 #: 「发表」= #js_send 内层 `<button class="mass_send">`（文案=发表）。
 #: 逐个试，第一个可见的生效；旧 selector 保留兜底兼容灰度。
 PUBLISH_SELECTORS = (SEL_PUBLISH, "#js_send button.mass_send", SEL_SEND)
-SEL_TITLE = ".title-editor__input .ProseMirror"
-SEL_BODY = ".rich_media_content .ProseMirror"
-
-EDITOR = "/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0"
-
 #: 确认弹窗里允许点的按钮文案 —— 只认这几个词，其它一律不点
 CONFIRM_WORDS = ("确定", "确认", "继续", "发表", "群发", "发送")
 #: 这些弹窗出现说明有前置条件没满足（完善资料/法务自检/协议/额度），一律停下
@@ -70,46 +71,6 @@ _OK_TEXT = ("发表成功", "群发成功", "已发表", "发送成功", "已群
 
 #: 已知错误码（与 mp_draft 保持同一份口径，不另写一套）
 _KNOWN_ERR_RETS = frozenset(mp_draft._RET_TEXT) - {0}
-
-#: 只读探针：按钮可见性 + 弹窗 + 标题/正文状态（不做任何点击）
-_PROBE_JS = """
-() => {
-  const vis = (el) => {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) return false;
-    const st = getComputedStyle(el);
-    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
-  };
-  const btn = (sel) => {
-    const el = document.querySelector(sel);
-    if (!el) return {exists: false, visible: false, disabled: false, text: ''};
-    return {exists: true, visible: vis(el), disabled: !!el.disabled,
-            text: (el.innerText || el.value || '').trim().slice(0, 40)};
-  };
-  const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
-                 '[role="dialog"], .dialog, .modal';
-  const dialogs = [];
-  for (const el of document.querySelectorAll(dlgSel)) {
-    if (!vis(el)) continue;
-    const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-    if (!txt) continue;
-    dialogs.push(txt.slice(0, 300));
-  }
-  const t = document.querySelector('.title-editor__input .ProseMirror');
-  const b = document.querySelector('.rich_media_content .ProseMirror');
-  return {
-    url: location.href,
-    publish: btn('#js_publish_freely'),
-    publish2: btn('#js_send button.mass_send'),
-    send: btn('#js_send'),
-    title: t ? t.innerText.trim() : '',
-    body_len: b ? b.innerText.trim().length : 0,
-    dialogs: dialogs,
-    body_text: (document.body ? document.body.innerText : '').slice(0, 4000),
-  };
-}
-"""
 
 #: 在可见弹窗里找一个白名单按钮并点它（最多点一次）。返回结构化结果。
 _CLICK_CONFIRM_JS = """
@@ -332,7 +293,7 @@ _NOTIFY_JS = """
 class PublishResult:
     ok: bool = False
     verdict: str = ""            # sent / failed / unknown / blocked / dry_run
-    step: str = ""               # 闸门/草稿核对/打开编辑器/标题核对/预检/点击/确认弹窗/结果判定
+    step: str = ""               # 当前执行阶段；逐篇拦截时供任务页定位
     error: str = ""
     hint: str = ""
     raw: str = ""
@@ -455,27 +416,24 @@ def _verdict_from_response(ret: object, *, clicked: bool,
 
 
 # ---------------------------------------------------------------- 闸门
-def preflight(acct: MPAccount, appmsgid: str, mode: str,
-              expected_title: str = "", html: str = "", digest: str = "",
-              my_links: list[str] | None = None,
-              article_id: int = 0) -> PublishResult | None:
-    """打开浏览器之前的所有硬闸门。放行返回 None，否则返回 blocked 结果。
-
-    顺序固定：开关 → 群发第二把钥匙 → 出口隔离 → 内容红线 → 卡密授权 → 外链审计。
-    """
+def preflight(acct: MPAccount, appmsgid: str, mode: str, *,
+              confirm_mass: bool = False) -> PublishResult | None:
+    """打开浏览器之前校验开关、群发确认和出口隔离。"""
     mode = (mode or MODE_PUBLISH).strip().lower()
     if mode not in MODES:
-        return _blocked("参数", f"未知的发表模式: {mode}", acct, mode, appmsgid)
+        return _blocked("参数", "未知的发表模式", acct, mode, appmsgid)
     if not getattr(settings, "wx_allow_freepublish", False):
         return _blocked(
             "开关", "自动发表未开启（WX_ALLOW_FREEPUBLISH=0）", acct, mode, appmsgid,
             hint="确认要在本机开启自动发表后，把 .env 里的 WX_ALLOW_FREEPUBLISH 设为 1")
-    if mode == MODE_MASS and not getattr(settings, "publish_allow_mass", False):
-        return _blocked(
-            "开关", "群发未开启（PUBLISH_ALLOW_MASS=0）", acct, mode, appmsgid,
-            hint="群发会推给全部粉丝且消耗每月 4 次额度；确认要开后设 PUBLISH_ALLOW_MASS=1")
+    if mode == MODE_MASS:
+        if not getattr(settings, "publish_allow_mass", False):
+            return _blocked(
+                "开关", "群发未开启（PUBLISH_ALLOW_MASS=0）", acct, mode, appmsgid,
+                hint="群发会推给全部粉丝且消耗每月 4 次额度；确认要开后设 PUBLISH_ALLOW_MASS=1")
+        if not confirm_mass:
+            return _blocked("群发确认", "群发必须逐条显式确认", acct, mode, appmsgid)
 
-    # 出口隔离：多号共用本机 IP 时按 EGRESS_GUARD 拦（与 dispatch 同口径）
     try:
         from pipeline import egress
 
@@ -484,41 +442,8 @@ def preflight(acct: MPAccount, appmsgid: str, mode: str,
             return _blocked("出口隔离", why, acct, mode, appmsgid)
         if why:
             _log(f"  · 出口提醒: {why}")
-    except Exception as e:  # noqa: BLE001 - 检查本身异常不阻断，交给后续闸门
-        _log(f"  ! 出口检查异常: {type(e).__name__}: {e}")
-
-    # 内容红线：成稿标题也必须过（源标题放行不代表成稿放行）
-    if expected_title:
-        try:
-            from pipeline import filters
-
-            ban = filters.blocked_reason(expected_title)
-            if ban:
-                return _blocked("内容红线", f"{ban} —— 已拒绝发表({expected_title[:40]})",
-                                acct, mode, appmsgid)
-        except Exception as e:  # noqa: BLE001
-            _log(f"  ! 内容红线检查异常: {type(e).__name__}: {e}")
-
-    # 卡密授权（仅安装版）：令牌绑定 article_id + 内容 SHA，改过内容就会被拒
-    try:
-        if getattr(settings, "license_enforce", False):
-            from core import cloud_license
-
-            cloud_license.publish_authorize(
-                expected_title or "", html or "",
-                account_id=int(acct.id or 0), article_id=int(article_id or 0),
-                action=mode)
-    except Exception as e:  # noqa: BLE001
-        return _blocked("云授权", f"云端发布授权失败: {e}", acct, mode, appmsgid)
-
-    # 外链审计：原文有外链就拒绝（群发外链是封号高危动作）
-    try:
-        from publishers import wechat_draft
-
-        wechat_draft.audit_links(expected_title or "", digest or "", html or "", my_links)
-    except Exception as e:  # noqa: BLE001
-        return _blocked("外链审计", str(e), acct, mode, appmsgid)
-
+    except Exception as e:  # noqa: BLE001 - 沿用出口检查异常处理
+        _log(f"  ! 出口检查异常: {type(e).__name__}")
     return None
 
 
@@ -529,24 +454,20 @@ def verify_draft(acct: MPAccount, appmsgid: str,
     ★ 标题核对是防"人工改过标题/换过稿"：定时任务入表时的标题是快照，
       到点执行时如果对不上，说明中间有人动过，这时候发出去就是事故。
     """
-    item = mp_draft.get_draft_item(acct, str(appmsgid))
-    if not item:
-        return _blocked("草稿核对",
-                        f"草稿 {appmsgid} 不在草稿箱里（可能已发表/已删除）",
-                        acct, "", appmsgid)
-    live = str(item.get("title") or "").strip()
-    if expected_title and live and live.strip() != expected_title.strip():
-        return _blocked("草稿核对",
-                        f"标题已被改动：入表时 {expected_title[:40]!r}，现在 {live[:40]!r}",
-                        acct, "", appmsgid)
+    try:
+        item = mp_draft.get_draft_item(acct, appmsgid)
+        if not item:
+            return _blocked("草稿核对", "草稿不在草稿箱里或无法读取", acct, "", appmsgid)
+        live = str(item.get("title") or "").strip()
+        if expected_title and live and live != expected_title.strip():
+            return _blocked("草稿核对", "第 1 篇：标题已被改动，与入表快照不符", acct, "", appmsgid)
+    except Exception:  # noqa: BLE001 - 不输出原始地址或响应
+        return _blocked("草稿核对", "无法核对指定草稿", acct, "", appmsgid)
     return None
 
 
-def _http_precheck(acct: MPAccount, appmsgid: str) -> tuple[bool, str, str]:
-    """HTTP 预检（不会发布）。返回 (是否通过, 说明, 原始响应)。
-
-    `ret!=0` 时**一定还没点过提交**，可以安全重试。
-    """
+def _http_precheck(acct: MPAccount, appmsgid: str) -> tuple[bool, str]:
+    """HTTP 预检不提交；只返回已知错误，不回显登录地址或原始响应。"""
     try:
         s = session_from(acct)
         r = s.post(
@@ -554,98 +475,116 @@ def _http_precheck(acct: MPAccount, appmsgid: str) -> tuple[bool, str, str]:
             params={"t": "ajax-response", "for_check": "1",
                     "is_release_publish_page": "1",
                     "token": acct.token, "lang": "zh_CN"},
-            data={"appmsgid": str(appmsgid)}, timeout=40,
+            data={"appmsgid": appmsgid}, timeout=40, allow_redirects=False,
         )
-    except Exception as e:  # noqa: BLE001
-        return False, f"预检请求失败: {type(e).__name__}: {e}", ""
-    js = mp_draft._safe_json(r.text) or {}
-    ret = ((js.get("base_resp") or {}).get("ret")
-           if isinstance(js, dict) else None)
+        if r.status_code != 200:
+            return False, "预检请求未成功"
+        ret = _ret_of(r.text)
+    except Exception:  # noqa: BLE001
+        return False, "预检请求失败"
+    if type(ret) not in {str, int}:
+        return False, "无法核实预检返回码"
     if str(ret) == "0":
-        return True, "", r.text[:400]
-    if ret == 67010:
-        # 2026-11-27 真机实测: 多图文未声明创作来源时预检回 67010，
-        # 发表流程会弹「创作来源声明」窗 —— 我们一律自动选「无需声明」，不算失败。
-        return True, "创作来源待声明（发表时自动选『无需声明』）", r.text[:400]
-    if ret is None:
-        return False, "预检响应看不懂（不是 json / 没有 ret）", r.text[:400]
-    return False, f"预检未通过: {mp_draft._err_text(ret)}", r.text[:400]
+        return True, ""
+    if str(ret) == "67010":
+        # 多图文待声明时会弹「创作来源声明」窗，由原确认流程处理。
+        return True, "创作来源待声明（发表时自动选『无需声明』）"
+    if _known_ret(ret):
+        return False, f"预检未通过：{mp_draft._err_text(int(ret))}"
+    return False, "预检未通过，平台返回未知错误"
 
 
 # ---------------------------------------------------------------- 浏览器
-def _profile_of(acct: MPAccount) -> dict:
-    try:
-        prof = json.loads(acct.browser_profile or "{}")
-    except Exception:  # noqa: BLE001
-        prof = {}
-    seed = acct.bizuin or acct.name or "publish"
-    group = acct.proxy_group or ""
-    if not prof:
-        prof = browser_profile(seed, group)
-    return {"profile": prof, "seed": seed, "group": group}
+def _audit_editor(snapshot: EditorSnapshot, expected_title: str,
+                  task_id: int, schedule_id: int, res: PublishResult) -> tuple[int, ...]:
+    from pipeline import filters
+
+    if expected_title and snapshot.items[0].title.strip() != expected_title.strip():
+        res.step = "标题核对"
+        raise SnapshotError("第 1 篇：标题与入表快照不一致")
+    res.step = "逐篇链接校验"
+    article_ids = audit_snapshot(snapshot, task_id=task_id, schedule_id=schedule_id)
+    res.step = "内容红线"
+    for i, item in enumerate(snapshot.items, 1):
+        try:
+            banned = filters.blocked_reason(item.title)
+        except Exception:  # noqa: BLE001 - 规则检查失败不能放行
+            raise SnapshotError(f"第 {i} 篇：无法完成内容红线检查") from None
+        if banned:
+            raise SnapshotError(f"第 {i} 篇：标题触发内容红线")
+    return article_ids
 
 
-def _open_page(p, acct: MPAccount, headless: bool):
-    """按号的身份三件套开浏览器（UA/代理/指纹），与登录时保持一致。"""
-    from publishers.mp_session import UA
+def _authorize_editor(snapshot: EditorSnapshot, article_ids: tuple[int, ...], mode: str) -> None:
+    if not getattr(settings, "license_enforce", False):
+        return
+    from core import cloud_license
 
-    info = _profile_of(acct)
-    prof = info["profile"]
-    launch_kw: dict = {"headless": headless}
-    proxy = acct.proxy or prof.get("proxy") or ""
-    cp = chromium_proxy(proxy) if proxy else None
-    if cp:
-        launch_kw["proxy"] = cp
-    b = p.chromium.launch(**launch_kw)
-    ctx = b.new_context(
-        user_agent=acct.ua or prof.get("ua") or UA,
-        viewport=prof.get("viewport") or {"width": 1500, "height": 950},
-        device_scale_factor=float(prof.get("device_scale_factor") or 1.0),
-        locale=prof.get("locale", "zh-CN"),
-        timezone_id=prof.get("timezone_id", "Asia/Shanghai"),
-    )
-    try:
-        ctx.add_init_script(profile_init_script(info["seed"], info["group"]))
-    except Exception:  # noqa: BLE001 - 指纹注入失败不阻断（但会记在日志里）
-        _log("  · 浏览器指纹注入失败，本次以基础身份运行")
-    ctx.add_cookies([{"name": k, "value": v, "domain": ".qq.com", "path": "/"}
-                     for k, v in acct.cookies.items()])
-    return b, ctx, ctx.new_page()
+    for i, (item, article_id) in enumerate(zip(snapshot.items, article_ids, strict=True), 1):
+        try:
+            token = cloud_license.publish_authorize(
+                item.title, item.content, account_id=snapshot.account_id,
+                article_id=article_id, action=mode)
+        except Exception:  # noqa: BLE001 - 原始云响应可能含正文或凭证
+            raise SnapshotError(f"第 {i} 篇：云端发布授权未通过") from None
+        if not token:
+            raise SnapshotError(f"第 {i} 篇：云端未返回有效发布授权")
+
+
+def _close_guides(page: Page, res: PublishResult) -> None:
+    for _ in range(3):
+        try:
+            closed = page.evaluate(_GUIDE_CLOSE_JS).get("closed")
+        except Exception:  # noqa: BLE001 - 引导可能已关闭
+            break
+        if not closed:
+            break
+        res.dialogs.append("已关闭功能引导")
+        page.wait_for_timeout(800)
+
+
+def _submit_button(page: Page, mode: str) -> ElementHandle | None:
+    selectors = PUBLISH_SELECTORS if mode == MODE_PUBLISH else (SEL_SEND,)
+    for selector in selectors:
+        el = page.query_selector(selector)
+        if el is not None and el.is_visible():
+            return el if el.is_enabled() else None
+    return None
 
 
 def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
-                 expected_title: str = "", dry_run: bool = False,
-                 notify: bool = False,
+                 expected_title: str = "", task_id: int = 0, schedule_id: int = 0,
+                 dry_run: bool = False, notify: bool = False,
                  on_before_click: Callable[[], None] | None = None,
                  timeout: int = 180, headless: bool = True,
                  screenshots: bool = True) -> PublishResult:
-    """真实的浏览器执行段（单元测试一律 monkeypatch 掉本函数）。"""
+    """在同一编辑页全稿核验，才允许进入原有的提交和确认流程。"""
     from playwright.sync_api import sync_playwright
-
-    cands = PUBLISH_SELECTORS if mode == MODE_PUBLISH else (SEL_SEND,)
-    sel = cands[0]
     res = PublishResult(mode=mode, appmsgid=str(appmsgid),
                         account_id=int(acct.id or 0), account_name=acct.name or "")
     caps: list[dict] = []
 
     with sync_playwright() as p:
-        b, _ctx, pg = _open_page(p, acct, headless)
+        b, ctx, pg = open_editor_page(p, acct, headless)
         try:
             def on_dialog(d):
-                res.dialogs.append(f"{d.type}:{d.message}"[:300])
                 try:
-                    d.accept()          # 原生 alert/confirm 全部接受
-                except Exception:       # noqa: BLE001
+                    if res.clicked:
+                        res.dialogs.append(f"{d.type}:{d.message}"[:300])
+                        d.accept()
+                    else:
+                        d.dismiss()
+                except Exception:  # noqa: BLE001
                     pass
 
             def on_req(req):
-                if req.method == "POST" and any(w in req.url for w in _WATCH):
+                if res.clicked and req.method == "POST" and any(w in req.url for w in _WATCH):
                     caps.append({"kind": "request", "url": req.url[:400],
                                  "ctype": req.headers.get("content-type", ""),
                                  "post": (req.post_data or "")[:8000]})
 
             def on_resp(resp):
-                if any(w in resp.url for w in _WATCH):
+                if res.clicked and any(w in resp.url for w in _WATCH):
                     body = ""
                     try:
                         body = resp.text()[:8000]
@@ -658,105 +597,42 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
             pg.on("request", on_req)
             pg.on("response", on_resp)
 
-            res.step = "打开编辑器"
-            url = f"{MP}{EDITOR}&appmsgid={appmsgid}&token={acct.token}&lang=zh_CN"
-            pg.goto(url, wait_until="domcontentloaded", timeout=60000)
-            pg.wait_for_timeout(3000)
-            if "action=login" in pg.url:
-                try:
-                    pg.screenshot(path=f"logs/mp_publish_login_{int(time.time())}.png")
-                except Exception:       # noqa: BLE001
-                    pass
-                res.verdict, res.error = "failed", "登录态失效（页面跳到了登录页）"
-                res.hint, res.retryable = relogin_hint(acct), True
-                return res
-
-            # 等编辑器就绪（正文 ProseMirror 出现）
-            try:
-                pg.wait_for_selector(SEL_BODY, timeout=30000)
-            except Exception:           # noqa: BLE001
-                res.verdict, res.error = "failed", "编辑器没有加载出来（页面可能改版）"
-                res.step, res.retryable = "等待编辑器", True
-                return res
-            pg.wait_for_timeout(800)
-            # 关掉功能引导弹窗（「路线指南」之类挡住发表按钮，号2 实测 30s 超时）
-            for _ in range(3):
-                try:
-                    gc = pg.evaluate(_GUIDE_CLOSE_JS)
-                except Exception:       # noqa: BLE001
-                    gc = {}
-                if not gc.get("closed"):
-                    break
-                res.dialogs.append("guide:" + json.dumps(gc, ensure_ascii=False)[:160])
-                pg.wait_for_timeout(800)
-
-            # 二次核对标题：HTTP 核对过还不够，真实页面上也可能被模板改过
-            st = pg.evaluate(_PROBE_JS)
-            live_title = str(st.get("title") or "").strip()
-            if expected_title and live_title and live_title != expected_title.strip():
-                res.verdict = "failed"
-                res.step = "标题核对"
-                res.error = (f"编辑器里的标题与入表快照不一致："
-                             f"{live_title[:40]!r} ≠ {expected_title[:40]!r}")
-                res.retryable = True
-                return res
-
-            # 按钮必须存在且可见，否则谈不上"发表"。新版编辑器把「发表」挪到了
-            # #js_send 内层的 button.mass_send（#js_publish_freely 已消失），
-            # 所以按候选序列找第一个可见的。
-            btn = {}
-            for c in cands:
-                key = ("publish" if c == SEL_PUBLISH
-                       else "publish2" if c == "#js_send button.mass_send" else "send")
-                b2 = st.get(key) or {}
-                if b2.get("exists") and b2.get("visible"):
-                    sel, btn = c, b2
-                    break
-            if not btn:
-                res.verdict = "failed"
-                res.step = "提交按钮"
-                res.error = (f"找不到可用的发表按钮（候选 {cands} 全部不可见）")
-                res.retryable = True
-                return res
-            if btn.get("disabled"):
-                res.verdict = "failed"
-                res.step = "提交按钮"
-                res.error = f"{sel} 处于禁用状态（{btn.get('text') or '无文案'}）"
-                res.retryable = True
-                return res
-
-            if screenshots:
-                try:
-                    import os
-
-                    os.makedirs("logs", exist_ok=True)
-                    pg.screenshot(path=f"logs/mp_publish_{int(time.time())}_before.png")
-                except Exception:       # noqa: BLE001
-                    pass
-
+            res.step = "编辑器快照"
+            snapshot, release_readonly = load_readonly_editor(ctx, pg, acct, appmsgid)
+            article_ids = _audit_editor(snapshot, expected_title, task_id, schedule_id, res)
             if dry_run:
                 res.verdict, res.step = "dry_run", "dry_run"
-                res.requests = caps
                 return res
 
-            # ★ 点按钮前最后一刻落库 clicked_at：从这里开始，"有没有发出去"不再确定
+            res.step = "提交按钮"
+            _close_guides(pg, res)
+            el = _submit_button(pg, mode)
+            if el is None:
+                res.verdict, res.error = "failed", "没有可用的提交按钮"
+                res.retryable = True
+                return res
+
+            res.step = "云授权"
+            _authorize_editor(snapshot, article_ids, mode)
+            if not el.is_visible() or not el.is_enabled():
+                res.step = "提交按钮"
+                raise SnapshotError("已核对的提交按钮不可用")
+            res.step = "编辑器复核"
+            if read_snapshot(pg, acct, appmsgid) != snapshot:
+                raise SnapshotError("实际草稿在核验后发生变化")
+
+            res.step = "点击提交"
             if on_before_click is not None:
                 try:
                     on_before_click()
-                except Exception as e:  # noqa: BLE001 - 落库失败不阻断发表，但要留痕
-                    _log(f"  ! 记录点击时间失败: {e}")
-            res.step = "点击提交"
+                except Exception:  # noqa: BLE001
+                    raise SnapshotError("无法记录提交标记，已停止发表") from None
+            # 完成复核及提交标记才解除只读限制；已落标记后不再自动重试。
+            try:
+                release_readonly()
+            except Exception:  # noqa: BLE001
+                raise SnapshotError("无法退出只读检查，未点击提交") from None
             res.clicked = True
-            el = None
-            for c in cands:
-                e = pg.query_selector(c)
-                if e is not None and e.is_visible():
-                    el, sel = e, c
-                    break
-            if el is None:
-                res.verdict, res.error = "failed", f"按钮 {cands} 在点击前全部消失"
-                res.retryable = False
-                return res
             el.click()
 
             # 确认弹窗：只点一次白名单按钮；看不懂的弹窗一律中止
@@ -795,8 +671,7 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                         "确认窗显示通知次数已用完（今天还有0次），本次未勾「群发通知」")
                 elif not nr.get("found"):
                     res.hint = (res.hint + "；" if res.hint else "") + (
-                        "确认窗里没找到「群发通知」勾选项，本次按未通知发表"
-                        "（用 tools/probe_publish.py --click-and-probe 核对 selector）")
+                        "确认窗里没找到「群发通知」勾选项，本次按未通知发表")
                 elif nr.get("clicked") and not nr.get("checked_after"):
                     res.hint = (res.hint + "；" if res.hint else "") + (
                         "「群发通知」点了但状态未变成已勾选，本次可能未带通知")
@@ -956,15 +831,18 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                 except Exception:       # noqa: BLE001
                     pass
             return res
-        except Exception as e:  # noqa: BLE001 - 浏览器异常统一落 unknown/failed
-            res.error = f"{type(e).__name__}: {e}"
+        except Exception as exc:  # noqa: BLE001 - 不回显可能含登录参数的异常
+            if not res.clicked and isinstance(exc, (SnapshotError, LinkError)):
+                return _blocked(res.step, str(exc), acct, mode, appmsgid)
             res.requests = caps
             if res.clicked:
                 res.verdict, res.retryable = "unknown", False
+                res.error = "浏览器在点击提交后异常退出"
                 res.hint = ("浏览器在点击之后异常退出，无法确认是否已发出。"
                             "先去后台核对，**不要自动重发**。")
             else:
                 res.verdict, res.retryable = "failed", True
+                res.error = "提交前浏览器操作失败"
             return res
         finally:
             try:
@@ -975,34 +853,28 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
 
 # ---------------------------------------------------------------- 入口
 def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
-            expected_title: str = "", html: str = "", digest: str = "",
-            my_links: list[str] | None = None, article_id: int = 0,
-            dry_run: bool = False, notify: bool = False,
+            expected_title: str = "", task_id: int = 0, schedule_id: int = 0,
+            confirm_mass: bool = False, dry_run: bool = False, notify: bool = False,
             on_before_click: Callable[[], None] | None = None,
             timeout: int = 180, headless: bool = True,
             screenshots: bool = True) -> PublishResult:
-    """把一篇草稿发表/群发出去。
+    """发表/群发指定草稿；可信来源按任务身份解析，内容以实际全稿为准。
 
-    acct=None 时用默认 mp 号。所有闸门在打开浏览器之前完成；
-    `dry_run=True` 会打开编辑器、核对标题、跑预检，但**绝不点按钮**。
-
-    `notify=True` 时在发表确认窗里勾上「群发通知」（仅 MODE_PUBLISH 有意义；
-    群发本身就会推粉丝，不再叠通知）。
+    `dry_run=True` 只读审稿，不发起发表预检、不授权、不点按钮。`notify` 仅用于发表。
     """
     if acct is None:
-        acct = mp_store.default()
+        try:
+            acct = mp_store.default()
+        except Exception:  # noqa: BLE001
+            return _blocked("账号", "无法读取默认 mp 账号")
     if acct is None:
         return _blocked("账号", "没有可用的 mp 账号，先 python main.py mplogin")
     appmsgid = str(appmsgid or "").strip()
     mode = (mode or MODE_PUBLISH).strip().lower()
-    if not appmsgid:
-        return _blocked("参数", "appmsgid 为空", acct, mode)
-    if notify and mode != MODE_PUBLISH:
-        notify = False          # 群发不叠加通知，静默降级
+    if not valid_draft_id(appmsgid):
+        return _blocked("参数", "草稿 ID 格式不正确", acct, mode)
 
-    gate = preflight(acct, appmsgid, mode, expected_title=expected_title,
-                     html=html, digest=digest, my_links=my_links,
-                     article_id=article_id)
+    gate = preflight(acct, appmsgid, mode, confirm_mass=confirm_mass)
     if gate is not None:
         return gate
 
@@ -1011,28 +883,30 @@ def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
         bad.mode = mode
         return bad
 
-    ok, why, raw = _http_precheck(acct, appmsgid)
-    if not ok:
-        return PublishResult(
-            ok=False, verdict="failed", step="预检", error=why, raw=raw,
-            mode=mode, appmsgid=appmsgid,
-            account_id=int(acct.id or 0), account_name=acct.name or "",
-            retryable=True,
-        )
+    if not dry_run:
+        ok, why = _http_precheck(acct, appmsgid)
+        if not ok:
+            return PublishResult(
+                verdict="failed", step="预检", error=why,
+                mode=mode, appmsgid=appmsgid,
+                account_id=int(acct.id or 0), account_name=acct.name or "",
+                retryable=True,
+            )
 
     _log(f"  · 发表 {mode}: {acct.label} appmsgid={appmsgid}"
          f"{' (dry-run, 不会真发)' if dry_run else ''}")
     try:
         return _run_browser(
             acct, appmsgid, mode, expected_title=expected_title,
-            dry_run=dry_run, notify=notify, on_before_click=on_before_click,
+            task_id=task_id, schedule_id=schedule_id,
+            dry_run=dry_run, notify=notify and mode == MODE_PUBLISH,
+            on_before_click=on_before_click,
             timeout=timeout, headless=headless, screenshots=screenshots,
         )
-    except Exception as e:  # noqa: BLE001 - playwright 缺失等
+    except Exception:  # noqa: BLE001 - Playwright 缺失等启动异常
         return PublishResult(
-            ok=False, verdict="failed", step="浏览器",
-            error=f"{type(e).__name__}: {e}",
-            hint="pip install playwright && playwright install chromium",
+            verdict="failed", step="浏览器", error="无法运行发表浏览器",
+            hint="检查 Playwright、Chromium 安装和账号网络设置",
             mode=mode, appmsgid=appmsgid,
             account_id=int(acct.id or 0), account_name=acct.name or "",
             retryable=True,

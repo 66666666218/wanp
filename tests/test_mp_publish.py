@@ -4,11 +4,17 @@
   1. 开关关着时**根本不进浏览器**（能力默认不存在）
   2. 草稿核对/标题快照不一致必须拦下
   3. 三态判定表 + "点过就不重试"的幂等保证
-  4. 老库迁移到 v2 后新表存在
+  4. 老库升级后定时表存在
+  5. 全稿逐篇审查、授权及点击顺序（假浏览器）
 """
 from __future__ import annotations
 
+import sys
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,13 +22,17 @@ from config.settings import settings
 from core import db
 from publishers import mp_publish
 from publishers.mp_draft import DraftResult
+from publishers.mp_editor_snapshot import EditorItem, EditorSnapshot, SnapshotError
 from publishers.mp_publish import PublishResult
+from publishers.mp_publish_links import item_binding, task_source
 from publishers.mp_session import MPAccount
 
 
 @pytest.fixture()
 def pub_db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "data" / "gzhzdfw.db"))
+    monkeypatch.setattr(settings, "egress_guard", "off")
+    monkeypatch.setattr(settings, "burst_alert_webhook", "")
     return tmp_path
 
 
@@ -38,7 +48,7 @@ def no_browser(monkeypatch):
                         lambda *a, **k: pytest.fail("不该进浏览器"))
     monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **k: None)
     monkeypatch.setattr(mp_publish, "_http_precheck",
-                        lambda *a, **k: (True, "", ""))
+                        lambda *a, **k: (True, ""))
 
 
 # ---------------- 1. 开关闸门 ----------------
@@ -57,16 +67,20 @@ def test_mass_needs_second_key(monkeypatch, acct, no_browser):
     assert "PUBLISH_ALLOW_MASS" in r.error
 
 
-def test_publish_allowed_still_needs_draft_check(monkeypatch, acct, no_browser):
-    """总开关开了也不能跳过草稿核对。"""
+def test_mass_needs_confirmation_before_browser(monkeypatch, acct, no_browser):
     monkeypatch.setattr(settings, "wx_allow_freepublish", True)
-    monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **k: None)
-    monkeypatch.setattr(mp_publish, "_http_precheck",
-                        lambda *a, **k: (True, "", ""))
-    monkeypatch.setattr(mp_publish, "_run_browser",
-                        lambda *a, **k: PublishResult(verdict="dry_run", step="dry_run"))
-    r = mp_publish.publish(acct, "100", "publish", expected_title="标题", dry_run=True)
-    assert r.verdict == "dry_run"
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    r = mp_publish.publish(acct, "100", "mass")
+    assert r.verdict == "blocked" and r.step == "群发确认"
+
+
+def test_publish_allowed_still_needs_draft_check(monkeypatch, acct, no_browser):
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(settings, "egress_guard", "off")
+    monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **k: PublishResult(
+        verdict="blocked", step="草稿核对", error="草稿不在箱"))
+    r = mp_publish.publish(acct, "100", expected_title="标题", dry_run=True)
+    assert r.verdict == "blocked" and r.step == "草稿核对"
 
 
 # ---------------- 2. 草稿核对 ----------------
@@ -94,9 +108,10 @@ def test_verify_draft_ok(monkeypatch, acct):
 def test_precheck_failure_is_retryable(monkeypatch, acct, no_browser):
     """预检没过 = 一定没点过提交 → 可重试。"""
     monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(settings, "egress_guard", "off")
     monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **k: None)
     monkeypatch.setattr(mp_publish, "_http_precheck",
-                        lambda *a, **k: (False, "预检未通过: ret=-8", "{}"))
+                        lambda *a, **k: (False, "预检未通过"))
     r = mp_publish.publish(acct, "100", "publish", expected_title="标题")
     assert r.verdict == "failed" and r.step == "预检"
     assert r.retryable is True and r.clicked is False
@@ -114,9 +129,21 @@ def test_precheck_67010_is_declare(monkeypatch, acct):
             return _Resp()
 
     monkeypatch.setattr(mp_publish, "session_from", lambda a: _Sess())
-    ok, why, _raw = mp_publish._http_precheck(acct, "100")
+    ok, why = mp_publish._http_precheck(acct, "100")
     assert ok is True, why
     assert "无需声明" in why
+
+
+@pytest.mark.parametrize("body", ["{\"base_resp\":{\"ret\":\"private\"}}", "<html>private</html>"])
+def test_precheck_does_not_echo_raw_response(monkeypatch, acct, body: str):
+    def post(*args, **kwargs):
+        assert kwargs["params"]["for_check"] == "1"
+        assert kwargs["allow_redirects"] is False
+        return SimpleNamespace(status_code=200, text=body)
+
+    monkeypatch.setattr(mp_publish, "session_from", lambda a: SimpleNamespace(post=post))
+    ok, why = mp_publish._http_precheck(acct, "100")
+    assert not ok and "private" not in why
 
 
 def test_publish_selectors_carry_new_button():
@@ -412,3 +439,304 @@ def test_publish_result_bool():
     assert bool(PublishResult(ok=False)) is False
     # DraftResult 的既有语义没变
     assert bool(DraftResult(ok=True)) is True
+
+
+SHARE_A = "https://pan.quark.cn/s/DemoA"
+SHARE_B = "https://pan.quark.cn/s/DemoB"
+
+
+def _source_task(task_id: int, pushed: str, share: str) -> None:
+    with db.session() as c:
+        c.execute(
+            "INSERT INTO rewrite_tasks (id, article_id, variant_no, pushed_accounts, "
+            "draft_media_id, my_links) VALUES (?,?,1,?,'100',?)",
+            (task_id, 50 + task_id, pushed, share),
+        )
+
+
+def _item(title: str, share: str = "") -> EditorItem:
+    body = f'<p><a href="{share}">资料</a></p>' if share else "<p>正文</p>"
+    return EditorItem(title, "摘要", body)
+
+
+def _snapshot(*items: EditorItem, draft: str = "100", account: int = 1) -> EditorSnapshot:
+    head = items[0]
+    return EditorSnapshot(account, draft, "rev1", items, 0, head.content, head.title)
+
+
+def _bound_schedule(snapshot: EditorSnapshot, *, legacy: bool = False) -> int:
+    _source_task(1, "1:101", SHARE_A)
+    _source_task(2, "1:102", SHARE_B)
+    if legacy:
+        sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1,
+                                 task_id=1, source_task_ids="1,2", created_by="merge_scheduler")
+        db.create_merge_batch(account_id=1, merge_date="2026-11-26", item_count=2,
+                              source_task_ids="1,2", source_appmsgids="101,102",
+                              merged_appmsgid="100", schedule_id=sid, status="scheduled")
+        return sid
+    sources = [task_source(1, draft, i) for i, draft in enumerate(("101", "102"), 1)]
+    return db.create_bound_merge_schedule(
+        account_id=1, merge_date="2026-11-26", appmsgid="100", due_at=time.time() - 1,
+        title=snapshot.items[0].title, notify=False, task_ids=[1, 2], source_appmsgids=["101", "102"],
+        item_binding=item_binding(snapshot, sources),
+    )
+
+
+class _FakeEditor:
+    def __init__(self) -> None:
+        self.events: list = []
+        self.snapshot = _snapshot(_item("首篇", SHARE_A))
+        self.reread: EditorSnapshot | None = None
+        self.read_error: SnapshotError | None = None
+        self.scan = False
+        self.url = ""
+
+    def on(self, event: str, handler) -> None:
+        pass
+
+    def load(self, *args) -> tuple[EditorSnapshot, Callable[[], None]]:
+        self.events.append("load")
+        if self.read_error:
+            raise self.read_error
+        return self.snapshot, self.release
+
+    def release(self) -> None:
+        self.events.append("release")
+
+    def read(self, *args) -> EditorSnapshot:
+        self.events.append("reread")
+        return self.reread or self.snapshot
+
+    def query_selector(self, sel: str):
+        assert sel in mp_publish.PUBLISH_SELECTORS
+        self.events.append("button")
+        return self
+
+    def is_visible(self) -> bool:
+        return True
+
+    def is_enabled(self) -> bool:
+        return True
+
+    def click(self) -> None:
+        assert self.events[-1] == "release"
+        self.events.append("click")
+        self.url = mp_publish.MP + "/cgi-bin/appmsgpublish?sub=list"
+
+    def evaluate(self, script: str, *args) -> dict:
+        if script == mp_publish._GUIDE_CLOSE_JS:
+            return {"closed": False}
+        assert "click" in self.events
+        if script == mp_publish._DECLINE_JS:
+            return {"clicked": False}
+        if script == mp_publish._CLICK_CONFIRM_JS:
+            return {"found": False}
+        if script == mp_publish._SCAN_JS:
+            return {"need_scan": self.scan}
+        pytest.fail("不应执行其它页面操作")
+
+    def wait_for_timeout(self, ms: int) -> None:
+        pass
+
+    def close(self) -> None:
+        self.events.append("close")
+
+
+@pytest.fixture()
+def editor(monkeypatch, pub_db, acct):
+    from core import cloud_license
+    from pipeline import filters
+    from publishers import mp_store
+
+    fake = _FakeEditor()
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(settings, "license_enforce", True)
+    monkeypatch.setattr(mp_store, "get", lambda i: acct if i == acct.id else None)
+    monkeypatch.setattr(filters, "blocked_reason", lambda title: "")
+    monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **kw: None)
+    monkeypatch.setattr(mp_publish, "_http_precheck", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr(mp_publish, "open_editor_page", lambda *a: (fake, object(), fake))
+    monkeypatch.setattr(mp_publish, "load_readonly_editor", fake.load)
+    monkeypatch.setattr(mp_publish, "read_snapshot", fake.read)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(sync_playwright=nullcontext))
+
+    def authorize(title: str, body: str, **kw) -> str:
+        fake.events.append(("authorize", title, body, kw))
+        return "offline-token"
+
+    monkeypatch.setattr(cloud_license, "publish_authorize", authorize)
+    return fake
+
+
+def _expect_blocked(result: PublishResult, editor: _FakeEditor, reason: str) -> None:
+    assert result.verdict == "blocked" and reason in result.error
+    assert not result.clicked and not result.retryable
+    assert editor.events == ["load", "close"]
+
+
+def test_live_single_passes_only_its_exact_source(acct, editor):
+    _source_task(1, "1:100,2:200", SHARE_A)
+    result = mp_publish.publish(acct, "100", task_id=1, screenshots=False,
+                                on_before_click=lambda: editor.events.append("mark"))
+    item = editor.snapshot.items[0]
+    assert result.ok and result.clicked and result.verdict == "sent"
+    assert editor.events == ["load", "button", ("authorize", item.title, item.content, {
+        "account_id": 1, "article_id": 51, "action": "publish",
+    }), "reread", "mark", "release", "click", "close"]
+
+
+@pytest.mark.parametrize("pushed", ["1", "2:100", "1:999", "1:999,1:100"])
+def test_live_draft_rejects_wrong_or_ambiguous_account_binding(acct, editor, pushed: str):
+    _source_task(1, pushed, SHARE_A)
+    result = mp_publish.publish(acct, "100", task_id=1)
+    _expect_blocked(result, editor, "第 1 篇：来源任务未绑定")
+
+
+def test_linked_draft_without_source_is_blocked(acct, editor):
+    _expect_blocked(mp_publish.publish(acct, "100"), editor, "第 1 篇：正文：跳转地址")
+
+
+def test_mass_checks_links_before_any_publish_action(acct, editor, monkeypatch):
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    _source_task(1, "1:100", SHARE_B)
+    result = mp_publish.publish(acct, "100", "mass", task_id=1, confirm_mass=True)
+    _expect_blocked(result, editor, "第 1 篇：正文：跳转地址")
+
+
+def test_dry_run_only_reads_and_audits_draft(acct, editor, monkeypatch):
+    monkeypatch.setattr(mp_publish, "_http_precheck", lambda *a: pytest.fail("预演不能发起发表预检"))
+    editor.snapshot = _snapshot(_item("无外链"))
+    result = mp_publish.publish(acct, "100", dry_run=True)
+    assert result.verdict == "dry_run" and not result.clicked
+    assert editor.events == ["load", "close"]
+
+
+def test_live_read_failure_is_blocked(acct, editor):
+    editor.read_error = SnapshotError("无法确认完整篇数")
+    result = mp_publish.publish(acct, "100")
+    _expect_blocked(result, editor, "无法确认完整篇数")
+    assert result.step == "编辑器快照"
+
+
+def test_live_merge_authorizes_each_actual_piece_after_audit(acct, editor):
+    editor.snapshot = _snapshot(_item("首篇", SHARE_A), _item("次篇", SHARE_B))
+    sid = _bound_schedule(editor.snapshot)
+    result = mp_publish.publish(acct, "100", task_id=1, schedule_id=sid, screenshots=False)
+    assert result.ok and result.clicked
+    assert editor.events[2:4] == [("authorize", item.title, item.content, {
+        "account_id": 1, "article_id": 51 + i, "action": "publish",
+    }) for i, item in enumerate(editor.snapshot.items)]
+
+
+@pytest.mark.parametrize(("kind", "reason"), [
+    ("borrow", "第 2 篇：正文：跳转地址：不在本篇我方链接白名单"),
+    ("redline", "第 2 篇：标题触发内容红线"),
+    ("legacy", "合并批次缺少已验证的逐篇绑定"),
+    ("unbound", "找不到该合并稿的可信逐篇来源"),
+    ("count", "合并稿的篇数、顺序或来源不一致"),
+    ("order", "合并稿已改动或顺序有变"),
+    ("changed", "合并稿已改动或顺序有变"),
+    ("schedule", "定时任务的账号或草稿关联不符"),
+])
+def test_merge_cannot_use_unverified_pieces(acct, editor, monkeypatch, kind: str, reason: str):
+    from pipeline import filters
+
+    a, b = _item("首篇"), _item("次篇")
+    editor.snapshot = _snapshot(a, b)
+    sid = 0 if kind == "unbound" else _bound_schedule(editor.snapshot, legacy=kind == "legacy")
+    if kind == "borrow":
+        editor.snapshot = _snapshot(a, _item("次篇", SHARE_A))
+    elif kind == "redline":
+        monkeypatch.setattr(filters, "blocked_reason", lambda title: "禁用" if title == "次篇" else "")
+    elif kind == "count":
+        editor.snapshot = _snapshot(a)
+    elif kind == "order":
+        editor.snapshot = _snapshot(b, a)
+    elif kind == "changed":
+        editor.snapshot = _snapshot(a, replace(b, digest="改了摘要"))
+    elif kind == "schedule":
+        with db.session() as c:
+            c.execute("UPDATE publish_schedules SET account_id=2 WHERE id=?", (sid,))
+    _expect_blocked(mp_publish.publish(acct, "100", task_id=1, schedule_id=sid), editor, reason)
+
+
+def test_changed_after_authorization_never_marks_or_clicks(acct, editor):
+    _source_task(1, "1:100", SHARE_A)
+    editor.reread = _snapshot(_item("首篇", SHARE_B))
+    result = mp_publish.publish(acct, "100", task_id=1,
+                                on_before_click=lambda: pytest.fail("不能标为已点击"))
+    assert result.verdict == "blocked" and result.step == "编辑器复核"
+    assert not result.clicked and not result.retryable
+    assert editor.events[-2:] == ["reread", "close"]
+    assert "release" not in editor.events
+
+
+def test_failed_click_marker_leaves_editor_readonly(acct, editor):
+    _source_task(1, "1:100", SHARE_A)
+
+    def mark() -> None:
+        raise OSError("private")
+
+    result = mp_publish.publish(acct, "100", task_id=1, on_before_click=mark)
+    assert result.verdict == "blocked" and "无法记录提交标记" in result.error
+    assert "private" not in result.error and not result.clicked
+    assert "release" not in editor.events and "click" not in editor.events
+
+
+def test_failed_readonly_release_after_marker_does_not_click_or_retry(acct, editor, monkeypatch):
+    _source_task(1, "1:100", SHARE_A)
+
+    def fail_release() -> None:
+        raise RuntimeError("private")
+
+    monkeypatch.setattr(editor, "release", fail_release)
+    result = mp_publish.publish(acct, "100", task_id=1,
+                                on_before_click=lambda: editor.events.append("mark"))
+    assert result.verdict == "blocked" and "未点击提交" in result.error
+    assert not result.clicked and not result.retryable
+    assert editor.events[-2:] == ["mark", "close"]
+
+
+def test_scan_is_still_a_postclick_block(acct, editor):
+    _source_task(1, "1:100", SHARE_A)
+    editor.scan = True
+    result = mp_publish.publish(acct, "100", task_id=1, screenshots=False)
+    assert result.verdict == "blocked" and result.step == "扫码验证"
+    assert result.clicked and not result.retryable
+
+
+@pytest.mark.parametrize("entrypoint", ["scheduler", "http", "cli"])
+def test_all_schedule_entrypoints_block_without_marking_or_retrying(editor, monkeypatch, entrypoint):
+    from server import publish_scheduler
+
+    editor.snapshot = _snapshot(_item("首篇", SHARE_A), _item("次篇", SHARE_B))
+    sid = _bound_schedule(editor.snapshot)
+    editor.snapshot = _snapshot(editor.snapshot.items[0], _item("次篇", SHARE_A))
+    alerts: list[str] = []
+    monkeypatch.setattr(publish_scheduler, "_notify", lambda title, detail, **kw: alerts.append(detail))
+    expected = "第 2 篇：正文：跳转地址：不在本篇我方链接白名单"
+    if entrypoint == "scheduler":
+        r = publish_scheduler.scheduler.run_once()["results"][0]
+        assert r["verdict"] == "blocked" and r["error"] == expected
+    elif entrypoint == "http":
+        from fastapi.testclient import TestClient
+
+        from core import cloud_license
+        from server.main import create_app
+
+        monkeypatch.setattr(settings, "api_token", "offline-test")
+        monkeypatch.setattr(cloud_license, "status", lambda **kw: SimpleNamespace(valid=True))
+        response = TestClient(create_app()).post(
+            f"/api/publish/schedules/{sid}/now", headers={"Authorization": "Bearer offline-test"})
+        assert response.status_code == 200
+        assert response.json()["verdict"] == "blocked" and response.json()["error"] == expected
+    else:
+        from main import cmd_publish
+
+        args = SimpleNamespace(merge_status=False, merge=False, list=False, status=False, run=False, now=sid)
+        assert cmd_publish(args) == 1
+    row = db.get_schedule(sid)
+    assert row["status"] == "failed" and row["clicked_at"] == 0 and row["next_try_at"] == 0
+    assert expected in row["last_error"] and expected in alerts[0]
+    assert SHARE_A not in row["last_error"] and db.claim_due() == []
+    assert editor.events == ["load", "close"]

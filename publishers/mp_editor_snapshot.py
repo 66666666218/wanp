@@ -1,0 +1,366 @@
+"""从受支持的微信编辑器只读取得有序全稿；不触发内容导出、保存或切篇。"""
+from __future__ import annotations
+
+import json
+import re
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from urllib.parse import urlencode, urlsplit
+
+from core.log import log as _log
+from publishers.mp_link_targets import LinkError, canonical_body
+from publishers.mp_session import (
+    MP,
+    UA,
+    MPAccount,
+    browser_profile,
+    chromium_proxy,
+    profile_init_script,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from playwright.sync_api import Browser, BrowserContext, Page, Playwright, Route, WebSocketRoute
+
+EDITOR = "/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0"
+SEL_BODY = ".rich_media_content .ProseMirror"
+EDITOR_VERSION = "79944763"
+_EDITOR_SCRIPT = ("https://res.wx.qq.com/mpres/zh_CN/htmledition/js/"
+                  "media/appmsg_edit_v2_gray_fe.2f9bcd3e.js")
+_ID = re.compile(r"[1-9][0-9]*")
+
+# 字段在初始快照和运行模型中的出现位置不同。少一个应有字段不等于空值。
+_SAVED_NAV = ("more_read_info", "appmsg_album_info", "product_activity", "rumor_refutation",
+              "footer_gift_activity", "footer_common_shops", "footer_product_card", "free_content")
+_MODEL_NAV = tuple(k for k in _SAVED_NAV if k != "more_read_info") + (
+    "pay_album_info", "link_info", "appmsg_link", "weapp_link", "topic_card", "window_product",
+    "location", "yqj_info", "share_copyright_url", "single_video_snap_card", "advert_info",
+)
+_FIELDS = ("title", "digest", "content", "author", "source_url")
+_COVERS = ("cdn_url", "cdn_url_back", "cdn_235_1_url", "cdn_16_9_url", "cdn_1_1_url",
+           "cdn_3_4_url", "cdn_finder_url", "cdn_video_url")
+
+
+class SnapshotError(ValueError):
+    """只返回固定原因和篇号，不带页面地址、凭证或文章内容。"""
+
+
+@dataclass(frozen=True)
+class EditorItem:
+    title: str
+    digest: str
+    content: str
+    author: str = ""
+    source_url: str = ""
+
+    def comparison(self) -> tuple[str, ...]:
+        return self.title, self.digest, canonical_body(self.content), self.author, self.source_url
+
+
+@dataclass(frozen=True)
+class EditorSnapshot:
+    account_id: int
+    appmsgid: str
+    data_seq: str
+    items: tuple[EditorItem, ...]
+    active_index: int
+    active_content: str
+    active_title: str
+
+
+def valid_draft_id(value: str) -> bool:
+    return _ID.fullmatch(value) is not None
+
+
+def editor_url(acct: MPAccount, appmsgid: str) -> str:
+    if not valid_draft_id(appmsgid):
+        raise SnapshotError("草稿 ID 格式不正确")
+    return f"{MP}{EDITOR}&" + urlencode({"appmsgid": appmsgid, "token": acct.token, "lang": "zh_CN"})
+
+
+def allow_readonly_route(route: Route, editor: str) -> None:
+    """只取指定文档及微信静态资源；不跟随重定向或加载正文资源。"""
+    req = route.request
+    url = urlsplit(req.url)
+    allowed = (req.resource_type == "document" and req.is_navigation_request()
+               and req.url == editor)
+    static = (url.scheme == "https" and url.netloc == "res.wx.qq.com"
+              and url.path.startswith("/mpres/")
+              and req.resource_type in {"script", "stylesheet", "font"})
+    if req.method == "GET" and (allowed or static):
+        try:
+            # continue_ 不会对重定向的后续 URL 再调用此处理器。
+            response = route.fetch(max_redirects=0, timeout=30000)
+            try:
+                if response.ok:
+                    route.fulfill(response=response)
+                    return
+            finally:
+                with suppress(Exception):
+                    response.dispose()
+        except Exception:  # noqa: BLE001 - 不输出请求地址
+            pass
+    with suppress(Exception):
+        route.abort()
+
+
+def restrict_readonly(context: BrowserContext, editor: str) -> Callable[[], None]:
+    """在完成检查前禁止写请求，返回仅供正常发表流程解除限制的回调。"""
+    released = False
+
+    def http(route: Route) -> None:
+        allow_readonly_route(route, editor)
+
+    def socket(route: WebSocketRoute) -> None:
+        if released:
+            route.connect_to_server()
+        else:
+            route.close()
+
+    def release() -> None:
+        nonlocal released
+        context.unroute("**/*", http)
+        released = True
+
+    context.route("**/*", http)
+    context.route_web_socket("**/*", socket)
+    return release
+
+
+def open_editor_page(p: Playwright, acct: MPAccount, headless: bool
+                     ) -> tuple[Browser, BrowserContext, Page]:
+    """沿用账号已有的浏览器身份，不触发重新登录。"""
+    try:
+        profile = json.loads(acct.browser_profile or "{}")
+    except ValueError:
+        profile = {}
+    seed = acct.bizuin or acct.name or "publish"
+    group = acct.proxy_group or ""
+    if not isinstance(profile, dict) or not profile:
+        profile = browser_profile(seed, group)
+    proxy = acct.proxy or profile.get("proxy") or ""
+    launch: dict = {"headless": headless}
+    browser_proxy = chromium_proxy(proxy) if proxy else None
+    if browser_proxy:
+        launch["proxy"] = browser_proxy
+    browser = p.chromium.launch(**launch)
+    try:
+        context = browser.new_context(
+            user_agent=acct.ua or profile.get("ua") or UA,
+            viewport=profile.get("viewport") or {"width": 1500, "height": 950},
+            device_scale_factor=float(profile.get("device_scale_factor") or 1.0),
+            locale=profile.get("locale", "zh-CN"),
+            timezone_id=profile.get("timezone_id", "Asia/Shanghai"),
+            service_workers="block",
+        )
+        try:
+            context.add_init_script(profile_init_script(seed, group))
+        except Exception:  # noqa: BLE001 - 与原发表流程相同
+            _log("  · 浏览器指纹注入失败，本次以基础身份运行")
+        context.add_cookies([{"name": k, "value": v, "domain": ".qq.com", "path": "/"}
+                             for k, v in acct.cookies.items()])
+        return browser, context, context.new_page()
+    except Exception:
+        with suppress(Exception):
+            browser.close()
+        raise
+
+
+def load_readonly_editor(context: BrowserContext, page: Page, acct: MPAccount, appmsgid: str
+                         ) -> tuple[EditorSnapshot, Callable[[], None]]:
+    url = editor_url(acct, appmsgid)
+    try:
+        release = restrict_readonly(context, url)
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_selector(SEL_BODY, state="attached", timeout=30000)
+    except Exception:  # noqa: BLE001 - 不输出可能带登录参数的 Playwright 异常
+        raise SnapshotError("无法加载指定草稿的只读编辑器") from None
+    return read_snapshot(page, acct, appmsgid), release
+
+
+def read_draft_snapshot(acct: MPAccount, appmsgid: str, *, headless: bool = True) -> EditorSnapshot:
+    """在独立的只读浏览器中读全稿；不执行任何页面动作。"""
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser, context, page = open_editor_page(p, acct, headless)
+            try:
+                snapshot, _ = load_readonly_editor(context, page, acct, appmsgid)
+                return snapshot
+            finally:
+                with suppress(Exception):
+                    browser.close()
+    except SnapshotError:
+        raise
+    except Exception:  # noqa: BLE001 - Playwright 异常可能带登录参数
+        raise SnapshotError("无法打开指定草稿的只读编辑器") from None
+
+
+# 目标脚本提交时遍历同一目录的 article 实例。这里只用 data.getData()
+# 和 getView()；article.getData()/flush()/getEditorData() 都有写状态的副作用。
+_READ_JS = r"""
+([origin, version, script, biz, appid, bodySelector, fields, nav, covers]) => {
+  const fail = (reason, index = -1) => ({reason, index});
+  const knownParams = new Set(['t', 'action', 'type', 'isMul', 'appmsgid', 'token', 'lang']);
+  const url = new URL(location.href);
+  const query = url.searchParams;
+  const isId = (v, id) => ['number', 'string'].includes(typeof v) && String(v) === id;
+  if (url.origin !== origin || url.pathname !== '/cgi-bin/appmsg' || url.hash ||
+      [...query.keys()].some(k => !knownParams.has(k) || query.getAll(k).length !== 1) ||
+      query.get('t') !== 'media/appmsg_edit' || query.get('action') !== 'edit' ||
+      query.get('type') !== '77' || query.get('isMul') !== '0' || query.get('appmsgid') !== appid)
+    return fail('page');
+  const wx = window.wx;
+  if (String(wx?.version) !== version || ![...document.scripts].some(s => s.src === script))
+    return fail('version');
+  const cgi = wx.cgiData;
+  const data = cgi?.appmsg_data;
+  const set = v => v !== undefined && v !== null && v !== false && v !== 0 && v !== '0' && v !== '';
+  if (!biz || !isId(cgi?.bizUin, biz) || !isId(cgi?.app_id, appid) || !isId(data?.app_id, appid))
+    return fail('identity');
+  if (cgi.action !== 'edit' || [cgi.bizmediaid, cgi.conflict, cgi.isNew, cgi.share,
+        cgi.isFromLayout, data.history_time, data.is_illegal, data.is_rumor, data.is_malicious].some(set) ||
+      typeof data.data_seq !== 'string' || !set(data.data_seq.trim()))
+    return fail('state');
+  const one = (sel, root = document) => {
+    const list = root.querySelectorAll(sel);
+    return list.length === 1 ? list[0] : null;
+  };
+  const dir = one('#js_appmsg_preview');
+  const slots = dir ? [...dir.querySelectorAll('.js_appmsg_item')] : [];
+  const active = slots.filter(n => n.classList.contains('current'));
+  const $ = window.jQuery || window.$;
+  if (typeof $ !== 'function' || !Array.isArray(data.multi_item) || !slots.length ||
+      slots.length !== data.multi_item.length || active.length !== 1 ||
+      slots.some(n => n.parentElement?.closest('.js_appmsg_item')))
+    return fail('count');
+  const items = [];
+  const models = new Set();
+  const index = slots.indexOf(active[0]);
+  const select = (o, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(o, k)).map(k => [k, o[k]]));
+  const known = new Set([...fields, ...nav, ...covers, 'source_url_checked']);
+  const extras = o => Object.keys(o).filter(k => !known.has(k) &&
+      /(?:url|href|link|jump|redirect|card|album|embed|product|weapp|more_read)/i.test(k) && set(o[k]));
+  const standard = o => isId(o.share_page_type, '0') && ![
+        o.del_flag, o.is_share_copyright, o.is_pay_subscribe
+      ].some(set) && !isId(o.copyright_type, '2');
+  for (let i = 0; i < slots.length; i++) {
+    const saved = data.multi_item[i];
+    const article = $(slots[i]).data('article');
+    const model = article?.data?.getData?.();
+    if (!saved || !model || models.has(model) || !isId(saved.seq, String(i)) ||
+        !isId(model.seq, String(i)) || !isId(model.msg_index, String(i))) return fail('order', i);
+    models.add(model);
+    if (!standard(saved) || !standard(model)) return fail('type', i);
+    if (extras(saved).length || extras(model).length) return fail('component', i);
+    const title = one('.js_appmsg_title', slots[i]);
+    if (!title || title.textContent.trim() !== model.title?.trim()) return fail('title', i);
+    items.push({saved: select(saved, [...fields, ...nav]),
+                model: select(model, [...fields, ...nav, 'source_url_checked'])});
+  }
+  const title = one('.title-editor__input .ProseMirror');
+  const body = one(bodySelector);
+  const digest = one('#js_description');
+  const author = one('#author');
+  const source = one('#js_article_url_area .js_url_checkbox');
+  const display = one('#js_article_url_area .article_url_setting');
+  const editor = $(active[0]).data('article')?._o?.ueditor;
+  const view = editor?.ueditor?.getView?.();
+  if (!title || !body || !digest || !author || !source || !display || view?.dom !== body ||
+      editor.__settingContent || view.state?.doc?.textContent !== body.textContent ||
+      typeof digest.value !== 'string' || typeof author.value !== 'string' ||
+      source.tagName !== 'INPUT' || source.type !== 'checkbox')
+    return fail('active', index);
+  // leaf 是纯渲染标记。只移除空标记和没有其它属性的纯文字包装。
+  const copy = body.cloneNode(true);
+  for (const node of copy.querySelectorAll('span[leaf=""]')) {
+    node.removeAttribute('leaf');
+    if (!node.attributes.length && [...node.childNodes].every(n => n.nodeType === Node.TEXT_NODE))
+      node.replaceWith(...node.childNodes);
+  }
+  return {items, data_seq: data.data_seq, index, active: {
+    title: title.innerText.trim(), titleHtml: title.innerHTML, digest: digest.value,
+    author: author.value, body: copy.innerHTML, checked: source.checked,
+    source: display.textContent.trim(),
+  }};
+}
+"""
+
+_REASONS = {
+    "page": "不是指定草稿的普通编辑页", "version": "编辑器版本尚未验证",
+    "identity": "账号或草稿 ID 与编辑器不符", "state": "无法确认草稿处于正常编辑状态",
+    "count": "无法确认完整篇数", "order": "无法核实篇目、顺序或独立模型",
+    "type": "不支持的图文类型或历史版本", "component": "发现未核实的跳转字段",
+    "title": "目录标题与篇目模型不符", "active": "无法核实当前编辑区",
+}
+
+
+def _empty_component(key: str, value: object) -> bool:
+    if key in {"free_content", "share_copyright_url"}:
+        return value == ""
+    if key == "footer_common_shops":
+        return value == []
+    if value == "" or value is None or value == {}:
+        return True
+    # 只接受已识别字段的明确空结构，不递归把未知对象当空。
+    if key in {"appmsg_album_info", "pay_album_info"} and isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return False
+    return value == {} or (key == "appmsg_album_info" and value == {"appmsg_album_infos": []})
+
+
+def _checked_item(pair: dict) -> EditorItem:
+    saved, model = pair["saved"], pair["model"]
+    for values, required in ((saved, _SAVED_NAV), (model, _MODEL_NAV)):
+        if any(not isinstance(values.get(k), str) for k in _FIELDS):
+            raise SnapshotError("缺少标题、摘要、正文、作者或阅读原文")
+        if any(k not in values for k in required):
+            raise SnapshotError("跳转字段缺失")
+        if any(not _empty_component(k, values[k]) for k in (*_SAVED_NAV, *_MODEL_NAV) if k in values):
+            raise SnapshotError("存在未核实的跳转组件或附加正文")
+    item = EditorItem(**{k: model[k] for k in _FIELDS})
+    if not item.title.strip() or not item.content.strip():
+        raise SnapshotError("标题或正文为空")
+    if EditorItem(**{k: saved[k] for k in _FIELDS}).comparison() != item.comparison():
+        raise SnapshotError("初始稿与实际篇目模型不一致")
+    if str(model.get("source_url_checked")) != ("1" if item.source_url else "0"):
+        raise SnapshotError("阅读原文状态与篇目模型不符")
+    return item
+
+
+def read_snapshot(page: Page, acct: MPAccount, appmsgid: str) -> EditorSnapshot:
+    """同一次页面读取取得完整快照；异常只暴露可行动的固定文案。"""
+    try:
+        raw = page.evaluate(_READ_JS, [MP, EDITOR_VERSION, _EDITOR_SCRIPT, str(acct.bizuin or ""),
+                                      appmsgid, SEL_BODY, _FIELDS, (*_SAVED_NAV, *_MODEL_NAV), _COVERS])
+        if reason := raw.get("reason"):
+            prefix = f"第 {raw['index'] + 1} 篇：" if raw["index"] >= 0 else ""
+            raise SnapshotError(prefix + _REASONS[reason])
+        items = []
+        for i, pair in enumerate(raw["items"], 1):
+            try:
+                items.append(_checked_item(pair))
+            except (LinkError, SnapshotError) as exc:
+                raise SnapshotError(f"第 {i} 篇：{exc}") from None
+        index, active = raw["index"], raw["active"]
+        item = items[index]
+        try:
+            matches = (active["title"] == item.title.strip() and active["digest"] == item.digest
+                       and active["author"] == item.author and active["checked"] == bool(item.source_url)
+                       and active["source"] == item.source_url
+                       and canonical_body(active["body"]) == canonical_body(item.content))
+        except LinkError as exc:
+            raise SnapshotError(f"第 {index + 1} 篇：正文：{exc}") from None
+        if not matches:
+            raise SnapshotError(f"第 {index + 1} 篇：当前编辑区与已保存篇目不一致")
+        return EditorSnapshot(int(acct.id or 0), appmsgid, raw["data_seq"], tuple(items),
+                              index, active["body"], active["titleHtml"])
+    except SnapshotError:
+        raise
+    except Exception:  # noqa: BLE001 - 浏览器、解析器异常可能含正文或登录 URL
+        raise SnapshotError("无法读取完整编辑器快照") from None

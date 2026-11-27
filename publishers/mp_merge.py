@@ -3,9 +3,9 @@
 ## 一次合并做四件事
 
   1. 选稿：该号「已进草稿箱、未合并过、非重复稿、在窗口期内」的稿件，按稿分排序；
-  2. 建一条多图文草稿（`mp_draft_multi`）；
-  3. **删掉被合并的原单篇草稿**（避免后台出现两份、也省草稿箱 100 条上限）；
-  4. 为这条多图文建一条定时发表（默认今天 08:00，首条带「群发通知」）。
+  2. 读实际单篇草稿并逐篇审查，建一条多图文草稿；
+  3. 回读并按篇序核实新稿，将绑定与定时发表一起落库；
+  4. 核实并登记成功后才删原单篇草稿。
 
 ## 幂等
 
@@ -18,13 +18,12 @@
 用户要求「超出 N 篇的留到次日」。如果用 `updated_at >= 今天0点` 选稿，次日的
 窗口里就再也看不到昨天的稿，那些被留下的稿会永久漏发。所以选稿口径是
 **最近 `PUBLISH_MERGE_WINDOW_DAYS` 天内、还没被任何批次合并过**的稿件，
-按 `updated_at` 升序（老的先发，避免积压）。
+按稿分降序选取。
 """
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from config.settings import settings
@@ -32,17 +31,15 @@ from core import db
 from core.log import log as _log
 from publishers import mp_draft, mp_draft_multi
 from publishers.mp_draft_multi import MultiItem
+from publishers.mp_editor_snapshot import (
+    EditorSnapshot,
+    SnapshotError,
+    read_draft_snapshot,
+    valid_draft_id,
+)
+from publishers.mp_link_targets import LinkError
+from publishers.mp_publish_links import ItemSource, audit_item, item_binding, task_source
 from publishers.mp_session import MPAccount
-
-#: 单篇取草稿原文时，编辑接口返回的字段大小写历史上两种都出现过
-#: （`main.cmd_cover` 用 `Title/Content`，`mp_publish.verify_draft` 用 `title`），
-#: 这里统一归一化，别赌某一种。
-_FIELD_ALIASES = {
-    "title": ("title", "Title"),
-    "content": ("content", "Content"),
-    "digest": ("digest", "Digest"),
-    "author": ("author", "Author"),
-}
 
 
 @dataclass
@@ -79,74 +76,69 @@ def local_today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
-def _pick(item: dict, key: str) -> str:
-    for alias in _FIELD_ALIASES.get(key, (key,)):
-        v = item.get(alias)
-        if v:
-            return str(v)
-    return ""
+@dataclass(frozen=True)
+class MergeCandidate:
+    task_id: int
+    appmsgid: str
 
 
 def collect_candidates(acct: MPAccount, *, limit: int,
-                       window_days: int = 3) -> list[dict]:
-    """该号可合并的稿件（已排序、已截断），每项含 appmsgid / task_id / 标题。
-
-    排序：稿分高的在前（第 0 篇决定多图文的头条与封面）；
-    截断：只取前 `limit` 篇，**不修改**剩下的那些，它们下一轮/次日还会被选中。
-    """
+                       window_days: int = 3) -> list[MergeCandidate]:
+    """从该号的投递记录定位候选稿，按稿分排序，截断后其余稿留待次日。"""
     acct_id = int(acct.id or 0)
     done = db.merged_task_ids(days=max(7, int(window_days) + 2))
-    rows = db.drafted_for_merge(window_days=window_days)
-    out: list[dict] = []
-    for r in rows:
-        tid = int(r["id"])
+    out: list[MergeCandidate] = []
+    for row in db.drafted_for_merge(window_days=window_days):
+        tid = int(row["id"])
         if tid in done:
             continue
-        appmsgid = db.parse_pushed(r["pushed_accounts"]).get(acct_id, "")
-        if not appmsgid:
-            # 历史裸 id 写法（只有号、没有草稿 id）→ 定位不到那一篇，跳过
-            continue
-        title = str(r["new_title"] or r["src_title"] or "")
-        if not title.strip():
-            continue
-        out.append({
-            "task_id": tid,
-            "appmsgid": str(appmsgid),
-            "title": title,
-            "digest": str(r["digest"] or ""),
-            "html_path": str(r["html_path"] or ""),
-            "article_id": int(r["article_id"] or 0),
-        })
+        appmsgid = db.parse_pushed(row["pushed_accounts"]).get(acct_id, "")
+        if not appmsgid or not str(row["new_title"] or row["src_title"] or "").strip():
+            continue  # 历史裸号 ID 无法定位到实际稿件
+        out.append(MergeCandidate(tid, appmsgid))
         if len(out) >= max(1, int(limit)):
             break
     return out
 
 
-def _load_item(acct: MPAccount, cand: dict) -> tuple[MultiItem | None, str]:
-    """取一篇的内容（草稿箱优先，其次库里的 html）。返回 (item, 错误)。"""
-    item = mp_draft.get_draft_item(acct, cand["appmsgid"])
-    if item:
-        title = _pick(item, "title") or cand["title"]
-        content = _pick(item, "content")
-        if title.strip() and content.strip():
-            return MultiItem(
-                title=title, content=content,
-                digest=_pick(item, "digest") or cand["digest"],
-                author=_pick(item, "author"),
-                source_appmsgid=cand["appmsgid"], task_id=int(cand["task_id"]),
-            ), ""
-    # 草稿箱读不到原文 → 用库里的成稿文件兜底
-    if cand["html_path"]:
+def _read_candidates(acct: MPAccount, cands: list[MergeCandidate]
+                     ) -> tuple[list[EditorSnapshot], list[ItemSource]]:
+    account_id = int(acct.id or 0)
+    snapshots, sources = [], []
+    if len({cand.appmsgid for cand in cands}) != len(cands):
+        raise SnapshotError("同一原稿关联了多个候选篇目")
+    for i, cand in enumerate(cands, 1):
         try:
-            html = Path(cand["html_path"]).read_text(encoding="utf-8")
-        except Exception:  # noqa: BLE001
-            html = ""
-        if html.strip():
-            return MultiItem(
-                title=cand["title"], content=html, digest=cand["digest"],
-                source_appmsgid=cand["appmsgid"], task_id=int(cand["task_id"]),
-            ), ""
-    return None, f"草稿 {cand['appmsgid']} 取不到标题/正文"
+            source = task_source(account_id, cand.appmsgid, cand.task_id)
+            snapshot = read_draft_snapshot(acct, cand.appmsgid)
+            if (snapshot.account_id != account_id or snapshot.appmsgid != cand.appmsgid
+                    or len(snapshot.items) != 1 or snapshot.active_index != 0):
+                raise SnapshotError("无法核实原稿是该账号的指定单篇")
+            item = snapshot.items[0]
+            audit_item(item, source, active=snapshot)
+            if item.source_url:
+                raise SnapshotError("尚不能确认合并时能保留阅读原文")
+        except (SnapshotError, LinkError) as exc:
+            raise SnapshotError(f"候选第 {i} 篇：{exc}") from None
+        snapshots.append(snapshot)
+        sources.append(source)
+    return snapshots, sources
+
+
+def _verify_merged(acct: MPAccount, appmsgid: str, originals: list[EditorSnapshot],
+                   sources: list[ItemSource]) -> EditorSnapshot:
+    live = read_draft_snapshot(acct, appmsgid)
+    if (live.account_id != int(acct.id or 0) or live.appmsgid != appmsgid
+            or len(live.items) != len(originals)):
+        raise SnapshotError("合并稿的账号、草稿或篇数与候选不一致")
+    for i, (item, original, source) in enumerate(zip(live.items, originals, sources, strict=True)):
+        try:
+            if item.comparison() != original.items[0].comparison():
+                raise SnapshotError("回读内容与原稿不一致或顺序有变")
+            audit_item(item, source, active=live if i == live.active_index else None)
+        except (SnapshotError, LinkError) as exc:
+            raise SnapshotError(f"第 {i + 1} 篇：{exc}") from None
+    return live
 
 
 def _attach_covers(acct: MPAccount, items: list[MultiItem]) -> None:
@@ -154,8 +146,8 @@ def _attach_covers(acct: MPAccount, items: list[MultiItem]) -> None:
     covers: dict[str, str] = {}
     try:
         covers = mp_draft.list_draft_covers(acct)
-    except Exception as e:  # noqa: BLE001 - 没封面不阻断
-        _log(f"  ! 读草稿封面失败: {type(e).__name__}: {e}")
+    except Exception:  # noqa: BLE001 - 没封面不阻断，不记录原始请求
+        _log("  ! 无法读取草稿封面")
     for it in items:
         it.cover_url = covers.get(it.source_appmsgid, "") or ""
     if items and not items[0].cover_url:
@@ -164,8 +156,8 @@ def _attach_covers(acct: MPAccount, items: list[MultiItem]) -> None:
 
             items[0].cover_url = dispatch._fallback_cover(
                 acct, items[0].title, items[0].digest) or ""
-        except Exception as e:  # noqa: BLE001
-            _log(f"  ! 头条封面生成失败(将无封面): {type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            _log("  ! 头条封面生成失败（将无封面）")
 
 
 def ori_today(bizuin: str, today: str | None = None) -> bool:
@@ -194,105 +186,115 @@ def _parse_day(s: str):
     return _dt.date.fromisoformat(s)
 
 
+def _record_failed_merge(result: MergeResult, day: str, sources: list[ItemSource]) -> None:
+    """已尝试建稿的失败占住今日批次，避免下轮重复创建。"""
+    result.status = "failed"
+    try:
+        db.create_merge_batch(
+            account_id=result.account_id, merge_date=day, item_count=len(sources),
+            source_task_ids=",".join(str(src.task_id) for src in sources),
+            source_appmsgids=",".join(src.appmsgid for src in sources),
+            merged_appmsgid=result.merged_appmsgid, status="failed")
+    except Exception:  # noqa: BLE001 - 原稿仍保留
+        result.errors.append("无法登记失败批次，请人工核对")
+
+
+def _create_and_schedule(acct: MPAccount, result: MergeResult, day: str, items: list[MultiItem],
+                         originals: list[EditorSnapshot], sources: list[ItemSource], *,
+                         due_at: float, notify: bool) -> None:
+    try:
+        created = mp_draft_multi.create_multi_draft(acct, items)
+    except Exception:  # noqa: BLE001 - 可能已经建稿，不自动再建
+        raise SnapshotError("建多图文草稿异常，结果请人工核对") from None
+    if not created.ok:
+        raise SnapshotError("建多图文草稿未成功")
+    draft = str(created.media_id or "")
+    if not valid_draft_id(draft) or any(draft == src.appmsgid for src in sources):
+        raise SnapshotError("无法核实新建草稿 ID 与原稿不同")
+    result.merged_appmsgid = draft
+    live = _verify_merged(acct, draft, originals, sources)
+    try:
+        result.schedule_id = db.create_bound_merge_schedule(
+            account_id=result.account_id, merge_date=day, appmsgid=draft,
+            due_at=due_at, title=live.items[0].title, notify=notify,
+            task_ids=[src.task_id for src in sources],
+            source_appmsgids=[src.appmsgid for src in sources],
+            item_binding=item_binding(live, sources))
+    except Exception:  # noqa: BLE001 - 不暴露快照或数据库细节
+        raise SnapshotError("无法登记合并稿的逐篇绑定和定时任务") from None
+    if not result.schedule_id:
+        raise SnapshotError("登记合并稿及定时任务冲突")
+
+
+def _delete_originals(acct: MPAccount, originals: list[EditorSnapshot], result: MergeResult) -> None:
+    # 合并期间可能有人修改原稿；不删除无法再核对的原单篇。
+    for original in originals:
+        draft = original.appmsgid
+        try:
+            unchanged = read_draft_snapshot(acct, draft) == original
+        except SnapshotError:
+            unchanged = False
+        if not unchanged:
+            result.errors.append(f"原草稿 {draft} 已变化或无法核实，已保留")
+            continue
+        try:
+            deleted = mp_draft.delete_draft(acct, draft)
+            if deleted.ok:
+                result.deleted.append(draft)
+                continue
+        except Exception:  # noqa: BLE001 - 不记录请求或响应详情
+            pass
+        result.errors.append(f"原草稿 {draft} 删除未确认")
+
+
 def merge_today(acct: MPAccount, *, limit: int, due_at: float,
                 notify: bool = True, window_days: int = 3,
                 dry_run: bool = False) -> MergeResult:
-    """把一个号今天该合的多图文建好、删原稿、排定时。"""
+    """逐篇读审原稿，回读多图文并登记定时成功后才允许删原稿。"""
     r = MergeResult(account_id=int(acct.id or 0), account_name=acct.name or "")
     today = local_today()
-
-    if db.get_merge_batch(int(acct.id or 0), today) is not None:
-        r.status, r.message = "skipped", f"{acct.label} 今天已合并过"
+    try:
+        if db.get_merge_batch(r.account_id, today) is not None:
+            r.status, r.message = "skipped", f"{acct.label} 今天已合并过"
+            return r
+        cands = collect_candidates(acct, limit=limit, window_days=window_days)
+    except Exception:  # noqa: BLE001
+        r.status, r.message = "failed", "无法读取合并批次或候选稿件"
         return r
-
-    cands = collect_candidates(acct, limit=limit, window_days=window_days)
     if not cands:
         r.status, r.message = "skipped", f"{acct.label} 没有可合并的稿件"
         return r
 
-    items: list[MultiItem] = []
-    for cand in cands:
-        it, err = _load_item(acct, cand)
-        if it is None:
-            r.errors.append(err)
-            continue
-        items.append(it)
-    if not items:
-        r.status = "failed"
-        r.message = "所有候选稿件都取不到正文"
+    try:
+        originals, sources = _read_candidates(acct, cands)
+    except SnapshotError as exc:
+        r.status, r.message = "failed", str(exc)
+        return r
+    r.item_count = len(originals)
+    r.titles = [snap.items[0].title for snap in originals]
+    if dry_run:
+        r.ok, r.status = True, "dry_run"
+        r.message = f"{acct.label} 有 {r.item_count} 篇通过只读预检"
         return r
 
+    items = [MultiItem(title=item.title, content=item.content, digest=item.digest,
+                       author=item.author, source_appmsgid=src.appmsgid, task_id=src.task_id)
+             for item, src in zip((snap.items[0] for snap in originals), sources, strict=True)]
     _attach_covers(acct, items)
-    # 原创声明周配额（用户指令：每周随机两天发原创）—— 命中才给首篇置 applyori=1。
-    # extra 会覆盖每篇模板字段（applyori0 → applyori{i}）。
     ori_applied = ori_today(str(acct.bizuin or acct.name or ""), today)
     if ori_applied:
-        items[0].extra = {**(items[0].extra or {}), "applyori": "1"}
-    r.item_count = len(items)
-    r.titles = [it.title for it in items]
-
-    if dry_run:
-        r.ok = True
-        r.status = "dry_run"
-        r.message = (f"{acct.label} 将合并 {len(items)} 篇："
-                     + " / ".join(t[:20] for t in r.titles))
+        items[0].extra["applyori"] = "1"
+    try:
+        _create_and_schedule(acct, r, today, items, originals, sources, due_at=due_at, notify=notify)
+    except SnapshotError as exc:
+        r.message = f"{exc}；原单篇草稿已保留"
+        _record_failed_merge(r, today, sources)
         return r
 
-    res = mp_draft_multi.create_multi_draft(acct, items)
-    if not res.ok:
-        r.status = "failed"
-        r.message = f"建多图文草稿失败: {res.step}: {res.error}"
-        try:
-            db.create_merge_batch(
-                account_id=int(acct.id or 0), merge_date=today,
-                item_count=len(items), source_task_ids=",".join(str(i.task_id) for i in items),
-                source_appmsgids=",".join(i.source_appmsgid for i in items),
-                status="failed")
-        except Exception:  # noqa: BLE001
-            pass
-        return r
-
-    r.merged_appmsgid = str(res.media_id or "")
-    batch_id = db.create_merge_batch(
-        account_id=int(acct.id or 0), merge_date=today, item_count=len(items),
-        source_task_ids=",".join(str(i.task_id) for i in items),
-        source_appmsgids=",".join(i.source_appmsgid for i in items),
-        merged_appmsgid=r.merged_appmsgid, status="merged")
-
-    # 排定时：发表在先，删原稿在后 —— 万一发表任务建不出来，原稿还在，明天还能重来
-    first = items[0]
-    sid = db.create_schedule(
-        account_id=int(acct.id or 0), appmsgid=r.merged_appmsgid, due_at=due_at,
-        task_id=int(first.task_id), article_id=0, html_path="",
-        title=first.title, mode="publish", notify=notify,
-        source_task_ids=",".join(str(i.task_id) for i in items),
-        created_by="merge_scheduler")
-    r.schedule_id = sid
-    if batch_id:
-        db.mark_merge_batch(batch_id, status="scheduled" if sid else "merged",
-                            schedule_id=sid)
-    if not sid:
-        r.errors.append("定时发表没建起来（同一草稿已有在途任务或库冲突）")
-
-    # 原单篇：多图文已经建成才删，一篇失败不影响其它篇
-    for it in items:
-        if not it.source_appmsgid or it.source_appmsgid == r.merged_appmsgid:
-            continue
-        try:
-            d = mp_draft.delete_draft(acct, it.source_appmsgid)
-        except Exception as e:  # noqa: BLE001
-            r.errors.append(f"删 {it.source_appmsgid} 异常: {type(e).__name__}: {e}")
-            continue
-        if d.ok:
-            r.deleted.append(it.source_appmsgid)
-        else:
-            r.errors.append(f"删 {it.source_appmsgid} 失败: {d.error}")
-
-    r.ok = True
-    r.status = "merged"
+    _delete_originals(acct, originals, r)
+    r.ok, r.status = True, "merged"
     r.message = (f"{acct.label} 已合并 {len(items)} 篇 → 草稿 {r.merged_appmsgid}"
-                 f"，删原稿 {len(r.deleted)} 篇"
-                 + (f"，定时 {r.schedule_id}" if sid else "")
+                 f"，删原稿 {len(r.deleted)} 篇，定时 {r.schedule_id}"
                  + ("，今日原创" if ori_applied else ""))
     _log(f"  · 多图文合并: {r.message}")
     return r

@@ -8,7 +8,12 @@
 """
 from __future__ import annotations
 
+import json
+import sqlite3
 import time
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +22,7 @@ from core import db
 from publishers import mp_draft_multi
 from publishers.mp_draft import DraftResult
 from publishers.mp_draft_multi import MultiItem
+from publishers.mp_editor_snapshot import EditorItem, EditorSnapshot, SnapshotError
 from publishers.mp_merge import MergeResult
 from publishers.mp_session import MPAccount
 
@@ -37,7 +43,7 @@ def acct():
 
 def _add_task(*, task_id: int, account_id: int, appmsgid: str,
               title: str = "标题", pushed_bare: bool = False,
-              dup: str = "", status: str = "drafted",
+              dup: str = "", status: str = "drafted", my_links: str = "",
               age_days: float = 0.0, orig_score: float = 10.0) -> int:
     """插一条已投草稿的成稿行。`pushed_bare` = 老库里只有号没有草稿 id 的写法。"""
     pushed = str(account_id) if pushed_bare else f"{account_id}:{appmsgid}"
@@ -46,44 +52,54 @@ def _add_task(*, task_id: int, account_id: int, appmsgid: str,
         c.execute(
             "INSERT INTO rewrite_tasks (id, article_id, variant_no, new_title, "
             "src_title, html_path, status, dup, pushed_accounts, draft_media_id, "
-            "orig_score, flavor_score, created_at, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (int(task_id), int(task_id), 1, title, title,
+            "orig_score, flavor_score, created_at, updated_at, my_links) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (int(task_id), -int(task_id), 1, title, title,
              f"outputs/{task_id}/v1.html", status, dup, pushed,
              ("" if pushed_bare else appmsgid),
-             float(orig_score), 5.0, ts, ts),
+             float(orig_score), 5.0, ts, ts, my_links),
         )
     return int(task_id)
 
 
-def _fake_draft(monkeypatch, *, created: list | None = None,
-                deleted: list | None = None, ok: bool = True,
-                item_of=None):
-    """把建草稿/删草稿/读原文全部换成本地假实现。"""
-    created = created if created is not None else []
-    deleted = deleted if deleted is not None else []
+NEW_DRAFT = "9900"
 
-    def create(acct, items, timeout=120):
+
+def _fake_draft(monkeypatch, *, ok: bool = True, change=None):
+    """建、读、删全部用本地快照，并在模拟删除时核实绑定已落库。"""
+    from publishers import mp_merge
+
+    created: list[list[dict]] = []
+    deleted: list[str] = []
+    written: dict[int, tuple[EditorItem, ...]] = {}
+    calls: dict[str, int] = {}
+
+    def create(acct: MPAccount, items: list[MultiItem], timeout: int = 120) -> DraftResult:
         created.append([it.as_dict() for it in items])
-        return DraftResult(ok=ok, step="" if ok else "提交",
-                           error="" if ok else "模拟失败",
-                           media_id="M100" if ok else "")
+        written[acct.id] = tuple(EditorItem(it.title, it.digest, it.content, it.author)
+                                 for it in items)
+        return DraftResult(ok=ok, error="" if ok else "模拟失败", media_id=NEW_DRAFT if ok else "")
 
-    def delete(acct, appmsgid):
-        deleted.append(str(appmsgid))
-        return DraftResult(ok=True, media_id=str(appmsgid))
+    def delete(acct: MPAccount, appmsgid: str) -> DraftResult:
+        batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+        assert batch["status"] == "scheduled" and batch["item_binding"]
+        assert db.get_schedule(batch["schedule_id"])["appmsgid"] == NEW_DRAFT
+        deleted.append(appmsgid)
+        return DraftResult(ok=True, media_id=appmsgid)
 
-    def get_item(acct, media_id, **kw):
-        if item_of is not None:
-            return item_of(media_id)
-        return {"title": f"标题{media_id}", "content": f"<p>正文{media_id}</p>",
-                "digest": "", "author": ""}
+    def read(acct: MPAccount, appmsgid: str) -> EditorSnapshot:
+        calls[appmsgid] = calls.get(appmsgid, 0) + 1
+        items = (written[acct.id] if appmsgid == NEW_DRAFT else
+                 (EditorItem(f"标题{appmsgid}", "", f"<p>正文{appmsgid}</p>"),))
+        snap = EditorSnapshot(acct.id, appmsgid, "rev1", items, 0, items[0].content, items[0].title)
+        return change(snap, calls[appmsgid]) if change else snap
 
     monkeypatch.setattr(mp_draft_multi, "create_multi_draft", create)
-    monkeypatch.setattr("publishers.mp_merge.mp_draft.get_draft_item", get_item)
-    monkeypatch.setattr("publishers.mp_merge.mp_draft.delete_draft", delete)
-    monkeypatch.setattr("publishers.mp_merge.mp_draft.list_draft_covers",
-                        lambda a, **k: {})
+    monkeypatch.setattr(mp_merge, "read_draft_snapshot", read)
+    monkeypatch.setattr(mp_merge.mp_draft, "delete_draft", delete)
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_covers", lambda a: {
+        row["draft_media_id"]: "https://img.example.test/cover.png"
+        for row in db.drafted_for_merge()})
     return created, deleted
 
 
@@ -155,7 +171,7 @@ def test_collect_only_own_account(merge_db, acct):
     _add_task(task_id=1, account_id=1, appmsgid="1001")
     _add_task(task_id=2, account_id=2, appmsgid="2001")
     cands = mp_merge.collect_candidates(acct, limit=10)
-    assert [c["appmsgid"] for c in cands] == ["1001"]
+    assert [c.appmsgid for c in cands] == ["1001"]
 
 
 def test_collect_skips_dup_and_bare_and_stale(merge_db, acct):
@@ -166,7 +182,7 @@ def test_collect_skips_dup_and_bare_and_stale(merge_db, acct):
     _add_task(task_id=3, account_id=1, appmsgid="1003", pushed_bare=True)  # 无草稿id
     _add_task(task_id=4, account_id=1, appmsgid="1004", age_days=10)       # 超窗口
     cands = mp_merge.collect_candidates(acct, limit=10, window_days=3)
-    assert [c["appmsgid"] for c in cands] == ["1001"]
+    assert [c.appmsgid for c in cands] == ["1001"]
 
 
 def test_collect_excludes_already_merged(merge_db, acct):
@@ -177,7 +193,7 @@ def test_collect_excludes_already_merged(merge_db, acct):
     db.create_merge_batch(account_id=1, merge_date="2020-01-01",
                           source_task_ids="1", status="merged")
     cands = mp_merge.collect_candidates(acct, limit=10)
-    assert [c["task_id"] for c in cands] == [2]
+    assert [c.task_id for c in cands] == [2]
 
 
 def test_collect_orders_by_score_and_truncates(merge_db, acct):
@@ -186,7 +202,7 @@ def test_collect_orders_by_score_and_truncates(merge_db, acct):
     for i, score in enumerate([1.0, 9.0, 5.0], start=1):
         _add_task(task_id=i, account_id=1, appmsgid=f"100{i}", orig_score=score)
     cands = mp_merge.collect_candidates(acct, limit=2)
-    assert [c["task_id"] for c in cands] == [2, 3], "稿分高的先合"
+    assert [c.task_id for c in cands] == [2, 3], "稿分高的先合"
     # 被截掉的那篇 updated_at 不变，下一轮还能被选中
     row = db.task_by_id(1)
     assert int(row["id"]) == 1
@@ -215,7 +231,11 @@ def test_merge_today_builds_batch_and_schedule(merge_db, acct, monkeypatch):
     assert sch is not None
     assert sch["mode"] == "publish" and bool(sch["notify"]) is True
     assert sch["source_task_ids"] == "1,2"
-    assert sch["appmsgid"] == "M100"
+    assert sch["appmsgid"] == NEW_DRAFT
+    binding = json.loads(batch["item_binding"])
+    assert binding["version"] == 1
+    assert (binding["account"], binding["draft"]) == (acct.id, NEW_DRAFT)
+    assert [item[:2] for item in binding["items"]] == [[1, "1001"], [2, "1002"]]
 
 
 def test_merge_twice_same_day_is_skipped(merge_db, acct, monkeypatch):
@@ -257,6 +277,7 @@ def test_merge_dry_run_touches_nothing(merge_db, acct, monkeypatch):
 
     _add_task(task_id=1, account_id=1, appmsgid="1001")
     created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge, "_attach_covers", lambda *a: pytest.fail("预演不能补封面"))
     r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600, dry_run=True)
     assert r.ok and r.status == "dry_run"
     assert created == [] and deleted == []
@@ -304,7 +325,7 @@ def test_merge_one_account_failure_does_not_block_others(merge_db, monkeypatch):
     assert by_id[2].ok, "单号炸了不能拖垮别的号"
 
 
-def test_merge_falls_back_to_html_when_draft_missing(merge_db, acct, monkeypatch, tmp_path):
+def test_merge_missing_draft_never_uses_local_html(merge_db, acct, monkeypatch, tmp_path):
     from publishers import mp_merge
 
     html = tmp_path / "x.html"
@@ -313,10 +334,88 @@ def test_merge_falls_back_to_html_when_draft_missing(merge_db, acct, monkeypatch
     with db.session() as c:
         c.execute("UPDATE rewrite_tasks SET html_path=? WHERE id=?", (str(html), tid))
 
-    created, deleted = _fake_draft(monkeypatch, item_of=lambda m: None)
+    def unavailable(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        raise SnapshotError("无法读取实际原稿")
+
+    created, deleted = _fake_draft(monkeypatch, change=unavailable)
     r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
-    assert r.ok
-    assert created[0][0]["content"] == "<p>库里正文</p>"
+    assert not r.ok and "候选第 1 篇" in r.message
+    assert not created and not deleted and not db.list_schedules()
+
+
+def test_merge_blocks_foreign_second_item_before_creation(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    share = "https://pan.quark.cn/s/SampleA"
+    _add_task(task_id=1, account_id=1, appmsgid="1001", my_links=share)
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def insert_link(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        body = f'<p><a href="{share}">示例</a></p>'
+        return replace(snap, items=(replace(snap.items[0], content=body),), active_content=body)
+
+    created, deleted = _fake_draft(monkeypatch, change=insert_link)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert not r.ok and "候选第 2 篇：正文：跳转地址" in r.message
+    assert share not in r.message
+    assert not created and not deleted and not db.list_schedules()
+
+
+@pytest.mark.parametrize("mismatch", ["unreadable", "count", "order", "body", "identity"])
+def test_merge_readback_mismatch_preserves_all_originals(merge_db, acct, monkeypatch, mismatch: str):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def change_new(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        if snap.appmsgid != NEW_DRAFT:
+            return snap
+        if mismatch == "unreadable":
+            raise SnapshotError("无法回读合并稿")
+        if mismatch == "count":
+            return replace(snap, items=snap.items[:1])
+        if mismatch == "order":
+            return replace(snap, items=snap.items[::-1])
+        if mismatch == "identity":
+            return replace(snap, account_id=2)
+        return replace(snap, items=(snap.items[0], replace(snap.items[1], content="<p>改动</p>")))
+
+    created, deleted = _fake_draft(monkeypatch, change=change_new)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "原单篇草稿已保留" in r.message
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    assert batch["status"] == "failed" and not batch["item_binding"]
+    assert created and not deleted and not db.list_schedules()
+    again = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert again.status == "skipped" and len(created) == 1
+
+
+def test_merge_schedule_conflict_preserves_originals(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    created, deleted = _fake_draft(monkeypatch)
+    existing = db.create_schedule(account_id=1, appmsgid=NEW_DRAFT, due_at=time.time() + 3600)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "冲突" in r.message
+    assert created and not deleted
+    assert [row["id"] for row in db.list_schedules()] == [existing]
+
+
+def test_merge_preserves_original_edited_after_readback(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def edited(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        return replace(snap, data_seq="rev2") if snap.appmsgid == "1002" and calls > 1 else snap
+
+    _, deleted = _fake_draft(monkeypatch, change=edited)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and deleted == ["1001"]
+    assert r.errors == ["原草稿 1002 已变化或无法核实，已保留"]
 
 
 # ---------------------------------------------------------------- 4. 调度器闸门
@@ -389,15 +488,49 @@ def test_send_due_is_future(merge_db, monkeypatch):
 
 
 # ---------------------------------------------------------------- 5. 库层
-def test_migration_v3(merge_db):
+def test_migration_v3_keeps_unverified_batches_unbound(merge_db):
+    path = Path(settings.db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as c:
+        c.executescript("""
+            CREATE TABLE merge_batches (
+                id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, merge_date TEXT NOT NULL,
+                item_count INTEGER DEFAULT 0, source_task_ids TEXT DEFAULT '',
+                source_appmsgids TEXT DEFAULT '', merged_appmsgid TEXT DEFAULT '',
+                schedule_id INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', error TEXT DEFAULT '',
+                created_at REAL, updated_at REAL, UNIQUE(account_id, merge_date)
+            );
+            INSERT INTO merge_batches (account_id, merge_date, item_count, source_task_ids,
+                source_appmsgids, merged_appmsgid, schedule_id, status)
+            VALUES (1, '2026-11-26', 2, '1,2', '1001,1002', '9900', 4, 'scheduled');
+            PRAGMA user_version=3;
+        """)
     with db.session() as c:
-        ver = c.execute("PRAGMA user_version").fetchone()[0]
-        tables = {r[0] for r in c.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 4
+        indexes = {r[1] for r in c.execute("PRAGMA index_list(merge_batches)")}
+        assert "ix_merge_draft" in indexes
         cols = {r[1] for r in c.execute("PRAGMA table_info(publish_schedules)")}
-    assert ver == 3
-    assert "merge_batches" in tables
-    assert {"notify", "source_task_ids"} <= cols
+        assert {"notify", "source_task_ids"} <= cols
+    row, = db.merge_batches_for_draft(1, NEW_DRAFT)
+    assert row["item_binding"] == ""
+    assert (row["item_count"], row["source_task_ids"], row["source_appmsgids"],
+            row["schedule_id"], row["status"]) == (2, "1,2", "1001,1002", 4, "scheduled")
+
+
+@pytest.mark.parametrize(("day", "other_draft"), [
+    ("2026-11-26", "9800"),  # 插入排程后，批次的账号与日期冲突
+    ("2026-11-25", NEW_DRAFT),  # 插入排程后，发现同一合并稿已有绑定记录
+])
+def test_bound_merge_rolls_back_schedule_on_batch_conflict(merge_db, day, other_draft):
+    bid = db.create_merge_batch(account_id=1, merge_date=day, status="scheduled",
+                               merged_appmsgid=other_draft)
+    sid = db.create_bound_merge_schedule(
+        account_id=1, merge_date="2026-11-26", appmsgid=NEW_DRAFT,
+        due_at=time.time() + 3600, title="首篇", notify=False, task_ids=[1, 2],
+        source_appmsgids=["1001", "1002"], item_binding="offline-binding",
+    )
+    assert sid == 0 and not db.list_schedules()
+    assert [row["id"] for row in db.list_merge_batches()] == [bid]
 
 
 def test_merge_batch_unique_conflict(merge_db):
@@ -443,11 +576,12 @@ def test_publish_notify_only_for_publish_mode(monkeypatch, acct):
 
     monkeypatch.setattr(settings, "wx_allow_freepublish", True)
     monkeypatch.setattr(settings, "publish_allow_mass", True)
+    monkeypatch.setattr(settings, "egress_guard", "off")
     monkeypatch.setattr(mp_publish, "verify_draft", lambda *a, **k: None)
-    monkeypatch.setattr(mp_publish, "_http_precheck", lambda *a, **k: (True, "", ""))
+    monkeypatch.setattr(mp_publish, "_http_precheck", lambda *a, **k: (True, ""))
     monkeypatch.setattr(mp_publish, "_run_browser", fake_browser)
 
-    mp_publish.publish(acct, "100", "mass", notify=True, dry_run=True)
+    mp_publish.publish(acct, "100", "mass", confirm_mass=True, notify=True, dry_run=True)
     assert seen["notify"] is False
 
     mp_publish.publish(acct, "100", "publish", notify=True, dry_run=True)

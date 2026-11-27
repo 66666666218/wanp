@@ -1456,16 +1456,21 @@ python main.py push 12 --account 1 --force    # 投过的号再投一次(会出�
 
 **幂等优先于准时**：点提交前先落库「已点过」，此后无论成功、失败还是超时都**永不自动重试**；
 进程崩溃遗留的「执行中」一律标成「结果未知」转人工。宁可少发一篇，也不能同一篇发两遍。
-只有「还没点提交就失败」（预检没过、标题被改、闸门拦截）才会退避重试，上限 `PUBLISH_MAX_ATTEMPTS`。
+只有未点击且明确可重试的失败（例如预检请求异常）会退避，上限 `PUBLISH_MAX_ATTEMPTS`。
+
+**逐篇链接校验**：定时、网页立即执行和 CLI 都从实际微信草稿读取整条图文，不用本地 HTML。
+有链接的草稿须有可信的账号、草稿和成稿关联。标题、摘要、正文、作者、阅读原文及可识别的跳转
+目标逐篇与该篇来源核对；发现非我方链接或无法确认全稿、归属时直接拦截，不点击、不自动重试。
+任务列表会显示原因。该检查不覆盖公众号后台手工发表、图内二维码或平台提交后加入的内容。
 
 开通步骤：
 
 ```bash
 # 1) .env 里设 WX_ALLOW_FREEPUBLISH=1（要群发再加 PUBLISH_ALLOW_MASS=1），重启服务
-# 2) 先抓一次包确认真实按钮/弹窗（默认只读，不点提交）
-python tools/probe_publish.py --account 1 --appmsgid <草稿id> --mode publish
-# 3) 网页「成稿管理 → 已投版本 → 定时发表」，或 CLI：
-python main.py publish --add --account 1 --appmsgid <id> --mode publish --at "2026-11-26 20:30"
+# 2) 只读核对一条本人草稿的全稿结构，不点提交
+python tools/probe_publish.py --account 1 --appmsgid <草稿id> --headless
+# 3) 网页「成稿管理 → 已投版本 → 定时发表」，或 CLI（有链接须指定该草稿关联的成稿记录）：
+python main.py publish --add --account 1 --appmsgid <稿件ID> --task <成稿ID> --mode publish --at "2026-11-28 08:00"
 ```
 
 回滚：把 `WX_ALLOW_FREEPUBLISH` 改回 `0` 并重启，功能等同不存在。
@@ -1489,21 +1494,13 @@ python main.py publish --add --account 1 --appmsgid <id> --mode publish --at "20
 | `PUBLISH_NOTIFY_FIRST` | `1` | 首篇发表时勾「群发通知」。★ 是**每日**通知额度（确认窗会写「今天还有N次」），额度尽时自动不勾 |
 | `PUBLISH_ORI_PER_WEEK` | `2` | 每号每周随机 2 天给首篇声明原创（用户策略：一周两天原创，分散不过频） |
 
-**不可逆点**：合并成功后会把**原来的单篇草稿删掉**（避免草稿箱 100 条上限与重复发）。
-顺序是「建多图文草稿 → 落批次账本 → 建定时任务 → 才删原稿」，中途失败不删；
-`merge_batches` 表留着原 `appmsgid` 全清单可追溯，一个号一天只允许合并一次（唯一约束兜底）。
+**不可逆点**：只有原稿逐篇校验通过、合并稿回读与原稿一致，且逐篇绑定和定时任务一并入库后，
+才会删除经复核仍未变化的原单篇草稿。任一步核对或排程失败都保留原稿；既有未验证的合并稿不会自动发表。
+`merge_batches` 保留原稿清单，一个号一天只允许登记一次合并批次。
 
-**开通前必须先人工验证两步**（都默认不发表、不删任何东西）：
-
-```bash
-# 1) 真建一条 2 篇的多图文草稿 → 去后台草稿箱人工核对两条都在、标题正文封面都对
-python tools/probe_merge.py --account 1 --limit 2 --go
-# 2) 点发表看确认窗里「群发通知」长什么样（只探测，不点确认，不会发出去）
-python tools/probe_publish.py --account 1 --appmsgid <草稿id> --mode publish --click-and-probe
-```
-
-核对通过后再设 `PUBLISH_AUTO_MERGE=1`。若「群发通知」实际消耗群发额度（订阅号每月 4 次），
-把 `PUBLISH_NOTIFY_FIRST` 设 `0`，或只在少数号上先验证。
+开通前先 `python main.py publish --merge --account 1 --dry-run` 只读核验候选稿；
+也可用 `tools/probe_publish.py` 检查既有多图文的实际篇数和结构。预演不建草稿、不排定时、不删原稿。
+核对通过后再设 `PUBLISH_AUTO_MERGE=1`。
 
 手动触发与查看（等价于网页「定时发表 → 每日自动合并」区块）：
 

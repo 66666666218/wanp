@@ -139,8 +139,7 @@ def cancel_schedule(sid: int, request: Request) -> dict:
 def run_now(sid: int, request: Request) -> dict:
     """立即执行一条任务（同步返回结果，供人工确认用）。
 
-    ★ 仍然走完整闸门：开关、群发第二把钥匙、卡密、标题核对、外链审计。
-      点过提交后的 unknown 一律返回 unknown，不自动重发。
+    与定时任务共用发表前逐篇链接校验；校验被拦截时不会点击或自动重试。
     """
     _require_enabled()
     row = db.get_schedule(sid)
@@ -171,6 +170,7 @@ def list_merge_batches(date: str = Query("", description="YYYY-MM-DD；空 = 全
     items = []
     for r in rows:
         d = dict(r)
+        d.pop("item_binding", None)
         titles: list[str] = []
         for tid in str(d.get("source_task_ids") or "").split(","):
             tid = tid.strip()

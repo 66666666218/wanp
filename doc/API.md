@@ -825,17 +825,17 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 
 | 字段 | 说明 |
 |---|---|
-| `appmsgid` | 必填，草稿箱里的 appMsgId（`rewrite_tasks.draft_media_id`） |
+| `appmsgid` | 必填，指定账号草稿箱里的数字草稿 ID |
 | `mode` | `publish`（发表，默认） / `mass`（群发） |
 | `at` | `YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS`、`YYYY/MM/DD HH:MM`；空 = 1 分钟后 |
-| `task_id` | 可选，成稿记录 id；带上才会补 `article_id`（卡密令牌用）与 `html_path`（内容 SHA 用） |
+| `task_id` | 可选，成稿记录 ID。执行时必须能用该任务的投递记录核对账号和草稿 ID；未关联的独立单篇必须无外链 |
 | `confirm_mass` | `mode=mass` 时**必须** `true`，否则 400 |
 | `notify` | 发表时在确认窗勾「群发通知」；`mode=mass` 时忽略（群发本身推粉丝）。默认 `false` |
 
 错误：总开关关 → 409；mass 但 `PUBLISH_ALLOW_MASS=0` → 409；草稿不在箱 → 404；
 同一草稿已有一条在途 → 409（部分唯一索引 `ux_publish_active`）。
 
-建任务时会先 `mp_draft.get_draft_item` 核对草稿仍在箱、标题快照一致；不一致直接拒绝。
+建任务时检查草稿在箱并记录首篇标题。发表时才从支持的微信编辑器读取实际全稿，不能用建任务时的首篇或 `html_path` 代替。
 
 ### POST `/publish/schedules/{id}/cancel` — 取消
 
@@ -843,21 +843,35 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 
 ### POST `/publish/schedules/{id}/now` — 立即执行
 
-**同步返回，会真的发出去。** 仍然走完整闸门（开关、mass 二把钥匙、卡密、标题核对、外链审计）。
+**Body / Query**：无；路径参数 `id` 为定时任务 ID。**同步返回，通过校验会真的发出去。**
+
+**变更（2026-11-27）**：立即执行、CLI 和定时任务共用同一逐篇链接校验。提交前读取同页的完整实际草稿，
+核对账号、草稿、篇序和逐篇来源，再核对标题、摘要、作者、正文、阅读原文及可识别的跳转组件。
+链接必须匹配该篇可信记录中的直达分享目标（保留协议、路径、分享码、查询参数）；不使用调用方或其它篇的白名单，
+也不从本地 HTML 或域名推断归属。整稿通过后，安装版按真实内容逐篇授权；首次点击前再核对同一快照。
 
 ```json
 {"ok": true, "id": 4, "verdict": "sent", "step": "结果判定",
  "mode": "publish", "account_id": 1, "title": "某标题"}
 ```
 
-`verdict` 三态：
+逐篇校验未通过时返回 HTTP `200`，例如：
+
+```json
+{"ok": false, "id": 4, "verdict": "blocked", "step": "逐篇链接校验",
+ "error": "第 2 篇：正文：跳转地址：不在本篇我方链接白名单",
+ "mode": "publish", "account_id": 1, "title": "某标题"}
+```
+
+这条任务记为 `status=failed`，`clicked_at=0`；`last_error` 和告警写入篇号、字段及原因。
+校验不访问目标网址，也不自动替换链接；错误原因不带完整链接和凭证。拦截后不自动重试。
 
 | verdict | 含义 | 是否自动重试 |
 |---|---|---|
-| `sent` | 收到 `ret=0`、成功文案，或发表后跳到 `appmsgpublish` | 否 |
-| `failed` | 未点击就失败（预检/标题/闸门） | **仅 publish**，≤ `PUBLISH_MAX_ATTEMPTS` |
+| `sent` | 流程判定已发表或已群发 | 否 |
+| `failed` | 预检失败、按钮不可用等明确失败 | 仅未点击且可重试时退避，≤ `PUBLISH_MAX_ATTEMPTS` |
 | `unknown` | 已点击但超时/断网/看不懂的弹窗；**群发跳到 `masssendpage` 也算**（最终提交在另一页完成，看不见） | **否，转人工** |
-| `blocked` | 被开关/合规/卡密拦下 | 否 |
+| `blocked` | 无法核实实际稿、逐篇校验、开关、卡密或平台验证拦截 | 否；点过提交后被平台拦截仍须人工核对 |
 
 `sent` / `running` 的任务再点 now → 409。
 
@@ -865,7 +879,7 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 
 - 点提交**之前**写 `clicked_at`；`clicked_at>0` 的任务**永不自动重试**。
 - 进程崩溃遗留的 `running` 一律落 `unknown`（`recover_stale`），绝不重排。
-- 只有「没点过就失败」的任务才按 `300s × 已尝试次数` 退避重试。
+- 只有未点击且可重试的失败才按 `300s × 已尝试次数` 退避重试；逐篇校验拦截不重试。
 - 每条结果写 `alerts`（`kind=publish`）+ `team.audit` + 可选 webhook（飞书/ServerChan）。
 
 ### 配置
@@ -887,8 +901,8 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 合并线程（`server/merge_scheduler.py`）默认不启动，需要两个开关同时为真：
 `PUBLISH_AUTO_MERGE=1` **且** `WX_ALLOW_FREEPUBLISH=1`。
 
-**这一组接口会不可逆地删掉原单篇草稿** —— 只在多图文草稿建成功后才删，
-`merge_batches.source_appmsgids` 是唯一账本。
+**变更（2026-11-27）**：先逐篇只读核对原稿及我方链接，再建多图文。回读核实篇序、内容及跳转目标，
+并将逐篇绑定和定时任务一起落库后，才处理原单篇草稿。删除不可逆；重新核对时有变化或读不到的原稿会保留。
 
 ### GET `/publish/merge/status` — 合并调度器状态
 
@@ -933,17 +947,17 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 | 字段 | 说明 |
 |---|---|
 | `account_id` | `0` = 全部启用号；指定则只合并该号 |
-| `dry_run` | `true` = 只列出将合并哪些篇，**不建草稿、不删原稿、不排定时** |
+| `dry_run` | `true` = 只读预检候选原稿，**不补封面、不建草稿、不删原稿、不排定时** |
 
 返回 `{"job_id": "...", "account_id": 1, "dry_run": false}`，轮询 `/jobs/{id}`。
 错误：`WX_ALLOW_FREEPUBLISH=0` 或 `PUBLISH_AUTO_MERGE=0` → 409。
 
 ### 幂等与顺序（写进代码的硬约束）
 
-1. `merge_batches` 的 `UNIQUE(account_id, merge_date)`：**同号同日只能合一次**。
-   没有它，5 分钟一轮的调度器会把同一批稿子反复合进不同草稿，而原稿已删 —— 不可恢复。
-2. 顺序固定：**建多图文 → 排定时 → 才删原单篇**。建草稿失败一篇都不删。
-3. 合并失败也落一条 `status='failed'` 的批次，**当天不再自动重试**（避免刷草稿）。
+1. `merge_batches` 的 `UNIQUE(account_id, merge_date)` 保证同号同日只登记一个批次。
+2. 顺序固定：**只读审原稿 → 建多图文 → 逐篇回读核实 → 原子登记逐篇绑定和排程 → 复核原稿再删**。
+   建稿、回读或登记失败都保留原单篇。尝试建稿后的失败登记为 `failed`，不在当天反复建稿；可能有待人工核对的新草稿。
+3. 发表前再核对实际稿与批次的有序逐篇绑定。旧库迁移不会为旧批次补造绑定，缺绑定、篇目变更或顺序变更都拦截。
 4. 选稿口径是「最近 `PUBLISH_MERGE_WINDOW_DAYS` 天内、尚未被任何批次合并过」，
    而不是「今天」—— 否则超过 `PUBLISH_MERGE_MAX` 被留下的稿次日再也扫不到。
 
