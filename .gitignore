@@ -34,3 +34,4 @@ logs/**/*.js
 # 截图目录 shots/ 是本地 UI 抓图, 同样不入库。
 logs/
 shots/
+.env.bak-*
