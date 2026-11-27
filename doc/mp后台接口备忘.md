@@ -191,35 +191,41 @@ python tools/probe_publish.py --account 1 --appmsgid <id> --mode publish
 DOM 快照、按钮 exists/visible/disabled、`wx.cgiData` 关键字段、可见弹窗、HTTP 预检结果。
 只有显式 `--go --i-understand` 才会真点。
 
-### 「群发通知」在确认窗里（2026-11-26 新增，**结论待真机确认**）
+### 「群发通知」确认窗（2026-11-27 真机实锤，全部结论已验证）
 
-用户确认它出现在**点「发表」之后弹出的确认窗**里。核对过的事实：
-本地抓包（`logs/` 全量）里 `群发通知` / `通知粉丝` / `is_notify` / `notify_fans` /
-`push_fans` **0 命中** —— 该模板不在 `appmsg_edit_v2_gray_fe.js` 里，**无法从源码定 selector**。
-所以实现走「按文案特征找 + 找不到不阻断」：
+`--click-and-probe` 真机抓到的确认窗（`logs/confirm2_*.json`）：
 
-- 候选控件：`input[type=checkbox]`、`input[type=radio]`、`.weui-desktop-switch`、
-  `[role=switch]`、`[role=checkbox]`（`mp_publish._NOTIFY_JS`）
-- 文案匹配：向上 4 层父节点 `innerText` 含 `群发通知` / `通知粉丝` / `推送通知` / `发送通知` / `通知`
-- 已勾选 → 不动；未勾选 → 点 `closest('label')`（或 switch 内部 `[role=switch]`）
-- **找不到只落 `hint`，不阻断发表**（主按钮已经点过了，通知只是附加项）
-- 只在 `mode=publish` 生效；`mode=mass` 静默降级（群发本身就推粉丝）
+| 项 | 实测结论 |
+|---|---|
+| 控件 | `label.weui-desktop-switch`（`aria/on` 判断 `weui-desktop-switch__checked` class）—— 与 `_NOTIFY_JS` 候选一致 |
+| 文案 | 邻近文本就是「群发通知」，另有「分组通知」「定时发表」两个开关同窗 |
+| **额度** | 窗里明示「**今天还有1次通知次数**」—— 是**每日通知额度**，不是每月 4 次的群发额度；`_NOTIFY_JS` 见「还有0次」不点只落 hint |
+| 弹窗按钮 | `发表` / `取消`（`CONFIRM_WORDS` 已覆盖） |
 
-**拿到 selector 的唯一办法**（人工跑一次，不会真的发出去）：
+发表流程实测还有两道关卡（均已处理）：
+
+1. **每篇必须有封面图**：无封面时发表按钮置灰、底部红字「必须插入一张图片」。
+   `mp_merge._attach_covers` 已兜底；手工探测前先给草稿补封面。
+2. **创作来源声明窗**：预检 `ret=67010`，弹窗文案「…需对创作来源进行声明…」
+   按钮 `无需声明并发表 / 去声明`。用户决策（2026-11-27）：**一律自动点「无需声明并发表」**
+   （`mp_publish._DECLINE_JS`，只在弹窗含「创作来源」时点，绝不盲点含「发表」字样的按钮）。
+
+**发表按钮已改版**（2026-11-27 实测）：`#js_publish_freely` 已消失，
+「发表」= `#js_send` 内层 `<button class="mass_send">`（文案=发表）。
+`mp_publish.PUBLISH_SELECTORS` 按候选序列兜底（旧 selector 保留兼容灰度）。
+
+**附带发现（未验证，不要直接用）**：确认窗里有「**定时发表**」开关 —— 微信已有
+原生文章定时功能。若验证可用，可替代「本地调度到点 + Playwright 点按钮」整套方案，
+可靠性大幅提升。待下一轮探测其交互形态（点开后是否出现时间选择器、提交端点）。
+
+**探测命令**（不点任何确认按钮，不会发出去）：
 
 ```bash
 python tools/probe_publish.py --account 1 --appmsgid <真实草稿id> \
     --mode publish --click-and-probe
 ```
 
-它会点发表按钮 → 抓确认窗全部 checkbox/switch 的 `checked` 状态与邻近文案 →
-**立刻关页，不点任何确认按钮**，输出 `logs/publish_probe_<ts>.json` 的 `confirm_dom`。
-把控制台里带「通知」字样的那条 `near` 文案贴回来即可定稿。
-
-⚠️ 未确认前注意：若「群发通知」真的**消耗群发额度**（订阅号每月 4 次），
-`PUBLISH_NOTIFY_FIRST=1` 每号每天勾一次就会吃满额度。先在少数号上验证再全量开。
-
-## 多图文草稿（2026-11-26 新增）
+## 多图文草稿（2026-11-26 新增；2026-11-27 真机验证通过）
 
 一条草稿里含多篇图文（multi-appmsg）。**依据是编辑器源码，不是抓包**：
 
@@ -259,6 +265,16 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 `--go` 成功后**立刻去公众号后台草稿箱人工核对**：是否一条草稿里有 2 篇、
 标题/正文/封面是否正确。**核对通过之前不要开 `PUBLISH_AUTO_MERGE=1`**
 ——合并会删原单篇草稿，删了不可逆。
+
+**2026-11-27 真机验证结论（号 1 实测）**：`probe_merge --go` 一次 `create(count=2)`
+即成功 —— 草稿箱 UI 显示头图=第 1 篇标题 + 摘要行=第 2 篇标题（标准双图文卡片）。
+⚠️ **验证篇数不要用 `operate_appmsg?sub=edit`**：它的 `Count`/`AppMsgItemList`
+**只返回第 1 篇**（本次排查绕了一大圈就是被它误导）。独立证据源以草稿箱列表 UI 为准。
+
+**原创声明周配额**（用户指令 2026-11-27：每周随机两天发原创）：
+`mp_merge.ori_today(bizuin, date)` 用「号+年+周号」做稳定种子随机挑
+`PUBLISH_ORI_PER_WEEK`（默认 2）天 —— 同一周内结果一致，命中才给**首篇**置
+`applyori=1`（经 `MultiItem.extra` 覆盖模板 `applyori{i}`）。
 
 ## 错误码
 | 码 | 含义 | 处理 |

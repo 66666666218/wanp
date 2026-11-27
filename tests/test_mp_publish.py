@@ -102,6 +102,36 @@ def test_precheck_failure_is_retryable(monkeypatch, acct, no_browser):
     assert r.retryable is True and r.clicked is False
 
 
+def test_precheck_67010_is_declare(monkeypatch, acct):
+    """67010 = 创作来源待声明（2026-11-27 实测）→ 预检放行，
+    发表时自动点「无需声明并发表」，不算失败。"""
+    class _Resp:
+        status_code = 200
+        text = '{"base_resp":{"ret":67010,"err_msg":"need declare"}}'
+
+    class _Sess:
+        def post(self, *a, **k):
+            return _Resp()
+
+    monkeypatch.setattr(mp_publish, "session_from", lambda a: _Sess())
+    ok, why, _raw = mp_publish._http_precheck(acct, "100")
+    assert ok is True, why
+    assert "无需声明" in why
+
+
+def test_publish_selectors_carry_new_button():
+    """新版编辑器的「发表」按钮 (#js_send button.mass_send) 必须在候选里。"""
+    assert "#js_send button.mass_send" in mp_publish.PUBLISH_SELECTORS
+    assert mp_publish.PUBLISH_SELECTORS[0] == mp_publish.SEL_PUBLISH
+
+
+def test_decline_js_targets_declare_dialog_only():
+    """_DECLINE_JS 只点「创作来源」弹窗里的「无需声明并发表」，别的一律不点。"""
+    src = mp_publish._DECLINE_JS
+    assert "创作来源" in src
+    assert "无需声明并发表" in src
+
+
 # ---------------- 3. 三态判定表 ----------------
 @pytest.mark.parametrize("ret,clicked,mode,verdict,retry", [
     (0, True, "publish", "sent", False),

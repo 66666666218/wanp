@@ -70,6 +70,7 @@ class MultiItem:
             "author": self.author, "cover_url": self.cover_url,
             "source_appmsgid": str(self.source_appmsgid or ""),
             "task_id": int(self.task_id or 0),
+            "extra": dict(self.extra or {}),
         }
 
 

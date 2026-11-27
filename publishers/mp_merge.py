@@ -168,6 +168,32 @@ def _attach_covers(acct: MPAccount, items: list[MultiItem]) -> None:
             _log(f"  ! 头条封面生成失败(将无封面): {type(e).__name__}: {e}")
 
 
+def ori_today(bizuin: str, today: str | None = None) -> bool:
+    """今天是不是本号的「原创声明日」（用户指令 2026-11-27：每周随机两天发原创）。
+
+    哪两天用「号 bizuin + 年 + 周号」做稳定种子随机 —— 同一周内每次跑结果一致
+    （不会上午声明下午又变），不同号、不同周互不相同。天数取
+    `PUBLISH_ORI_PER_WEEK`（默认 2），夹在 0..7。
+    """
+    import random as _random
+
+    d = _parse_day(today or local_today())
+    iso = d.isocalendar()
+    n = max(0, min(7, int(settings.publish_ori_per_week)))
+    if n == 0:
+        return False
+    rnd = _random.Random(f"ori:{bizuin}:{iso[0]}:w{iso[1]}")
+    days = set(rnd.sample(range(7), n))
+    return d.weekday() in days
+
+
+def _parse_day(s: str):
+    """'YYYY-MM-DD' → date（merge_today 内部日期口径统一走这里）。"""
+    import datetime as _dt
+
+    return _dt.date.fromisoformat(s)
+
+
 def merge_today(acct: MPAccount, *, limit: int, due_at: float,
                 notify: bool = True, window_days: int = 3,
                 dry_run: bool = False) -> MergeResult:
@@ -197,6 +223,11 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
         return r
 
     _attach_covers(acct, items)
+    # 原创声明周配额（用户指令：每周随机两天发原创）—— 命中才给首篇置 applyori=1。
+    # extra 会覆盖每篇模板字段（applyori0 → applyori{i}）。
+    ori_applied = ori_today(str(acct.bizuin or acct.name or ""), today)
+    if ori_applied:
+        items[0].extra = {**(items[0].extra or {}), "applyori": "1"}
     r.item_count = len(items)
     r.titles = [it.title for it in items]
 
@@ -261,7 +292,8 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
     r.status = "merged"
     r.message = (f"{acct.label} 已合并 {len(items)} 篇 → 草稿 {r.merged_appmsgid}"
                  f"，删原稿 {len(r.deleted)} 篇"
-                 + (f"，定时 {r.schedule_id}" if sid else ""))
+                 + (f"，定时 {r.schedule_id}" if sid else "")
+                 + ("，今日原创" if ori_applied else ""))
     _log(f"  · 多图文合并: {r.message}")
     return r
 

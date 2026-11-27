@@ -47,6 +47,10 @@ MODES = (MODE_PUBLISH, MODE_MASS)
 #: 编辑器里的两个真实提交按钮(证据: logs/appmsg_edit_v2_gray_fe.js)
 SEL_PUBLISH = "#js_publish_freely"
 SEL_SEND = "#js_send"
+#: 发表按钮候选（2026-11-27 真机实测：新版编辑器 #js_publish_freely 已消失，
+#: 「发表」= #js_send 内层 `<button class="mass_send">`（文案=发表）。
+#: 逐个试，第一个可见的生效；旧 selector 保留兜底兼容灰度。
+PUBLISH_SELECTORS = (SEL_PUBLISH, "#js_send button.mass_send", SEL_SEND)
 SEL_TITLE = ".title-editor__input .ProseMirror"
 SEL_BODY = ".rich_media_content .ProseMirror"
 
@@ -96,6 +100,7 @@ _PROBE_JS = """
   return {
     url: location.href,
     publish: btn('#js_publish_freely'),
+    publish2: btn('#js_send button.mass_send'),
     send: btn('#js_send'),
     title: t ? t.innerText.trim() : '',
     body_len: b ? b.innerText.trim().length : 0,
@@ -151,10 +156,44 @@ _CLICK_CONFIRM_JS = """
 """
 
 
-#: 「群发通知」勾选 —— 位于点发表后弹出的确认窗里（用户确认过的位置）。
-#: ★ 现有抓包里 0 命中该控件（模板不在本地 bundle），所以这里按文案特征找，
-#:   找不到**绝不阻断发表**（发表主按钮已经点了，通知只是附加项）。
-_NOTIFY_WORDS = ("群发通知", "通知粉丝", "推送通知", "发送通知", "通知")
+#: 创作来源声明窗 —— 点发表后可能出现的前置弹窗（2026-11-27 真机实测）：
+#:   「若你发表的内容涉及国内外时事…需对创作来源进行声明…」按钮 [无需声明并发表|去声明]
+#: 用户决策（2026-11-27）：**一律选「无需声明」**。只在弹窗文本含「创作来源」时点，
+#: 绝不盲点含「发表」字样的按钮 —— 万一哪道窗点了就直接发出去，就炸了。
+_DECLINE_JS = """
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  };
+  const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
+                 '[role="dialog"], .dialog, .modal';
+  for (const el of document.querySelectorAll(dlgSel)) {
+    if (!vis(el)) continue;
+    const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (!txt.includes('创作来源')) continue;
+    const btns = [...el.querySelectorAll(
+      'button, a.weui-desktop-btn, .weui-desktop-btn, input[type="button"]')].filter(vis);
+    const hit = btns.find((b) => /无需声明并发表/.test((b.innerText || '').trim()));
+    if (hit) {
+      hit.click();
+      return {clicked: true, text: txt.slice(0, 200)};
+    }
+    return {clicked: false, reason: 'declare-dialog-no-btn', text: txt.slice(0, 200)};
+  }
+  return {clicked: false, reason: 'no-declare-dialog'};
+}
+"""
+
+
+#: 「群发通知」勾选 —— 位于点发表后弹出的确认窗里（2026-11-27 真机实锤）：
+#:   控件是 `label.weui-desktop-switch`，邻近文案「群发通知」，
+#:   同窗还有「分组通知」「定时发表」开关与「今天还有N次通知次数」。
+#: 找不到**绝不阻断发表**（发表主按钮已经点了，通知只是附加项）。
+_NOTIFY_WORDS = ("群发通知", "通知粉丝", "推送通知", "发送通知")
 _NOTIFY_JS = """
 (words) => {
   const vis = (el) => {
@@ -168,6 +207,10 @@ _NOTIFY_JS = """
                  '[role="dialog"], .dialog, .modal';
   const scope = [...document.querySelectorAll(dlgSel)].filter(vis);
   const roots = scope.length ? scope : [document];
+  // 通知是每日限额(窗里写「今天还有N次通知次数」)：0 次时不点, 交给 hint
+  const quotaTxt = scope.map((d) => d.innerText || '').join(' ');
+  const quotaM = quotaTxt.match(/还有\\s*(\\d+)\\s*次/);
+  const quotaLeft = quotaM ? Number(quotaM[1]) : null;
   const nearText = (el) => {
     let p = el;
     for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
@@ -193,20 +236,26 @@ _NOTIFY_JS = """
   for (const w of words) {
     for (const c of cands) {
       if (!c.txt.includes(w)) continue;
+      if (quotaLeft === 0) {
+        return {found: true, word: w, quota_left: 0, checked_before: false,
+                checked_after: false, clicked: false, text: c.txt, labels: labels};
+      }
       const el = c.el;
       if (isOn(el)) {
-        return {found: true, word: w, checked_before: true,
+        return {found: true, word: w, quota_left: quotaLeft,
+                checked_before: true,
                 checked_after: true, clicked: false, text: c.txt, labels: labels};
       }
       const hit = (el.tagName === 'INPUT')
         ? (el.closest('label') || el)
         : (el.querySelector('[role="switch"], input') || el);
       try { hit.click(); } catch (e) {}
-      return {found: true, word: w, checked_before: false,
+      return {found: true, word: w, quota_left: quotaLeft,
+              checked_before: false,
               checked_after: isOn(el), clicked: true, text: c.txt, labels: labels};
     }
   }
-  return {found: false, labels: labels};
+  return {found: false, quota_left: quotaLeft, labels: labels};
 }
 """
 
@@ -421,6 +470,10 @@ def _http_precheck(acct: MPAccount, appmsgid: str) -> tuple[bool, str, str]:
            if isinstance(js, dict) else None)
     if str(ret) == "0":
         return True, "", r.text[:400]
+    if ret == 67010:
+        # 2026-11-27 真机实测: 多图文未声明创作来源时预检回 67010，
+        # 发表流程会弹「创作来源声明」窗 —— 我们一律自动选「无需声明」，不算失败。
+        return True, "创作来源待声明（发表时自动选『无需声明』）", r.text[:400]
     if ret is None:
         return False, "预检响应看不懂（不是 json / 没有 ret）", r.text[:400]
     return False, f"预检未通过: {mp_draft._err_text(ret)}", r.text[:400]
@@ -476,7 +529,8 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
     """真实的浏览器执行段（单元测试一律 monkeypatch 掉本函数）。"""
     from playwright.sync_api import sync_playwright
 
-    sel = SEL_PUBLISH if mode == MODE_PUBLISH else SEL_SEND
+    cands = PUBLISH_SELECTORS if mode == MODE_PUBLISH else (SEL_SEND,)
+    sel = cands[0]
     res = PublishResult(mode=mode, appmsgid=str(appmsgid),
                         account_id=int(acct.id or 0), account_name=acct.name or "")
     caps: list[dict] = []
@@ -544,14 +598,21 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                 res.retryable = True
                 return res
 
-            # 按钮必须存在且可见，否则谈不上"发表"
-            btn = st.get("publish" if mode == MODE_PUBLISH else "send") or {}
-            if not btn.get("exists") or not btn.get("visible"):
+            # 按钮必须存在且可见，否则谈不上"发表"。新版编辑器把「发表」挪到了
+            # #js_send 内层的 button.mass_send（#js_publish_freely 已消失），
+            # 所以按候选序列找第一个可见的。
+            btn = {}
+            for c in cands:
+                key = ("publish" if c == SEL_PUBLISH
+                       else "publish2" if c == "#js_send button.mass_send" else "send")
+                b2 = st.get(key) or {}
+                if b2.get("exists") and b2.get("visible"):
+                    sel, btn = c, b2
+                    break
+            if not btn:
                 res.verdict = "failed"
                 res.step = "提交按钮"
-                res.error = (f"找不到可用的 {sel} 按钮"
-                             f"（exists={btn.get('exists')} visible={btn.get('visible')}"
-                             f" disabled={btn.get('disabled')}）")
+                res.error = (f"找不到可用的发表按钮（候选 {cands} 全部不可见）")
                 res.retryable = True
                 return res
             if btn.get("disabled"):
@@ -583,15 +644,41 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     _log(f"  ! 记录点击时间失败: {e}")
             res.step = "点击提交"
             res.clicked = True
-            el = pg.query_selector(sel)
+            el = None
+            for c in cands:
+                e = pg.query_selector(c)
+                if e is not None and e.is_visible():
+                    el, sel = e, c
+                    break
             if el is None:
-                res.verdict, res.error = "failed", f"按钮 {sel} 在点击前消失"
+                res.verdict, res.error = "failed", f"按钮 {cands} 在点击前全部消失"
                 res.retryable = False
                 return res
             el.click()
 
             # 确认弹窗：只点一次白名单按钮；看不懂的弹窗一律中止
             pg.wait_for_timeout(1800)
+
+            # 创作来源声明窗（用户决策 2026-11-27：一律「无需声明」）。
+            # 只在弹窗含「创作来源」时点「无需声明并发表」，最多处理两道。
+            for _ in range(2):
+                try:
+                    dc = pg.evaluate(_DECLINE_JS)
+                except Exception as e:  # noqa: BLE001
+                    dc = {"clicked": False, "error": f"{type(e).__name__}: {e}"}
+                if not dc.get("clicked"):
+                    if dc.get("reason") == "declare-dialog-no-btn":
+                        res.hint = (res.hint + "；" if res.hint else "") + (
+                            "出现创作来源声明窗但没找到「无需声明并发表」按钮，"
+                            "已停止（不盲点含「发表」字样的按钮）")
+                        res.verdict = "failed"
+                        res.step = "创作来源声明"
+                        res.error = f"声明窗无法自动处理：{dc}"
+                        res.retryable = False   # 主按钮已点，结果不确定，绝不自动重试
+                        return res
+                    break
+                res.dialogs.append("declare:" + json.dumps(dc, ensure_ascii=False)[:200])
+                pg.wait_for_timeout(1200)
 
             # 「群发通知」在确认窗里（用户确认的位置）。找不到只记提示，不阻断发表。
             if notify:
@@ -600,7 +687,10 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                 except Exception as e:  # noqa: BLE001
                     nr = {"found": False, "error": f"{type(e).__name__}: {e}"}
                 res.dialogs.append("notify:" + json.dumps(nr, ensure_ascii=False)[:300])
-                if not nr.get("found"):
+                if nr.get("quota_left") == 0:
+                    res.hint = (res.hint + "；" if res.hint else "") + (
+                        "确认窗显示通知次数已用完（今天还有0次），本次未勾「群发通知」")
+                elif not nr.get("found"):
                     res.hint = (res.hint + "；" if res.hint else "") + (
                         "确认窗里没找到「群发通知」勾选项，本次按未通知发表"
                         "（用 tools/probe_publish.py --click-and-probe 核对 selector）")

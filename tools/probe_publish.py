@@ -346,12 +346,23 @@ def main() -> int:
         confirm_dom: dict = {}
         if a.click_and_probe:
             # 点主按钮 → 只读确认窗 → 立刻关浏览器（不点任何确认按钮）
-            sel = SEL_PUBLISH if a.mode == "publish" else SEL_SEND
-            el = pg.query_selector(sel)
+            # 2026-11-27 实测: 新版编辑器 #js_publish_freely 已消失,
+            # 「发表」= #js_send 内层的 button.mass_send(文案=发表)。
+            cands = ([SEL_PUBLISH, "#js_send button.mass_send", SEL_SEND]
+                     if a.mode == "publish" else [SEL_SEND, "#js_send button.mass_send"])
+            el = None
+            sel = None
+            for c in cands:
+                e = pg.query_selector(c)
+                if e is not None and e.is_visible():
+                    el, sel = e, c
+                    break
             if el is None:
-                print(f"  ✗ 找不到按钮 {sel}")
+                print(f"  ✗ 这些候选都不可用: {cands}")
                 b.close()
                 return 1
+            if sel != cands[0]:
+                print(f"  → 旧 selector 不可用, 改用 {sel}")
             print(f"  → 点击 {sel} 打开确认窗（只探测，不确认）…")
             el.click()
             pg.wait_for_timeout(1800)

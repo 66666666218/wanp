@@ -184,6 +184,10 @@ class Settings:
     # 合并调度器扫描间隔（秒）。只需每天命中一次，不必太密。
     publish_merge_scan_sec: int = field(
         default_factory=lambda: int(_get("PUBLISH_MERGE_SCAN_SEC", "300") or 300))
+    # 每号每周有几天给合并稿声明原创（用户指令 2026-11-27：每周随机两天发原创）。
+    # 哪两天用「号+年+周」做种子随机 —— 同一周内稳定，不同号/周互不相同。
+    publish_ori_per_week: int = field(
+        default_factory=lambda: int(_get("PUBLISH_ORI_PER_WEEK", "2") or 2))
     wx_source_url: str = field(default_factory=lambda: _get("WX_SOURCE_URL", ""))
     # 微信 API 的出口方式 —— 用来根治家宽动态 IP 导致的 40164。
     # ★ 首选 WX_PROXY(正向代理): HTTPS 走 CONNECT 隧道, 中转机只看到你连了

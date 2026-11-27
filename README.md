@@ -1486,7 +1486,8 @@ python main.py publish --add --account 1 --appmsgid <id> --mode publish --at "20
 | `PUBLISH_MERGE_AT` / `PUBLISH_SEND_AT` | `07:30` / `08:00` | 合并时点 / 发表时点（本地时间） |
 | `PUBLISH_MERGE_MAX` | `8` | 每号每天最多合几篇，多出来的**留到次日** |
 | `PUBLISH_MERGE_WINDOW_DAYS` | `3` | 只捞最近 N 天的未合并稿，再老的不自动发（需手工补） |
-| `PUBLISH_NOTIFY_FIRST` | `1` | 每条多图文的第一篇发表时勾「群发通知」 |
+| `PUBLISH_NOTIFY_FIRST` | `1` | 首篇发表时勾「群发通知」。★ 是**每日**通知额度（确认窗会写「今天还有N次」），额度尽时自动不勾 |
+| `PUBLISH_ORI_PER_WEEK` | `2` | 每号每周随机 2 天给首篇声明原创（用户策略：一周两天原创，分散不过频） |
 
 **不可逆点**：合并成功后会把**原来的单篇草稿删掉**（避免草稿箱 100 条上限与重复发）。
 顺序是「建多图文草稿 → 落批次账本 → 建定时任务 → 才删原稿」，中途失败不删；

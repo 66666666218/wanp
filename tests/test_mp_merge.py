@@ -461,3 +461,58 @@ def test_notify_js_shape():
                  "[role=\"switch\"]", "closest('label')"):
         assert frag in src, frag
     assert "群发通知" in mp_publish._NOTIFY_WORDS
+
+
+# ---------------------------------------------------------------- 7. 原创周配额
+def test_ori_today_stable_within_week(merge_db, monkeypatch):
+    """同一周内种子稳定：同号同周任意一天算出的原创日集合一致，天数=配额。"""
+
+    from publishers import mp_merge
+
+    monkeypatch.setattr(settings, "publish_ori_per_week", 2)
+    # 2026-11-23(周一) .. 11-29(周日) 是同一个 ISO 周
+    days = [mp_merge.ori_today("100", f"2026-11-{23 + i:02d}") for i in range(7)]
+    assert sum(days) == 2, f"一周应恰好 2 个原创日: {days}"
+    assert days == [mp_merge.ori_today("100", f"2026-11-{23 + i:02d}")
+                    for i in range(7)], "同周重复调用必须一致（稳定种子）"
+
+
+def test_ori_today_zero_disables(merge_db, monkeypatch):
+    from publishers import mp_merge
+
+    monkeypatch.setattr(settings, "publish_ori_per_week", 0)
+    assert mp_merge.ori_today("100", "2026-11-27") is False
+
+
+def test_merge_applies_ori_on_its_day(merge_db, acct, monkeypatch):
+    """原创日当天：首篇 applyori=1，其它篇不动。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+    _add_task(task_id=2, account_id=1, appmsgid="1002", title="乙")
+    created, _deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge, "ori_today", lambda b, t=None: True)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok
+    assert created[0][0].get("extra", {}).get("applyori") == "1", "首篇应声明原创"
+    assert "applyori" not in (created[0][1].get("extra") or {}), "第二篇不声明"
+    assert "今日原创" in r.message
+
+
+def test_merge_no_ori_off_its_day(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+    created, _deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge, "ori_today", lambda b, t=None: False)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok
+    assert "applyori" not in (created[0][0].get("extra") or {})
+
+
+def test_applyori_in_per_item_bases():
+    """applyori 必须是每篇字段模板的一员，extra 覆盖才能生效。"""
+    from publishers import mp_draft_multi
+
+    assert "applyori" in mp_draft_multi._PER_ITEM_BASES
+
