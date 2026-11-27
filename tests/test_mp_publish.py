@@ -132,6 +132,23 @@ def test_decline_js_targets_declare_dialog_only():
     assert "无需声明并发表" in src
 
 
+def test_result_query_response_is_not_evidence():
+    """masssendpage?f=json&preview_appmsgid= 是结果查询页，ret=0 ≠ 已发表
+    （2026-11-27 误判教训：发表记录 28 次没变却被判 sent）。"""
+    assert mp_publish._is_result_query(
+        "https://mp.weixin.qq.com/cgi-bin/masssendpage?f=json&preview_appmsgid=100")
+    assert not mp_publish._is_result_query(
+        "https://mp.weixin.qq.com/cgi-bin/appmsgpublish?sub=submit")
+
+
+def test_scan_js_only_recognizes_wechat_verify():
+    """_SCAN_JS 只识别「微信验证」扫码窗，不点任何东西。"""
+    src = mp_publish._SCAN_JS
+    assert "微信验证" in src
+    assert "管理员" in src
+    assert "need_scan" in src
+
+
 # ---------------- 3. 三态判定表 ----------------
 @pytest.mark.parametrize("ret,clicked,mode,verdict,retry", [
     (0, True, "publish", "sent", False),

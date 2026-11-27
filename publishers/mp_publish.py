@@ -170,7 +170,7 @@ _DECLINE_JS = """
     return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
   };
   const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
-                 '[role="dialog"], .dialog, .modal';
+                 '[role="dialog"], .dialog, .modal, .weui-mask-wrp, .weui-desktop-dialog__wrp';
   for (const el of document.querySelectorAll(dlgSel)) {
     if (!vis(el)) continue;
     const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
@@ -185,6 +185,39 @@ _DECLINE_JS = """
     return {clicked: false, reason: 'declare-dialog-no-btn', text: txt.slice(0, 200)};
   }
   return {clicked: false, reason: 'no-declare-dialog'};
+}
+"""
+
+
+#: 微信验证扫码窗 —— 发表/定时发表的最后一步（2026-11-27 真机实锤）：
+#:   「微信验证」+ 二维码 + 「扫码后，请联系管理员进行验证」。
+#: 平台风控：必须管理员/运营者手机扫码，自动流程到此为止。只识别，不点任何东西。
+_SCAN_JS = """
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const st = getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  };
+  const sels = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
+               '[role="dialog"], .dialog, .modal, .weui-mask-wrp, [class*="verify"], ' +
+               '[class*="qrcode"], [class*="safe"]';
+  for (const el of document.querySelectorAll(sels)) {
+    if (!vis(el)) continue;
+    const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    if (!txt) continue;
+    const isScan = txt.includes('微信验证')
+      || (txt.includes('扫码') && txt.includes('验证'))
+      || (txt.includes('管理员') && txt.includes('验证'));
+    if (!isScan) continue;
+    const qr = el.querySelector('img[src*="qrcode"], img[src*="safeqr"], canvas');
+    return {need_scan: true, has_qr: !!qr,
+            qr_src: qr && qr.tagName === 'IMG' ? String(qr.src).slice(0, 200) : '',
+            text: txt.slice(0, 200)};
+  }
+  return {need_scan: false};
 }
 """
 
@@ -314,6 +347,17 @@ def _ret_of(body: str) -> object | None:
 def _is_for_check(url: str) -> bool:
     """预检响应不能被当成提交结果 —— 它 ret=0 只代表"可以发"，不是"已发"。"""
     return "for_check=1" in (url or "") or "for_check%3D1" in (url or "")
+
+
+def _is_result_query(url: str) -> bool:
+    """「发表结果」查询页的响应不能当提交证据。
+
+    ★ 2026-11-27 误判教训: 点完确认窗后微信会请求
+      `masssendpage?f=json&preview_appmsgid=…`（发表记录页数据），它 ret=0
+      只代表"查询成功"——当时被判成 sent，实际根本没发表（记录 28 次没变）。
+    """
+    u = url or ""
+    return "masssendpage" in u and ("preview_appmsgid" in u or "f=json" in u)
 
 
 def _verdict_from_url(url: str, *, mode: str = MODE_PUBLISH) -> str | None:
@@ -698,8 +742,14 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     res.hint = (res.hint + "；" if res.hint else "") + (
                         "「群发通知」点了但状态未变成已勾选，本次可能未带通知")
 
-            cf = pg.evaluate(_CLICK_CONFIRM_JS, [list(CONFIRM_WORDS), list(BLOCK_WORDS)])
-            if cf.get("found"):
+            # 确认窗链（2026-11-27 真机完整摸清）：
+            #   确认窗「发表」→「已开启群发通知…继续发表」→ **微信验证扫码窗**
+            #   → 扫码后才真正提交。前两道用白名单自动点；扫码窗必须人工。
+            for _round in range(3):
+                cf = pg.evaluate(_CLICK_CONFIRM_JS,
+                                 [list(CONFIRM_WORDS), list(BLOCK_WORDS)])
+                if not cf.get("found"):
+                    break
                 res.dialogs.extend([d for d in (cf.get("dialogs") or [])
                                     if d not in res.dialogs])
                 if not cf.get("clicked"):
@@ -710,7 +760,37 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     res.retryable = False    # 已点过主按钮，不再自动重试
                     return res
                 res.step = "确认弹窗"
-                pg.wait_for_timeout(1200)
+                pg.wait_for_timeout(2200)
+
+            # 微信验证扫码窗 —— 平台风控，发表/定时发表最后一步都要管理员或
+            # 运营者手机扫码（2026-11-27 真机实锤）。到这里自动流程到头了，
+            # 把二维码截图留档并明确报 blocked，绝不误报 sent。
+            try:
+                scan = pg.evaluate(_SCAN_JS)
+            except Exception as e:  # noqa: BLE001
+                scan = {"need_scan": False, "error": f"{type(e).__name__}: {e}"}
+            if scan.get("need_scan"):
+                res.dialogs.append("scan:" + json.dumps(scan, ensure_ascii=False)[:200])
+                qr_path = ""
+                if screenshots:
+                    try:
+                        import os as _os
+
+                        _os.makedirs("logs", exist_ok=True)
+                        qr_path = f"logs/publish_scan_{int(time.time())}.png"
+                        pg.screenshot(path=qr_path)
+                    except Exception:   # noqa: BLE001
+                        qr_path = ""
+                res.verdict = "blocked"
+                res.step = "扫码验证"
+                res.error = "发表需要管理员/运营者微信扫码验证（平台风控），自动流程到此为止"
+                res.hint = ("完整自动发表当前不可行：最后一步必须人工扫码。"
+                            + (f"二维码截图: {qr_path}（几分钟内有效），"
+                               "用管理员微信扫即可继续；或改用「定时发表」开关"
+                               "人工扫码一次设好定时。" if qr_path else ""))
+                res.retryable = False
+                res.requests = caps
+                return res
 
             # 结果判定：网络响应优先，其次页面 URL / 成功文案
             deadline = time.time() + max(15, int(timeout))
@@ -718,6 +798,9 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
             while time.time() < deadline:
                 for c in caps:
                     if c.get("kind") != "response" or _is_for_check(c["url"]):
+                        continue
+                    # masssendpage 查询页 ret=0 ≠ 已发表（2026-11-27 误判教训）
+                    if _is_result_query(c.get("url", "")):
                         continue
                     ret = _ret_of(c.get("body") or "")
                     if ret is None:

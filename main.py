@@ -2978,6 +2978,36 @@ def cmd_mpexport(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_login_sync(a: argparse.Namespace) -> int:
+    """把桌面安装版库的登录态镜像到本环境。
+
+    真正的续期(switchacct)在 desktop 版跑；它每次 switch 后本库旧 cookie
+    就作废 —— 跑一次本命令即可拿到 desktop 最新的活 cookie(解密→重加密镜像)。
+    """
+    from publishers import mp_login_guard
+
+    r = mp_login_guard.sync_from_desktop()
+    print(f"  {r.message}")
+    if r.dead:
+        print(f"  ✗ 仍有失效: {'、'.join(r.dead)}")
+        print("  → desktop 版那边也需要处理(重扫/看它的续期流水 mprenew-report)")
+        return 1
+    return 0 if r.ok else 1
+
+
+def cmd_login_watch(a: argparse.Namespace) -> int:
+    """登录态看门狗: 逐号 probe, 新增失效写告警 —— 续期断了必须立刻知道。"""
+    from publishers import mp_login_guard
+
+    alive, total, dead = mp_login_guard.watchdog()
+    print(f"  存活 {alive}/{total}")
+    if dead:
+        print(f"  ✗ 失效: {'、'.join(dead)}")
+        print("  → 已写告警(alerts)。desktop 版续期归它管；本环境先: python main.py login-sync")
+        return 1
+    return 0
+
+
 def cmd_mpkeepalive(a: argparse.Namespace) -> int:
     """续期保活: 有切换权限的号走 switchacct 续期，其余号滚动保活并提前告警。"""
     from publishers import mp_renew, mp_session, mp_store
@@ -4378,6 +4408,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--account", type=int, default=0, help="只导出这个 id 的号")
     p.add_argument("--out", default="", help="输出文件（默认 outputs/mpexport_时间.json）")
     p.set_defaults(fn=cmd_mpexport)
+
+    p = sub.add_parser("login-sync",
+                       help="登录态保护: 把 desktop 安装版库的活 cookie 镜像到本环境")
+    p.set_defaults(fn=cmd_login_sync)
+
+    p = sub.add_parser("login-watch",
+                       help="登录态看门狗: 逐号探测, 新增失效立刻写告警")
+    p.set_defaults(fn=cmd_login_watch)
 
     p = sub.add_parser("mpkeepalive",
                        help="续期保活: 有切换权限的号自动 switchacct 续期, 其余滚动保活并告警")

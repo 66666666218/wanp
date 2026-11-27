@@ -57,6 +57,8 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "mpimport-haoxu": (),
     "mpexport": (),
     "mpkeepalive": (),
+    "login-sync": (),
+    "login-watch": (),
     "mprenew-report": (),
     "cloud-license": (),
     "mprefresh-profile": (),
