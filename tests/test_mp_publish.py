@@ -12,8 +12,11 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from sqlite3 import OperationalError
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -268,11 +271,42 @@ def test_recover_stale_lands_unknown_not_pending(pub_db):
 def test_backoff_not_immediately_retried(pub_db):
     """next_try_at 必须是独立判断, 不能回落到已经过去的 due_at。"""
     sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 100)
-    db.claim_due(limit=5)
-    db.mark_schedule(sid, status="pending", next_try_at=time.time() + 300)
-    assert db.claim_due(limit=5) == [], "退避期内不该被抢到"
-    db.mark_schedule(sid, next_try_at=time.time() - 1)
+    claim, = db.claim_due(limit=5)
+    assert db.finish_schedule(claim, verdict="failed", retry_at=time.time() + 300)
+    assert db.claim_due(limit=5) == [], "退避期内不该被定时任务抢到"
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET next_try_at=? WHERE id=?", (time.time() - 1, sid))
     assert len(db.claim_due(limit=5)) == 1
+
+
+def test_old_claim_cannot_modify_new_attempt_with_same_lease(pub_db, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(db, "time", SimpleNamespace(time=lambda: now))
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=now - 1)
+    first, = db.claim_due()
+    assert db.finish_schedule(first, verdict="failed", retry_at=now + 300)
+    second = db.claim_schedule_now(sid)  # 立即执行可跳过退避
+    assert second["lease_until"] == first["lease_until"] and second["attempts"] == 2
+    assert not db.record_schedule_click(first)
+    assert not db.finish_schedule(first, verdict="sent", clicked=True)
+    assert db.record_schedule_click(second)
+    marker = db.get_schedule(sid)["clicked_at"]
+    assert marker > 0 and not db.record_schedule_click(second)
+    assert db.finish_schedule(second, verdict="failed", retry_at=now + 300)
+    row = db.get_schedule(sid)
+    assert (row["status"], row["next_try_at"], row["clicked_at"]) == ("failed", 0, marker)
+    assert db.claim_schedule_now(sid) is None
+    assert db.claim_due() == []
+
+
+def test_clicked_pending_legacy_row_does_not_consume_due_limit(pub_db):
+    now = time.time()
+    marked = db.create_schedule(account_id=1, appmsgid="100", due_at=now - 60)
+    clean = db.create_schedule(account_id=1, appmsgid="101", due_at=now - 1)
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET clicked_at=? WHERE id=?", (now, marked))
+    assert [row["id"] for row in db.claim_due(limit=1)] == [clean]
+    assert db.claim_schedule_now(marked) is None
 
 
 def test_cancel_only_pending(pub_db):
@@ -380,6 +414,120 @@ def test_scheduler_sent_marks_sent(monkeypatch, pub_db):
 
 
 # ---------------- 6. 护栏与接口 ----------------
+@pytest.fixture()
+def publish_client(monkeypatch, pub_db):
+    from fastapi.testclient import TestClient
+
+    from core import cloud_license
+    from server.main import create_app
+
+    monkeypatch.setattr(settings, "api_token", "offline-test")
+    monkeypatch.setattr(cloud_license, "status", lambda **kw: SimpleNamespace(valid=True))
+    # 不进 lifespan，不启动后台线程；并发由测试显式控制。
+    return TestClient(create_app(), headers={"Authorization": "Bearer offline-test"})
+
+
+@pytest.mark.parametrize("status", ["running", "unknown", "sent", "canceled", "failed", "pending"])
+def test_now_refuses_uncertain_terminal_or_marked_task(publish_client, monkeypatch, status):
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(mp_publish, "publish", lambda *a, **kw: pytest.fail("不应进入发表流程"))
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1)
+    marker = time.time() if status in ("pending", "failed") else 0
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status=?, clicked_at=? WHERE id=?", (status, marker, sid))
+    response = publish_client.post(f"/api/publish/schedules/{sid}/now")
+    assert response.status_code == 409
+    expected = "已标记提交" if marker else status
+    assert expected in response.json()["detail"]
+    row = db.get_schedule(sid)
+    assert (row["status"], row["attempts"], row["clicked_at"]) == (status, 0, marker)
+
+
+def test_now_missing_and_other_active_schedule(publish_client, monkeypatch):
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(mp_publish, "publish", lambda *a, **kw: pytest.fail("不应进入发表流程"))
+    assert publish_client.post("/api/publish/schedules/999/now").status_code == 404
+    args = dict(account_id=1, appmsgid="100", due_at=time.time() + 300)
+    failed = db.create_schedule(**args)
+    claim = db.claim_schedule_now(failed)
+    assert claim is not None and db.finish_schedule(claim, verdict="failed")
+    pending = db.create_schedule(**args)
+    assert pending
+    response = publish_client.post(f"/api/publish/schedules/{failed}/now")
+    assert response.status_code == 409 and "同号同稿" in response.json()["detail"]
+    assert db.get_schedule(pending)["status"] == "pending"
+    assert db.get_schedule(failed)["status"] == "failed"
+
+
+def test_now_storage_failure_is_reported_without_running(publish_client, monkeypatch):
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(mp_publish, "publish", lambda *a, **kw: pytest.fail("不应进入发表流程"))
+
+    def busy(sid: int) -> None:
+        raise OperationalError("offline DB diagnostic")
+
+    monkeypatch.setattr(db, "claim_schedule_now", busy)
+    response = publish_client.post("/api/publish/schedules/1/now")
+    assert response.status_code == 503 and response.json() == {"detail": "无法领取定时发表任务"}
+
+
+def _cli_now_args(sid: int) -> SimpleNamespace:
+    return SimpleNamespace(merge_status=False, merge=False, list=False, status=False, run=False, now=sid)
+
+
+@pytest.mark.parametrize("winner", ["http", "scheduler"])
+def test_now_and_scheduler_share_one_claim(publish_client, monkeypatch, acct, winner):
+    from main import cmd_publish
+    from publishers import mp_store
+    from server import publish_scheduler
+
+    monkeypatch.setattr(settings, "wx_allow_freepublish", True)
+    monkeypatch.setattr(settings, "publish_max_attempts", 3)
+    monkeypatch.setattr(mp_store, "get", lambda i: acct)
+    monkeypatch.setattr(publish_scheduler, "_notify", lambda *a, **kw: None)
+    enter, release = Event(), Event()
+    calls: list[str] = []
+
+    def fake_publish(*args, on_before_click, **kwargs) -> PublishResult:
+        calls.append("publish")
+        if enter.is_set():
+            pytest.fail("另一入口不能再次进入发表")
+        enter.set()
+        assert release.wait(10), "并发测试未释放已领取的执行方"
+        on_before_click(())
+        # 即使浏览器在标记后返回一个可重试的错误，也不能信旧 Row 重排。
+        return PublishResult(verdict="failed", step="模拟", error="提交结果不明确", retryable=True)
+
+    monkeypatch.setattr(mp_publish, "publish", fake_publish)
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1)
+    path = f"/api/publish/schedules/{sid}/now"
+    scheduler = publish_scheduler.PublishScheduler()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = (pool.submit(publish_client.post, path) if winner == "http" else
+                  pool.submit(scheduler.run_once))
+        try:
+            assert enter.wait(10), "首个执行方未领取任务"
+            if winner == "http":
+                assert scheduler.run_once()["results"] == []
+            else:
+                response = publish_client.post(path)
+                assert response.status_code == 409 and "running" in response.json()["detail"]
+            assert cmd_publish(_cli_now_args(sid)) == 1
+        finally:
+            release.set()
+        result = future.result(timeout=10)
+    if winner == "http":
+        assert result.status_code == 200 and result.json()["verdict"] == "failed"
+    else:
+        assert result["results"][0]["verdict"] == "failed"
+    row = db.get_schedule(sid)
+    assert row["status"] == "failed" and row["attempts"] == 1 and row["clicked_at"] > 0
+    assert row["next_try_at"] == 0
+    monkeypatch.setattr(db, "time", SimpleNamespace(time=lambda: row["updated_at"] + 1800))
+    assert scheduler.run_once()["results"] == []
+    assert publish_client.post(path).status_code == 409 and calls == ["publish"]
+
+
 def test_mp_draft_still_has_no_publish_endpoint():
     """旧护栏继续有效：新能力没有渗进 mp_draft.py。"""
     src = open("publishers/mp_draft.py", encoding="utf-8").read().lower()
@@ -477,7 +625,7 @@ def _bound_schedule(snapshot: EditorSnapshot, *, legacy: bool = False) -> int:
     sources = [task_source(1, draft, i) for i, draft in enumerate(("101", "102"), 1)]
     return db.create_bound_merge_schedule(
         account_id=1, merge_date="2026-11-26", appmsgid="100", due_at=time.time() - 1,
-        title=snapshot.items[0].title, notify=False, task_ids=[1, 2], source_appmsgids=["101", "102"],
+        title=snapshot.items[0].title, notify=False, sources=sources,
         item_binding=item_binding(snapshot, sources),
     )
 
@@ -577,7 +725,7 @@ def _expect_blocked(result: PublishResult, editor: _FakeEditor, reason: str) -> 
 def test_live_single_passes_only_its_exact_source(acct, editor):
     _source_task(1, "1:100,2:200", SHARE_A)
     result = mp_publish.publish(acct, "100", task_id=1, screenshots=False,
-                                on_before_click=lambda: editor.events.append("mark"))
+                                on_before_click=lambda _sources: editor.events.append("mark"))
     item = editor.snapshot.items[0]
     assert result.ok and result.clicked and result.verdict == "sent"
     assert editor.events == ["load", "button", ("authorize", item.title, item.content, {
@@ -590,6 +738,23 @@ def test_live_draft_rejects_wrong_or_ambiguous_account_binding(acct, editor, pus
     _source_task(1, pushed, SHARE_A)
     result = mp_publish.publish(acct, "100", task_id=1)
     _expect_blocked(result, editor, "第 1 篇：来源任务未绑定")
+
+
+@pytest.mark.parametrize("other_claim", ["1:100", "01: 100 ,1:999"])
+def test_live_draft_blocks_both_tasks_with_conflicting_claims(acct, editor, other_claim: str):
+    _source_task(1, "1:100", SHARE_A)
+    _source_task(2, other_claim, SHARE_B)
+    for tid, share in [(1, SHARE_A), (2, SHARE_B)]:
+        editor.events.clear()
+        editor.snapshot = _snapshot(_item("首篇", share))
+        _expect_blocked(mp_publish.publish(acct, "100", task_id=tid), editor, "草稿归属不唯一")
+
+
+def test_live_draft_id_is_scoped_to_account_and_matches_full_id(acct, editor):
+    _source_task(1, "1:100", SHARE_A)
+    _source_task(2, "2:100,1:1000", SHARE_B)
+    result = mp_publish.publish(acct, "100", task_id=1, screenshots=False)
+    assert result.ok and result.clicked
 
 
 def test_linked_draft_without_source_is_blocked(acct, editor):
@@ -664,17 +829,90 @@ def test_changed_after_authorization_never_marks_or_clicks(acct, editor):
     _source_task(1, "1:100", SHARE_A)
     editor.reread = _snapshot(_item("首篇", SHARE_B))
     result = mp_publish.publish(acct, "100", task_id=1,
-                                on_before_click=lambda: pytest.fail("不能标为已点击"))
+                                on_before_click=lambda _sources: pytest.fail("不能标为已点击"))
     assert result.verdict == "blocked" and result.step == "编辑器复核"
     assert not result.clicked and not result.retryable
     assert editor.events[-2:] == ["reread", "close"]
     assert "release" not in editor.events
 
 
+@pytest.mark.parametrize("change", ["duplicate", "article", "white_list"])
+def test_source_changed_during_authorization_never_marks_or_clicks(acct, editor, monkeypatch, change):
+    from core import cloud_license
+
+    _source_task(1, "1:100", SHARE_A)
+
+    def authorize(*args, **kwargs) -> str:
+        if change == "duplicate":
+            _source_task(2, "1:100", SHARE_B)
+        else:
+            with db.session() as c:
+                if change == "article":
+                    c.execute("UPDATE rewrite_tasks SET article_id=99 WHERE id=1")
+                else:
+                    # 链接仍符合新白名单，但授权时核对的是不同来源快照。
+                    c.execute("UPDATE rewrite_tasks SET my_links=? WHERE id=1", (f"{SHARE_A}\n{SHARE_B}",))
+        return "offline-token"
+
+    monkeypatch.setattr(cloud_license, "publish_authorize", authorize)
+    res = mp_publish.publish(acct, "100", task_id=1,
+                             on_before_click=lambda _sources: pytest.fail("来源变更后不能标记提交"))
+    assert res.verdict == "blocked" and res.step == "逐篇链接校验" and not res.clicked
+    assert SHARE_A not in res.error and SHARE_B not in res.error
+    assert editor.events == ["load", "button", "reread", "close"]
+
+
+def test_source_change_between_audit_and_marker_never_clicks(editor, monkeypatch):
+    from server import publish_scheduler
+
+    _source_task(1, "1:100", SHARE_A)
+    sid = db.create_schedule(account_id=1, appmsgid="100", task_id=1, due_at=time.time() - 1)
+    monkeypatch.setattr(publish_scheduler, "_notify", lambda *a, **k: None)
+    real_mark = db.record_schedule_click
+
+    def rebind_before_marker(claim, *, sources=()):
+        # 最终逐篇核对已返回；另一条连接在写标记前改掉本篇白名单。
+        with db.session() as c:
+            c.execute("UPDATE rewrite_tasks SET my_links=? WHERE id=1", (SHARE_B,))
+        return real_mark(claim, sources=sources)
+
+    monkeypatch.setattr(db, "record_schedule_click", rebind_before_marker)
+    (res,) = publish_scheduler.scheduler.run_once()["results"]
+    row = db.get_schedule(sid)
+    assert res["verdict"] == "blocked" and "无法记录提交标记" in res["error"]
+    assert row["status"] == "failed" and row["clicked_at"] == 0 and row["next_try_at"] == 0
+    assert "release" not in editor.events and "click" not in editor.events
+
+
+def test_stale_claim_cannot_click_or_overwrite_recovery(editor, monkeypatch):
+    from core import cloud_license
+    from server import publish_scheduler
+
+    _source_task(1, "1:100", SHARE_A)
+    sid = db.create_schedule(account_id=1, appmsgid="100", task_id=1, due_at=time.time() - 1)
+    monkeypatch.setattr(publish_scheduler, "_notify", lambda *a, **k: None)
+
+    def recover_after_authorization(*args, **kwargs) -> str:
+        row = db.get_schedule(sid)
+        assert row["status"] == "running" and row["clicked_at"] == 0
+        # 只移动 DB 层时钟；没有 sleep 或实际浏览器。
+        monkeypatch.setattr(db, "time", SimpleNamespace(time=lambda: row["lease_until"] + 1))
+        assert db.recover_stale() == 1
+        return "offline-token"
+
+    monkeypatch.setattr(cloud_license, "publish_authorize", recover_after_authorization)
+    (res,) = publish_scheduler.scheduler.run_once()["results"]
+    row = db.get_schedule(sid)
+    assert res["verdict"] == "unknown" and row["status"] == "unknown"
+    assert row["clicked_at"] == 0 and row["result"] == "stale-recovered"
+    assert editor.events == ["load", "button", "reread", "close"]
+    assert db.claim_due() == [] and db.claim_schedule_now(sid) is None
+
+
 def test_failed_click_marker_leaves_editor_readonly(acct, editor):
     _source_task(1, "1:100", SHARE_A)
 
-    def mark() -> None:
+    def mark(_sources) -> None:
         raise OSError("private")
 
     result = mp_publish.publish(acct, "100", task_id=1, on_before_click=mark)
@@ -691,7 +929,7 @@ def test_failed_readonly_release_after_marker_does_not_click_or_retry(acct, edit
 
     monkeypatch.setattr(editor, "release", fail_release)
     result = mp_publish.publish(acct, "100", task_id=1,
-                                on_before_click=lambda: editor.events.append("mark"))
+                                on_before_click=lambda _sources: editor.events.append("mark"))
     assert result.verdict == "blocked" and "未点击提交" in result.error
     assert not result.clicked and not result.retryable
     assert editor.events[-2:] == ["mark", "close"]

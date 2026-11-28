@@ -21,11 +21,16 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from sqlite3 import Error as DatabaseError
+from sqlite3 import Row
+from typing import TYPE_CHECKING, Any, Literal
 
 from config.settings import settings
 from core import db
 from core.log import log as _log
+
+if TYPE_CHECKING:
+    from publishers.mp_publish import PublishResult
 
 
 def _enabled() -> bool:
@@ -77,73 +82,89 @@ def _audit(schedule_id: int, action: str, detail: str) -> None:
         pass
 
 
-def _run_one(row) -> dict[str, Any]:
-    """执行一条定时发表。返回结构化结果（也写进库/alerts/audit）。"""
+class ScheduleUnavailable(RuntimeError):
+    def __init__(self, reason: Literal["missing", "conflict", "storage"], message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def run_now(schedule_id: int) -> dict[str, Any]:
+    """网页和 CLI 的立即执行共用抢占；只有领取方才能进入浏览器流程。"""
+    if not _enabled():
+        raise ScheduleUnavailable("conflict", "自动发表未开启（WX_ALLOW_FREEPUBLISH=0）")
+    try:
+        row = db.claim_schedule_now(schedule_id)
+        if row is None:
+            current = db.get_schedule(schedule_id)
+            if current is None:
+                raise ScheduleUnavailable("missing", "任务不存在")
+            if current["clicked_at"]:
+                raise ScheduleUnavailable("conflict", "任务已标记提交，不能重复执行")
+            if current["status"] not in ("pending", "failed"):
+                raise ScheduleUnavailable("conflict", f"任务当前是 {current['status']}，不能重复执行")
+            raise ScheduleUnavailable("conflict", "任务领取冲突，请刷新状态；同号同稿不能同时执行")
+    except (DatabaseError, OSError):
+        raise ScheduleUnavailable("storage", "无法领取定时发表任务") from None
+    return _run_one(row)
+
+
+def _publish_claim(row: Row) -> tuple[PublishResult, str]:
     from publishers import mp_publish, mp_store
 
-    sid = int(row["id"])
-    acct_id = int(row["account_id"] or 0)
-    mode = str(row["mode"] or mp_publish.MODE_PUBLISH)
-    appmsgid = str(row["appmsgid"] or "")
-    title = str(row["title"] or "")
-
-    def _on_before_click() -> None:
-        # ★ 落库必须在这一刻完成：从这里之后"是否已发出"不再确定
-        db.mark_schedule(sid, clicked=True)
-
+    acct_id = int(row["account_id"])
     acct = mp_store.get(acct_id) if acct_id else mp_store.default()
     if acct is None:
-        db.mark_schedule(sid, status="failed", last_error="没有可用的 mp 账号")
-        _notify(f"定时发表失败: {title or appmsgid}",
-                f"账号 id={acct_id} 不存在或没有登录态", level="err",
-                key=f"publish:{sid}")
-        return {"id": sid, "ok": False, "verdict": "failed",
-                "error": "没有可用的 mp 账号"}
+        return (mp_publish.PublishResult(verdict="failed", step="账号", error="没有可用的 mp 账号"),
+                f"id={acct_id}")
+
+    def _on_before_click(sources: tuple[db.DraftSource | None, ...]) -> None:
+        if not db.record_schedule_click(
+                row, sources=tuple(src for src in sources if src is not None)):
+            raise RuntimeError("租约已失效、本篇来源已变化或任务已有提交标记")
 
     res = mp_publish.publish(
-        acct, appmsgid, mode,
-        expected_title=title, task_id=int(row["task_id"] or 0), schedule_id=sid,
+        acct, row["appmsgid"], row["mode"] or mp_publish.MODE_PUBLISH,
+        expected_title=row["title"] or "", task_id=int(row["task_id"] or 0), schedule_id=row["id"],
         confirm_mass=bool(row["confirm_mass"]), notify=bool(row["notify"]),
         on_before_click=_on_before_click,
     )
+    return res, acct.label
 
-    attempts = int(row["attempts"] or 0) + 1
-    clicked_at = float(row["clicked_at"] or 0)
-    if res.clicked and not clicked_at:
-        # 兜底：on_before_click 回调万一没跑到（进程内异常），这里补一次，
-        # 保证"点过提交"这个事实一定落库，后续永不自动重试。
-        db.mark_schedule(sid, clicked=True)
-        clicked_at = time.time()
+
+def _run_one(row: Row) -> dict[str, Any]:
+    """执行已领取的任务；收尾也必须持有同一有效租约。"""
+    from publishers.mp_publish import MODE_MASS, MODE_PUBLISH, PublishResult
+
+    sid, acct_id, appmsgid = row["id"], row["account_id"], row["appmsgid"]
+    mode, title = row["mode"] or MODE_PUBLISH, row["title"] or ""
+    try:
+        res, label = _publish_claim(row)
+    except Exception:  # noqa: BLE001 - 异常含义不明时不重试，不暴露请求详情
+        label = f"id={acct_id}"
+        res = PublishResult(verdict="unknown", step="执行", error="发表流程异常，请到公众号后台核对")
+
+    attempts = int(row["attempts"])
+    retry_at = (time.time() + 300 * attempts
+                if res.verdict == "failed" and res.retryable and attempts < _max_attempts() else 0)
     detail = f"{res.verdict}/{res.step}: {res.error or res.raw or 'ok'}"
-    if res.verdict == "sent":
-        db.mark_schedule(sid, status="sent", attempts=attempts, sent=True,
-                         result=(res.raw or "ok")[:2000], last_error="")
-    elif res.verdict == "failed" and res.retryable and not clicked_at:
-        # 只有"没点过提交"的失败才重试；退避 5 分钟 × 已尝试次数
-        if attempts >= _max_attempts():
-            db.mark_schedule(sid, status="failed", attempts=attempts,
-                             last_error=detail, result=res.raw[:2000])
-        else:
-            backoff = 300 * attempts
-            db.mark_schedule(sid, status="pending", attempts=attempts,
-                             next_try_at=time.time() + backoff,
-                             last_error=detail, result=res.raw[:2000])
-    elif res.verdict == "failed" or (res.verdict == "blocked" and not clicked_at):
-        # 点击前的明确拦截是已知未发表；点过提交的失败同样不重试。
-        db.mark_schedule(sid, status="failed", attempts=attempts,
-                         last_error=detail, result=res.raw[:2000])
-    else:
-        # unknown / blocked / dry_run：一律按未知处理，转人工
-        db.mark_schedule(sid, status="unknown", attempts=attempts,
-                         last_error=detail, result=res.raw[:2000])
+    try:
+        saved = db.finish_schedule(
+            row, verdict=res.verdict, clicked=res.clicked, retry_at=retry_at,
+            last_error="" if res.verdict == "sent" else detail,
+            result=res.raw or ("ok" if res.verdict == "sent" else ""))
+    except (DatabaseError, OSError):
+        saved = False
+    if not saved:
+        res = PublishResult(verdict="unknown", step="任务状态",
+                            error="任务租约已失效或结果无法落库，请到公众号后台核对，不要直接重发")
+        detail = f"{res.verdict}/{res.step}: {res.error}"
 
-    level = "info" if res.verdict == "sent" else "err"
     head = {"sent": "已发出", "failed": "未发出", "unknown": "结果未知",
             "blocked": "被拦截"}.get(res.verdict, res.verdict)
     _notify(
-        f"定时发表{head}: {title or appmsgid}（{'群发' if mode == mp_publish.MODE_MASS else '发表'}）",
-        f"账号 {acct.label} · {detail}" + (f"\n{res.hint}" if res.hint else ""),
-        level=level, key=f"publish:{sid}",
+        f"定时发表{head}: {title or appmsgid}（{'群发' if mode == MODE_MASS else '发表'}）",
+        f"账号 {label} · {detail}" + (f"\n{res.hint}" if res.hint else ""),
+        level="info" if res.verdict == "sent" else "err", key=f"publish:{sid}",
     )
     _audit(sid, f"publish_{res.verdict}",
            f"account={acct_id} appmsgid={appmsgid} mode={mode} " + detail)
@@ -241,17 +262,7 @@ class PublishScheduler:
                         f"请到公众号后台核对是否已发出，不要直接重发。",
                         level="err", key=f"publish:stale:{int(started)}")
             for row in db.claim_due(limit=limit):
-                try:
-                    results.append(_run_one(row))
-                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其他条
-                    sid = int(row["id"])
-                    db.mark_schedule(sid, status="unknown",
-                                     last_error=f"{type(exc).__name__}: {exc}")
-                    _notify(f"定时发表异常: 任务 {sid}",
-                            f"{type(exc).__name__}: {exc}", level="err",
-                            key=f"publish:{sid}")
-                    results.append({"id": sid, "ok": False, "verdict": "unknown",
-                                    "error": f"{type(exc).__name__}: {exc}"})
+                results.append(_run_one(row))
             self._last_results = results
             self._last_error = ""
             return {

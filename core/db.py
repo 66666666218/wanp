@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
+from collections.abc import Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -783,6 +784,51 @@ def my_links_of(row) -> list[str] | None:
     return got or None
 
 
+@dataclass(frozen=True)
+class DraftSource:
+    task_id: int
+    appmsgid: str
+    article_id: int
+    links: tuple[str, ...]
+
+
+class DraftSourceChanged(ValueError):
+    """原稿来源与只读检查时的记录不一致。"""
+
+
+def draft_source(account_id: int, appmsgid: str, task_id: int, *,
+                 conn: sqlite3.Connection | None = None) -> DraftSource | None:
+    """只接受全库唯一的号内草稿归属，并从同一行取得白名单。"""
+    if not appmsgid or account_id <= 0 or task_id <= 0:
+        return None
+    if conn is None:
+        with closing(connect()) as c:
+            return draft_source(account_id, appmsgid, task_id, conn=c)
+    owner = None
+    for row in conn.execute(
+        "SELECT id, article_id, my_links, pushed_accounts FROM rewrite_tasks "
+        "WHERE instr(pushed_accounts, ?) > 0", (appmsgid,),
+    ):
+        # 查每段而不是整行 parse：重复号的前一次认领不能被后一次盖掉。
+        parts = map(parse_pushed, row["pushed_accounts"].split(","))
+        claims = [part[account_id] for part in parts if account_id in part]
+        if appmsgid not in claims:
+            continue
+        if owner is not None or row["id"] != task_id or claims != [appmsgid]:
+            return None
+        owner = row
+    if owner is None:
+        return None
+    return DraftSource(task_id, appmsgid, int(owner["article_id"] or 0),
+                       tuple(my_links_of(owner) or ()))
+
+
+def _draft_sources_match(c: sqlite3.Connection, account_id: int,
+                         sources: Sequence[DraftSource]) -> bool:
+    return all(draft_source(account_id, src.appmsgid, src.task_id, conn=c) == src
+               for src in sources)
+
+
 def next_variant_no(article_id: int) -> int:
     with closing(connect()) as c:
         r = c.execute("SELECT MAX(variant_no) FROM rewrite_tasks WHERE article_id=?",
@@ -1305,44 +1351,56 @@ def list_schedules(*, status: str = "", account_id: int | None = None,
         return c.execute(sql, args).fetchall()
 
 
-def get_schedule(schedule_id: int) -> sqlite3.Row | None:
-    with closing(connect()) as c:
-        return c.execute("SELECT * FROM publish_schedules WHERE id=?",
-                         (int(schedule_id),)).fetchone()
+def get_schedule(schedule_id: int, *, conn: sqlite3.Connection | None = None
+                 ) -> sqlite3.Row | None:
+    if conn is None:
+        with closing(connect()) as c:
+            return get_schedule(schedule_id, conn=c)
+    return conn.execute("SELECT * FROM publish_schedules WHERE id=?",
+                        (int(schedule_id),)).fetchone()
+
+
+_DUE_SCHEDULE = "status='pending' AND due_at<=? AND COALESCE(next_try_at,0)<=?"
+
+
+def _claim_schedule(c: sqlite3.Connection, schedule_id: int, now: float, lease_sec: int, *,
+                    immediate: bool = False) -> sqlite3.Row | None:
+    eligible = "status IN ('pending','failed')" if immediate else _DUE_SCHEDULE
+    times = () if immediate else (now, now)
+    cur = c.execute(
+        "UPDATE publish_schedules SET status='running', lease_until=?, updated_at=?, "
+        "attempts=COALESCE(attempts,0)+1 WHERE id=? AND COALESCE(clicked_at,0)=0 "
+        f"AND {eligible}", (now + max(60, int(lease_sec)), now, schedule_id, *times),
+    )
+    return get_schedule(schedule_id, conn=c) if cur.rowcount else None
 
 
 def claim_due(limit: int = 5, lease_sec: int = 900) -> list[sqlite3.Row]:
-    """抢占到点的任务：改成 running + 写租约，返回被这条进程抢到的行。
-
-    ★ 只抢 status='pending' 的行，且 next_try_at 用 `(next_try_at=0 OR
-      next_try_at<=now)` 判断 —— 不用 COALESCE：0 是"没排重试"，如果让它
-      回落到 due_at（可能早就过了），失败后下一轮会立刻再跑，退避形同虚设。
-    """
-    now = time.time()
-    ids: list[int] = []
+    """只抢未标记提交且已到期的任务；选中和抢占在同一事务内。"""
+    claimed = []
     with session() as c:
+        c.execute("BEGIN IMMEDIATE")
+        now = time.time()
         rows = c.execute(
-            "SELECT id FROM publish_schedules "
-            "WHERE status='pending' AND due_at<=? "
-            "  AND (next_try_at=0 OR next_try_at<=?) "
-            "ORDER BY due_at ASC LIMIT ?",
+            f"SELECT id FROM publish_schedules WHERE {_DUE_SCHEDULE} "
+            "AND COALESCE(clicked_at,0)=0 ORDER BY due_at, id LIMIT ?",
             (now, now, max(1, int(limit))),
         ).fetchall()
-        for r in rows:
-            # 逐条 CAS：抢到才执行，抢不到(别的进程刚拿走)直接跳过
-            cur = c.execute(
-                "UPDATE publish_schedules SET status='running', lease_until=?, "
-                "updated_at=? WHERE id=? AND status='pending'",
-                (now + max(60, int(lease_sec)), now, int(r["id"])),
-            )
-            if cur.rowcount:
-                ids.append(int(r["id"]))
-        if not ids:
-            return []
-        return c.execute(
-            f"SELECT * FROM publish_schedules WHERE id IN ({','.join('?' * len(ids))}) "
-            "ORDER BY due_at ASC", ids,
-        ).fetchall()
+        for row in rows:
+            claimed_row = _claim_schedule(c, row["id"], now, lease_sec)
+            if claimed_row is not None:
+                claimed.append(claimed_row)
+    return claimed
+
+
+def claim_schedule_now(schedule_id: int, lease_sec: int = 900) -> sqlite3.Row | None:
+    """立即执行忽略到期与退避；不抢已标记、在途或结果不确定的任务。"""
+    try:
+        with session() as c:
+            c.execute("BEGIN IMMEDIATE")
+            return _claim_schedule(c, int(schedule_id), time.time(), lease_sec, immediate=True)
+    except sqlite3.IntegrityError:
+        return None  # ux_publish_active：同号同稿另有在途任务
 
 
 def recover_stale() -> int:
@@ -1355,48 +1413,63 @@ def recover_stale() -> int:
         cur = c.execute(
             "UPDATE publish_schedules SET status='unknown', "
             "last_error='进程在发表过程中退出，已点过提交时可能已发出，请人工核对', "
-            "result='stale-recovered', updated_at=? "
-            "WHERE status='running' AND (lease_until=0 OR lease_until<?)",
+            "result='stale-recovered', lease_until=0, next_try_at=0, updated_at=? "
+            "WHERE status='running' AND COALESCE(lease_until,0)<=?",
             (now, now),
         )
         return int(cur.rowcount or 0)
 
 
-def mark_schedule(schedule_id: int, *, status: str | None = None,
-                  clicked: bool = False, attempts: int | None = None,
-                  next_try_at: float | None = None, last_error: str | None = None,
-                  result: str | None = None, sent: bool = False) -> None:
-    """更新定时发表的状态字段（只改传进来的项）。"""
-    sets: list[str] = []
-    args: list = []
-    if status is not None:
-        sets.append("status=?")
-        args.append(status)
-    if clicked:
-        sets.append("clicked_at=?")
-        args.append(time.time())
-    if attempts is not None:
-        sets.append("attempts=?")
-        args.append(int(attempts))
-    if next_try_at is not None:
-        sets.append("next_try_at=?")
-        args.append(float(next_try_at))
-    if last_error is not None:
-        sets.append("last_error=?")
-        args.append(last_error[:2000])
-    if result is not None:
-        sets.append("result=?")
-        args.append(result[:2000])
-    if sent:
-        sets.append("sent_at=?")
-        args.append(time.time())
-    if not sets:
-        return
-    sets.append("updated_at=?")
-    args.append(time.time())
-    args.append(int(schedule_id))
+_LIVE_SCHEDULE = "id=? AND status='running' AND attempts=? AND lease_until=? AND lease_until>?"
+
+
+def _lease_args(claim: sqlite3.Row, now: float) -> tuple[int, int, float, float]:
+    return claim["id"], claim["attempts"], claim["lease_until"], now
+
+
+def record_schedule_click(claim: sqlite3.Row, *,
+                          sources: Sequence[DraftSource] = ()) -> bool:
+    """持有有效租约且此前未标记才能首次写入；本篇来源在同一事务内复核。"""
     with session() as c:
-        c.execute(f"UPDATE publish_schedules SET {', '.join(sets)} WHERE id=?", args)
+        c.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        if sources and not _draft_sources_match(c, int(claim["account_id"]), sources):
+            return False
+        cur = c.execute(
+            "UPDATE publish_schedules SET clicked_at=?, updated_at=? "
+            f"WHERE {_LIVE_SCHEDULE} AND COALESCE(clicked_at,0)=0",
+            (now, now, *_lease_args(claim, now)),
+        )
+        return cur.rowcount == 1
+
+
+def finish_schedule(claim: sqlite3.Row, *, verdict: str, clicked: bool = False,
+                    retry_at: float = 0, last_error: str = "", result: str = "") -> bool:
+    """提交本次结果；只能由当前租约持有人收尾，退避以库内点击标记为准。"""
+    with session() as c:
+        c.execute("BEGIN IMMEDIATE")
+        now = time.time()
+        row = c.execute(f"SELECT clicked_at FROM publish_schedules WHERE {_LIVE_SCHEDULE}",
+                        _lease_args(claim, now)).fetchone()
+        if row is None:
+            return False
+        # 浏览器报告点过而库内还没有标记时，保守地补写，绝不重排。
+        clicked_at = float(row["clicked_at"] or 0) or (now if clicked else 0)
+        if verdict == "sent":
+            status = "sent"
+        elif verdict == "failed":
+            status = "pending" if retry_at and not clicked_at else "failed"
+        elif verdict == "blocked" and not clicked_at:
+            status = "failed"
+        else:
+            status = "unknown"
+        c.execute(
+            "UPDATE publish_schedules SET status=?, clicked_at=?, lease_until=0, "
+            "next_try_at=?, sent_at=?, last_error=?, result=?, updated_at=? WHERE id=?",
+            (status, clicked_at, retry_at if status == "pending" else 0,
+             now if status == "sent" else 0, last_error[:2000], result[:2000], now, claim["id"]),
+        )
+        return True
 
 
 def cancel_schedule(schedule_id: int) -> bool:
@@ -1476,31 +1549,40 @@ def get_merge_batch_by_id(batch_id: int) -> sqlite3.Row | None:
                          (int(batch_id),)).fetchone()
 
 
-def merge_batches_for_draft(account_id: int, appmsgid: str) -> list[sqlite3.Row]:
+def merge_batches_for_draft(account_id: int, appmsgid: str, *,
+                            conn: sqlite3.Connection | None = None) -> list[sqlite3.Row]:
     """按号查稿；两行就足以判定绑定不唯一。"""
-    with closing(connect()) as c:
-        return c.execute(
-            "SELECT * FROM merge_batches WHERE account_id=? AND merged_appmsgid=? LIMIT 2",
-            (account_id, appmsgid)).fetchall()
+    if conn is None:
+        with closing(connect()) as c:
+            return merge_batches_for_draft(account_id, appmsgid, conn=c)
+    return conn.execute(
+        "SELECT * FROM merge_batches WHERE account_id=? AND merged_appmsgid=? LIMIT 2",
+        (account_id, appmsgid)).fetchall()
 
 
 def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: str,
                                 due_at: float, title: str, notify: bool,
-                                task_ids: list[int], source_appmsgids: list[str],
-                                item_binding: str) -> int:
-    """原子登记已核实的逐篇绑定和排程；任一冲突都回滚，返回 0。"""
-    if (not item_binding or not task_ids or len(task_ids) != len(source_appmsgids)
-            or not appmsgid or appmsgid in source_appmsgids):
+                                sources: Sequence[DraftSource], item_binding: str) -> int:
+    """同一写事务内确认原稿来源未变，再一起登记绑定与排程。
+
+    来源已变化时抛 `DraftSourceChanged`；其余唯一约束冲突回滚并返回 0。
+    """
+    tasks = [src.task_id for src in sources]
+    drafts = [src.appmsgid for src in sources]
+    if (not item_binding or not tasks or not appmsgid or appmsgid in drafts
+            or len(set(tasks)) != len(tasks) or len(set(drafts)) != len(drafts)):
         return 0
-    sources = ",".join(map(str, task_ids))
+    task_ids = ",".join(map(str, tasks))
     try:
         with session() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if not _draft_sources_match(c, account_id, sources):
+                raise DraftSourceChanged("合并回读后原稿的归属或白名单已变化")
             sid = _insert_schedule(
                 c, account_id=account_id, appmsgid=appmsgid, due_at=due_at,
-                task_id=task_ids[0], title=title, notify=notify,
-                source_task_ids=sources, created_by="merge_scheduler")
-            if c.execute("SELECT 1 FROM merge_batches WHERE account_id=? AND merged_appmsgid=?",
-                         (account_id, appmsgid)).fetchone():
+                task_id=tasks[0], title=title, notify=notify,
+                source_task_ids=task_ids, created_by="merge_scheduler")
+            if merge_batches_for_draft(account_id, appmsgid, conn=c):
                 raise sqlite3.IntegrityError("草稿已绑定其他批次")
             now = time.time()
             c.execute(
@@ -1508,12 +1590,44 @@ def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: s
                 "(account_id, merge_date, item_count, source_task_ids, source_appmsgids, "
                 " merged_appmsgid, item_binding, schedule_id, status, created_at, updated_at) "
                 "VALUES (?,?,?,?,?,?,?,?,'scheduled',?,?)",
-                (account_id, merge_date, len(task_ids), sources, ",".join(source_appmsgids),
+                (account_id, merge_date, len(tasks), task_ids, ",".join(drafts),
                  appmsgid, item_binding, sid, now, now),
             )
             return sid
     except sqlite3.IntegrityError:
         return 0
+
+
+def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
+                        sources: Sequence[DraftSource], item_binding: str) -> bool:
+    """清理原稿前复核整批；绑定已失效时只取消尚未领取且未标记的合并排程。"""
+    if not sources or not item_binding:
+        return False
+    with session() as c:
+        c.execute("BEGIN IMMEDIATE")
+        schedule = get_schedule(schedule_id, conn=c)
+        if (schedule is None or schedule["account_id"] != account_id
+                or schedule["appmsgid"] != appmsgid or schedule["created_by"] != "merge_scheduler"
+                or schedule["status"] != "pending" or schedule["clicked_at"]):
+            return False
+        batches = merge_batches_for_draft(account_id, appmsgid, conn=c)
+        tasks = ",".join(str(src.task_id) for src in sources)
+        drafts = ",".join(src.appmsgid for src in sources)
+        if (len(batches) == 1 and batches[0]["schedule_id"] == schedule_id
+                and batches[0]["status"] == "scheduled" and batches[0]["item_binding"] == item_binding
+                and batches[0]["item_count"] == len(sources) and schedule["task_id"] == sources[0].task_id
+                and batches[0]["source_appmsgids"] == drafts
+                and batches[0]["source_task_ids"] == schedule["source_task_ids"] == tasks
+                and _draft_sources_match(c, account_id, sources)):
+            return True
+        reason = "合并原稿归属或排程绑定已变化，停止清理及自动发表"
+        now = time.time()
+        c.execute("UPDATE publish_schedules SET status='canceled', last_error=?, updated_at=? WHERE id=?",
+                  (reason, now, schedule_id))
+        c.execute("UPDATE merge_batches SET status='failed', error=?, updated_at=? "
+                  "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? AND status='scheduled'",
+                  (reason, now, account_id, appmsgid, schedule_id))
+        return False
 
 
 def list_merge_batches(*, date: str = "", status: str = "",

@@ -16,11 +16,11 @@ import pytest
 
 import main as cli
 from core.constants import find_pan_urls, is_pan_url, normalize_pan, pan_identity
-from core.db import Task
+from core.db import DraftSource, Task
 from pipeline import link_swap
 from publishers.mp_editor_snapshot import EditorItem
 from publishers.mp_link_targets import LinkAudit, LinkError
-from publishers.mp_publish_links import ItemSource, audit_item
+from publishers.mp_publish_links import audit_item
 from sources.redian_source import _split_links
 
 MINE = "https://pan.quark.cn/s/5433e7a8a3b3"
@@ -517,7 +517,7 @@ def test_publish_audits_non_body_fields(field: str, label: str):
     values = dict(title="自家资料", content="<p>正文</p>", digest="", author="", source_url="")
     values[field] = "https://other.example.test/share"
     with pytest.raises(LinkError, match=label):
-        audit_item(EditorItem(**values), ItemSource(1, "100", 9, (OWNED_SHARE,)))
+        audit_item(EditorItem(**values), DraftSource(1, "100", 9, (OWNED_SHARE,)))
 
 
 if __name__ == "__main__":

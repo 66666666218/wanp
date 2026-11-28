@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from config.settings import settings
+from core.db import DraftSource
 from core.log import log as _log
 from publishers import mp_draft, mp_store
 from publishers.mp_editor_snapshot import (
@@ -495,15 +496,15 @@ def _http_precheck(acct: MPAccount, appmsgid: str) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------- 浏览器
-def _audit_editor(snapshot: EditorSnapshot, expected_title: str,
-                  task_id: int, schedule_id: int, res: PublishResult) -> tuple[int, ...]:
+def _audit_editor(snapshot: EditorSnapshot, expected_title: str, task_id: int,
+                  schedule_id: int, res: PublishResult) -> tuple[DraftSource | None, ...]:
     from pipeline import filters
 
     if expected_title and snapshot.items[0].title.strip() != expected_title.strip():
         res.step = "标题核对"
         raise SnapshotError("第 1 篇：标题与入表快照不一致")
     res.step = "逐篇链接校验"
-    article_ids = audit_snapshot(snapshot, task_id=task_id, schedule_id=schedule_id)
+    sources = audit_snapshot(snapshot, task_id=task_id, schedule_id=schedule_id)
     res.step = "内容红线"
     for i, item in enumerate(snapshot.items, 1):
         try:
@@ -512,7 +513,7 @@ def _audit_editor(snapshot: EditorSnapshot, expected_title: str,
             raise SnapshotError(f"第 {i} 篇：无法完成内容红线检查") from None
         if banned:
             raise SnapshotError(f"第 {i} 篇：标题触发内容红线")
-    return article_ids
+    return sources
 
 
 def _authorize_editor(snapshot: EditorSnapshot, article_ids: tuple[int, ...], mode: str) -> None:
@@ -555,7 +556,7 @@ def _submit_button(page: Page, mode: str) -> ElementHandle | None:
 def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                  expected_title: str = "", task_id: int = 0, schedule_id: int = 0,
                  dry_run: bool = False, notify: bool = False,
-                 on_before_click: Callable[[], None] | None = None,
+                 on_before_click: Callable[[tuple[DraftSource | None, ...]], None] | None = None,
                  timeout: int = 180, headless: bool = True,
                  screenshots: bool = True) -> PublishResult:
     """在同一编辑页全稿核验，才允许进入原有的提交和确认流程。"""
@@ -599,7 +600,7 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
 
             res.step = "编辑器快照"
             snapshot, release_readonly = load_readonly_editor(ctx, pg, acct, appmsgid)
-            article_ids = _audit_editor(snapshot, expected_title, task_id, schedule_id, res)
+            sources = _audit_editor(snapshot, expected_title, task_id, schedule_id, res)
             if dry_run:
                 res.verdict, res.step = "dry_run", "dry_run"
                 return res
@@ -613,18 +614,23 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                 return res
 
             res.step = "云授权"
-            _authorize_editor(snapshot, article_ids, mode)
+            _authorize_editor(snapshot, tuple(src.article_id if src else 0 for src in sources), mode)
             if not el.is_visible() or not el.is_enabled():
                 res.step = "提交按钮"
                 raise SnapshotError("已核对的提交按钮不可用")
             res.step = "编辑器复核"
             if read_snapshot(pg, acct, appmsgid) != snapshot:
                 raise SnapshotError("实际草稿在核验后发生变化")
+            res.step = "逐篇链接校验"
+            latest = audit_snapshot(snapshot, task_id=task_id, schedule_id=schedule_id)
+            for i, (before, after) in enumerate(zip(sources, latest, strict=True), 1):
+                if before != after:
+                    raise LinkError(f"第 {i} 篇：核验后可信来源或白名单已变化")
 
             res.step = "点击提交"
             if on_before_click is not None:
                 try:
-                    on_before_click()
+                    on_before_click(sources)
                 except Exception:  # noqa: BLE001
                     raise SnapshotError("无法记录提交标记，已停止发表") from None
             # 完成复核及提交标记才解除只读限制；已落标记后不再自动重试。
@@ -855,7 +861,7 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
 def publish(acct: MPAccount | None, appmsgid: str, mode: str = MODE_PUBLISH, *,
             expected_title: str = "", task_id: int = 0, schedule_id: int = 0,
             confirm_mass: bool = False, dry_run: bool = False, notify: bool = False,
-            on_before_click: Callable[[], None] | None = None,
+            on_before_click: Callable[[tuple[DraftSource | None, ...]], None] | None = None,
             timeout: int = 180, headless: bool = True,
             screenshots: bool = True) -> PublishResult:
     """发表/群发指定草稿；可信来源按任务身份解析，内容以实际全稿为准。

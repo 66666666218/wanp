@@ -957,13 +957,11 @@ def cmd_publish(a: argparse.Namespace) -> int:
         return 0 if res.get("ok") else 1
 
     if a.now:
-        row = db.get_schedule(int(a.now))
-        if row is None:
-            print(f"  ✗ 任务 {a.now} 不存在")
+        try:
+            res = publish_scheduler.run_now(int(a.now))
+        except publish_scheduler.ScheduleUnavailable as exc:
+            print(f"  ✗ 任务 #{a.now}：{exc}")
             return 1
-        from server.publish_scheduler import _run_one
-
-        res = _run_one(row)
         print(f"  {'✓' if res.get('ok') else '✗'} {res.get('verdict')} "
               f"{res.get('step', '')} {res.get('error', '')}")
         return 0 if res.get("ok") else 1

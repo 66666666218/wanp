@@ -19,6 +19,7 @@ import pytest
 
 from config.settings import settings
 from core import db
+from core.db import DraftSource
 from publishers import mp_draft_multi
 from publishers.mp_draft import DraftResult
 from publishers.mp_draft_multi import MultiItem
@@ -361,6 +362,17 @@ def test_merge_blocks_foreign_second_item_before_creation(merge_db, acct, monkey
     assert not created and not deleted and not db.list_schedules()
 
 
+def test_merge_blocks_claim_by_task_outside_candidate_window(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1001", age_days=7)
+    created, deleted = _fake_draft(monkeypatch)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "候选第 1 篇" in r.message and "草稿归属不唯一" in r.message
+    assert created == [] and deleted == [] and db.list_schedules() == []
+
+
 @pytest.mark.parametrize("mismatch", ["unreadable", "count", "order", "body", "identity"])
 def test_merge_readback_mismatch_preserves_all_originals(merge_db, acct, monkeypatch, mismatch: str):
     from publishers import mp_merge
@@ -403,6 +415,65 @@ def test_merge_schedule_conflict_preserves_originals(merge_db, acct, monkeypatch
     assert [row["id"] for row in db.list_schedules()] == [existing]
 
 
+@pytest.mark.parametrize(("column", "changed"), [
+    ("pushed_accounts", "1:1003"),
+    ("my_links", "https://pan.quark.cn/s/Changed"),
+    ("article_id", -9),
+])
+def test_merge_source_change_during_readback_never_schedules_or_deletes(
+    merge_db, acct, monkeypatch, column, changed,
+):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def changed_source(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        if snap.appmsgid == NEW_DRAFT:
+            with db.session() as c:
+                c.execute(f"UPDATE rewrite_tasks SET {column}=? WHERE id=2", (changed,))
+        return snap
+
+    created, deleted = _fake_draft(monkeypatch, change=changed_source)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "原稿的归属或白名单已变化" in r.message
+    assert len(created) == 1 and deleted == [] and db.list_schedules() == []
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    assert batch["status"] == "failed" and not batch["schedule_id"] and not batch["item_binding"]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_merge_checks_entire_source_set_before_deleting_any_original(merge_db, acct, monkeypatch, claimed):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def rebind_during_cleanup(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        if snap.appmsgid == "1002" and calls == 2:
+            # 模拟只读核对到次篇时才发现另一个任务占用了原稿。
+            _add_task(task_id=3, account_id=1, appmsgid="1002")
+            if claimed:
+                (row,) = db.list_schedules()
+                owner = db.claim_schedule_now(row["id"])
+                assert owner is not None and db.record_schedule_click(owner)
+        return snap
+
+    created, deleted = _fake_draft(monkeypatch, change=rebind_during_cleanup)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "已停止清理" in r.message
+    assert len(created) == 1 and deleted == [] and r.schedule_id
+    row = db.get_schedule(r.schedule_id)
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    if claimed:
+        assert row["status"] == "running" and row["clicked_at"] > 0
+        assert batch["status"] == "scheduled"
+    else:
+        assert row["status"] == "canceled" and row["clicked_at"] == 0
+        assert batch["status"] == "failed" and "归属" in row["last_error"]
+    assert db.claim_due() == [] and db.claim_schedule_now(r.schedule_id) is None
+
+
 def test_merge_preserves_original_edited_after_readback(merge_db, acct, monkeypatch):
     from publishers import mp_merge
 
@@ -416,6 +487,46 @@ def test_merge_preserves_original_edited_after_readback(merge_db, acct, monkeypa
     r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
     assert r.ok and deleted == ["1001"]
     assert r.errors == ["原草稿 1002 已变化或无法核实，已保留"]
+
+
+def test_merge_preserves_all_originals_when_merged_draft_changes_before_cleanup(
+    merge_db, acct, monkeypatch,
+):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def late_merged_edit(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        # 第 1 次是回读核实；第 2 次是删原稿前的紧邻重读。
+        if snap.appmsgid == NEW_DRAFT and calls == 2:
+            return replace(snap, items=(snap.items[0],
+                                        replace(snap.items[1], content="<p>替换</p>")))
+        return snap
+
+    created, deleted = _fake_draft(monkeypatch, change=late_merged_edit)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "合并稿在核实后" in r.message
+    assert len(created) == 1 and deleted == []
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    assert batch["status"] == "scheduled" and batch["item_binding"]
+    # 绑定仍在；到点发表前会因实际内容不符被逐篇核验拦截，不会发出去。
+    assert db.get_schedule(r.schedule_id)["status"] == "pending"
+
+
+def test_merge_rereads_each_original_immediately_before_deleting(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def late_edit(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        return replace(snap, data_seq="rev2") if snap.appmsgid == "1001" and calls == 3 else snap
+
+    _, deleted = _fake_draft(monkeypatch, change=late_edit)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and deleted == ["1002"]
+    assert r.errors == ["原草稿 1001 已变化或无法核实，已保留"]
 
 
 # ---------------------------------------------------------------- 4. 调度器闸门
@@ -524,10 +635,13 @@ def test_migration_v3_keeps_unverified_batches_unbound(merge_db):
 def test_bound_merge_rolls_back_schedule_on_batch_conflict(merge_db, day, other_draft):
     bid = db.create_merge_batch(account_id=1, merge_date=day, status="scheduled",
                                merged_appmsgid=other_draft)
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
     sid = db.create_bound_merge_schedule(
         account_id=1, merge_date="2026-11-26", appmsgid=NEW_DRAFT,
-        due_at=time.time() + 3600, title="首篇", notify=False, task_ids=[1, 2],
-        source_appmsgids=["1001", "1002"], item_binding="offline-binding",
+        due_at=time.time() + 3600, title="首篇", notify=False,
+        sources=[DraftSource(1, "1001", -1, ()), DraftSource(2, "1002", -2, ())],
+        item_binding="offline-binding",
     )
     assert sid == 0 and not db.list_schedules()
     assert [row["id"] for row in db.list_merge_batches()] == [bid]

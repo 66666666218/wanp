@@ -35,7 +35,7 @@ function Result({ item }: { item: PublishSchedule }) {
   return (
     <td>
       <Tag kind={st.k}>{st.t}</Tag>
-      {item.clicked && <span title="已点过提交按钮，不会再自动重试"><Tag kind="warn">已点提交</Tag></span>}
+      {item.clicked && <span title="点击前已写入提交标记，不能重复执行"><Tag kind="warn">已标记提交</Tag></span>}
       {item.status === "unknown" && (
         <div style={{ fontSize: 11.5, color: "var(--danger)", marginTop: 4 }}>
           去公众号后台核对是否已发出，<b>不要直接重发</b>
@@ -271,13 +271,14 @@ export default function Publish() {
     const ok = window.confirm(
       `立即执行会**真的把文章发出去**（${MODE_TAG[it.mode] || it.mode}）。\n\n` +
       `标题：${it.title || it.appmsgid}\n` +
-      "执行后不管成功与否都不会自动重发；如果结果未知，需要你去公众号后台人工核对。\n\n确定现在执行？",
+      "只有确定未点击且可重试的失败才会自动重试；结果未知请到公众号后台核对，勿直接重发。\n\n确定现在执行？",
     );
     if (!ok) return;
     act(it.id, () => api.runPublishNow(it.id), (r) => {
       const v = (r as { verdict?: string }).verdict || "";
       return `任务 ${it.id} 执行完毕：${
-        v === "sent" ? "已发出" : v === "unknown" ? "结果未知（去后台核对，勿重发）" : "未发出"
+        v === "sent" ? "已发出" : v === "unknown" ? "结果未知（去后台核对，勿重发）" :
+          v === "blocked" ? "被拦截（查看任务状态）" : "未完成"
       }`;
     });
   };
@@ -400,7 +401,7 @@ export default function Publish() {
                     <Result item={it} />
                     <td>
                       <div className="row tight">
-                        {it.status !== "sent" && it.status !== "running" && (
+                        {!it.clicked && (pending || it.status === "failed") && (
                           <button className="btn danger sm" disabled={busy === it.id || !status?.enabled}
                             title={status?.enabled ? "立刻真的发出去" : "总开关关闭，不能执行"}
                             onClick={() => runNow(it)}>

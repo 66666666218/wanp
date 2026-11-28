@@ -28,6 +28,7 @@ from typing import Any
 
 from config.settings import settings
 from core import db
+from core.db import DraftSource
 from core.log import log as _log
 from publishers import mp_draft, mp_draft_multi
 from publishers.mp_draft_multi import MultiItem
@@ -38,7 +39,7 @@ from publishers.mp_editor_snapshot import (
     valid_draft_id,
 )
 from publishers.mp_link_targets import LinkError
-from publishers.mp_publish_links import ItemSource, audit_item, item_binding, task_source
+from publishers.mp_publish_links import audit_item, item_binding, task_source
 from publishers.mp_session import MPAccount
 
 
@@ -102,7 +103,7 @@ def collect_candidates(acct: MPAccount, *, limit: int,
 
 
 def _read_candidates(acct: MPAccount, cands: list[MergeCandidate]
-                     ) -> tuple[list[EditorSnapshot], list[ItemSource]]:
+                     ) -> tuple[list[EditorSnapshot], list[DraftSource]]:
     account_id = int(acct.id or 0)
     snapshots, sources = [], []
     if len({cand.appmsgid for cand in cands}) != len(cands):
@@ -126,7 +127,7 @@ def _read_candidates(acct: MPAccount, cands: list[MergeCandidate]
 
 
 def _verify_merged(acct: MPAccount, appmsgid: str, originals: list[EditorSnapshot],
-                   sources: list[ItemSource]) -> EditorSnapshot:
+                   sources: list[DraftSource]) -> EditorSnapshot:
     live = read_draft_snapshot(acct, appmsgid)
     if (live.account_id != int(acct.id or 0) or live.appmsgid != appmsgid
             or len(live.items) != len(originals)):
@@ -186,7 +187,7 @@ def _parse_day(s: str):
     return _dt.date.fromisoformat(s)
 
 
-def _record_failed_merge(result: MergeResult, day: str, sources: list[ItemSource]) -> None:
+def _record_failed_merge(result: MergeResult, day: str, sources: list[DraftSource]) -> None:
     """已尝试建稿的失败占住今日批次，避免下轮重复创建。"""
     result.status = "failed"
     try:
@@ -200,8 +201,8 @@ def _record_failed_merge(result: MergeResult, day: str, sources: list[ItemSource
 
 
 def _create_and_schedule(acct: MPAccount, result: MergeResult, day: str, items: list[MultiItem],
-                         originals: list[EditorSnapshot], sources: list[ItemSource], *,
-                         due_at: float, notify: bool) -> None:
+                         originals: list[EditorSnapshot], sources: list[DraftSource], *,
+                         due_at: float, notify: bool) -> tuple[str, EditorSnapshot]:
     try:
         created = mp_draft_multi.create_multi_draft(acct, items)
     except Exception:  # noqa: BLE001 - 可能已经建稿，不自动再建
@@ -214,29 +215,65 @@ def _create_and_schedule(acct: MPAccount, result: MergeResult, day: str, items: 
     result.merged_appmsgid = draft
     live = _verify_merged(acct, draft, originals, sources)
     try:
+        binding = item_binding(live, sources)
         result.schedule_id = db.create_bound_merge_schedule(
             account_id=result.account_id, merge_date=day, appmsgid=draft,
             due_at=due_at, title=live.items[0].title, notify=notify,
-            task_ids=[src.task_id for src in sources],
-            source_appmsgids=[src.appmsgid for src in sources],
-            item_binding=item_binding(live, sources))
+            sources=sources, item_binding=binding)
+    except db.DraftSourceChanged as exc:
+        raise SnapshotError(str(exc)) from None
     except Exception:  # noqa: BLE001 - 不暴露快照或数据库细节
         raise SnapshotError("无法登记合并稿的逐篇绑定和定时任务") from None
     if not result.schedule_id:
         raise SnapshotError("登记合并稿及定时任务冲突")
+    return binding, live
 
 
-def _delete_originals(acct: MPAccount, originals: list[EditorSnapshot], result: MergeResult) -> None:
-    # 合并期间可能有人修改原稿；不删除无法再核对的原单篇。
-    for original in originals:
+def _original_unchanged(acct: MPAccount, original: EditorSnapshot, result: MergeResult) -> bool:
+    draft = original.appmsgid
+    try:
+        if read_draft_snapshot(acct, draft) == original:
+            return True
+    except SnapshotError:
+        pass
+    result.errors.append(f"原草稿 {draft} 已变化或无法核实，已保留")
+    return False
+
+
+def _check_cleanup_binding(result: MergeResult, sources: list[DraftSource], binding: str) -> None:
+    try:
+        ready = db.merge_cleanup_ready(
+            result.account_id, result.merged_appmsgid, result.schedule_id,
+            sources=sources, item_binding=binding)
+    except Exception:  # noqa: BLE001 - 读不到绑定就不删
+        raise SnapshotError("无法核对合并排程和原稿归属") from None
+    if not ready:
+        raise SnapshotError("原稿归属或合并排程已变化")
+
+
+def _merged_unchanged(acct: MPAccount, merged: EditorSnapshot) -> bool:
+    try:
+        return read_draft_snapshot(acct, merged.appmsgid) == merged
+    except SnapshotError:
+        return False
+
+
+def _delete_originals(acct: MPAccount, originals: list[EditorSnapshot], merged: EditorSnapshot,
+                      result: MergeResult, sources: list[DraftSource], binding: str) -> None:
+    # 先读完再查整批归属，避免读到次篇时才发现不应清理首篇。
+    candidates = [original for original in originals if _original_unchanged(acct, original, result)]
+    _check_cleanup_binding(result, sources, binding)
+    for original in candidates:
+        if len(originals) > 1:
+            # 多篇检查或前次删除可能耗时，紧邻删除时再查本篇。
+            unchanged = _original_unchanged(acct, original, result)
+            _check_cleanup_binding(result, sources, binding)
+            if not unchanged:
+                continue
+        # 回读后的合并稿也可能被改；临删前还没改才允许删原稿。
+        if not _merged_unchanged(acct, merged):
+            raise SnapshotError("合并稿在核实后已变化或无法核实")
         draft = original.appmsgid
-        try:
-            unchanged = read_draft_snapshot(acct, draft) == original
-        except SnapshotError:
-            unchanged = False
-        if not unchanged:
-            result.errors.append(f"原草稿 {draft} 已变化或无法核实，已保留")
-            continue
         try:
             deleted = mp_draft.delete_draft(acct, draft)
             if deleted.ok:
@@ -285,13 +322,18 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
     if ori_applied:
         items[0].extra["applyori"] = "1"
     try:
-        _create_and_schedule(acct, r, today, items, originals, sources, due_at=due_at, notify=notify)
+        binding, live = _create_and_schedule(acct, r, today, items, originals, sources,
+                                             due_at=due_at, notify=notify)
     except SnapshotError as exc:
         r.message = f"{exc}；原单篇草稿已保留"
         _record_failed_merge(r, today, sources)
         return r
 
-    _delete_originals(acct, originals, r)
+    try:
+        _delete_originals(acct, originals, live, r, sources, binding)
+    except SnapshotError as exc:
+        r.status, r.message = "failed", f"{exc}；已停止清理剩余原稿，请核对合并任务"
+        return r
     r.ok, r.status = True, "merged"
     r.message = (f"{acct.label} 已合并 {len(items)} 篇 → 草稿 {r.merged_appmsgid}"
                  f"，删原稿 {len(r.deleted)} 篇，定时 {r.schedule_id}"

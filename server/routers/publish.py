@@ -137,19 +137,13 @@ def cancel_schedule(sid: int, request: Request) -> dict:
 
 @router.post("/publish/schedules/{sid}/now")
 def run_now(sid: int, request: Request) -> dict:
-    """立即执行一条任务（同步返回结果，供人工确认用）。
-
-    与定时任务共用发表前逐篇链接校验；校验被拦截时不会点击或自动重试。
-    """
+    """原子领取一条未提交的任务，执行逐篇核验后同步返回。"""
     _require_enabled()
-    row = db.get_schedule(sid)
-    if row is None:
-        raise HTTPException(404, detail="任务不存在")
-    if row["status"] in ("sent", "running"):
-        raise HTTPException(409, detail=f"任务当前是 {row['status']}，不能重复执行")
-    from server.publish_scheduler import _run_one
-
-    res = _run_one(row)
+    try:
+        res = publish_scheduler.run_now(sid)
+    except publish_scheduler.ScheduleUnavailable as exc:
+        status = {"missing": 404, "conflict": 409, "storage": 503}[exc.reason]
+        raise HTTPException(status, detail=str(exc)) from None
     team.audit(_actor(request), "publish.schedule.run_now", target=str(sid),
                detail=res.get("verdict", ""))
     return {"ok": bool(res.get("ok")), **res}
