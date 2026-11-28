@@ -167,7 +167,7 @@ class Settings:
     publish_auto_merge: bool = field(
         default_factory=lambda: _get("PUBLISH_AUTO_MERGE", "0") == "1")
     # 自动合并出来的多图文怎么发：publish=发表（默认，不推粉丝），
-    # mass=群发（推全部粉丝，每号每天一次，消耗订阅号每月 4 次额度）。
+    # mass=群发（推全部粉丝，每号每天一次；以账号实际权限为准）。
     publish_merge_mode: str = field(
         default_factory=lambda: (_get("PUBLISH_MERGE_MODE", "publish") or "publish").strip().lower())
     # 每天几点开始合并（本地时间 HH:MM）。到点后调度器扫一轮，每号各合一条。

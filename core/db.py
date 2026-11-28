@@ -1329,7 +1329,8 @@ def _insert_schedule(c: sqlite3.Connection, *, account_id: int, appmsgid: str,
                      confirm_mass: bool = False, notify: bool = False,
                      source_task_ids: str = "", created_by: str = "") -> int:
     mode = mode or "publish"
-    # 订阅号每天只能群发一次；同号同本地日已有群发时直接拒绝，避免到点才发现。
+    # 每个号每天只能群发一次（本机实测，以账号实际权限为准）；
+    # 同号同本地日已有群发时直接拒绝，避免到点才发现。
     if mode == "mass" and _mass_on_day(c, int(account_id or 0), float(due_at)):
         raise sqlite3.IntegrityError("同号当天已有群发任务")
     now = time.time()

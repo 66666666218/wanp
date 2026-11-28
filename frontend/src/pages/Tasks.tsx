@@ -131,7 +131,7 @@ function PublishModal({
                 发表（进推荐流，不推粉丝）
               </label>
               <label className="row tight" style={{ fontSize: 13 }}
-                title={allowMass ? "推给全部粉丝，消耗订阅号每月 4 次额度" : "PUBLISH_ALLOW_MASS=0，未开启"}>
+                title={allowMass ? "推给全部粉丝，每号每天一次（以账号实际权限为准）" : "PUBLISH_ALLOW_MASS=0，未开启"}>
                 <input type="radio" checked={mode === "mass"} disabled={!allowMass}
                   onChange={() => setMode("mass")} />
                 群发{allowMass ? "" : "（未开启）"}
@@ -157,7 +157,7 @@ function PublishModal({
           {mode === "mass" && (
             <>
               <Notice kind="warn">
-                群发会<b>推送给全部粉丝</b>，并消耗订阅号每月 4 次群发额度，
+                群发会<b>推送给全部粉丝</b>，每号每天只允许一次（以账号实际权限为准），
                 且<b>无法撤回</b>。
               </Notice>
               <label className="row tight" style={{ fontSize: 13 }}>

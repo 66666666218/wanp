@@ -185,8 +185,8 @@ function MergeCard() {
 
           {status.mode === "mass" && (
             <Notice kind="err">
-              自动合并已配置为<b>群发</b>：到点会把合并稿推给全部粉丝，
-              消耗订阅号每月 4 次群发额度；每号每天只允许一次群发。
+              自动合并已配置为<b>群发</b>：到点会把合并稿推给全部粉丝；
+              每号每天只允许一次群发，频率以账号实际权限为准。
             </Notice>
           )}
 
@@ -364,8 +364,9 @@ export default function Publish() {
             )}
             {status.enabled && !status.allow_mass && (
               <Notice>
-                群发<b>未开启</b>：只能建「发表」任务。群发会推给全部粉丝并消耗订阅号每月 4 次额度，
-                确需开启再设 <code>PUBLISH_ALLOW_MASS=1</code>，且每条任务仍要单独勾选确认。
+                群发<b>未开启</b>：只能建「发表」任务。群发会推给全部粉丝，
+                每号每天一次（以账号实际权限为准）；确需开启再设 <code>PUBLISH_ALLOW_MASS=1</code>，
+                且每条任务仍要单独勾选确认。
               </Notice>
             )}
             {status.last_error && <Notice kind="err">上一轮调度异常：{status.last_error}</Notice>}

@@ -84,8 +84,8 @@ def create_schedule(body: PublishScheduleIn, request: Request) -> dict:
         if not getattr(settings, "publish_allow_mass", False):
             raise HTTPException(
                 409,
-                detail="群发未开启（PUBLISH_ALLOW_MASS=0）。群发会推给全部粉丝并"
-                       "消耗订阅号每月 4 次额度；确认要开后设 PUBLISH_ALLOW_MASS=1。",
+                detail="群发未开启（PUBLISH_ALLOW_MASS=0）。群发会推给全部粉丝，"
+                       "每号每天一次（以账号实际权限为准）；确认要开后设 PUBLISH_ALLOW_MASS=1。",
             )
         if not body.confirm_mass:
             raise HTTPException(400, detail="群发必须显式确认（confirm_mass=true）")

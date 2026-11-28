@@ -199,8 +199,8 @@ class AlertMuteIn(BaseModel):
 class PublishScheduleIn(BaseModel):
     """建一条定时发表。
 
-    ★ mode=mass 时必须同时给 confirm_mass=true —— 群发推全部粉丝且消耗
-      订阅号每月 4 次额度，要求前端做二次勾选，后端再校验一次。
+    ★ mode=mass 时必须同时给 confirm_mass=true —— 群发推全部粉丝，
+      每号每天一次（以账号实际权限为准），要求前端做二次勾选，后端再校验一次。
     """
 
     account_id: int = Field(0, description="目标公众号 id；0 = 默认 mp 号")

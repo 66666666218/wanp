@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from playwright.sync_api import ElementHandle, Page
 
 MODE_PUBLISH = "publish"   # 发表: 进推荐流, 不推粉丝, 不占群发额度
-MODE_MASS = "mass"         # 群发: 推全部粉丝, 订阅号每月 4 次
+MODE_MASS = "mass"         # 群发: 推全部粉丝, 每号每天一次（以账号实际权限为准）
 MODES = (MODE_PUBLISH, MODE_MASS)
 
 #: 编辑器里的两个真实提交按钮(证据: logs/appmsg_edit_v2_gray_fe.js)
@@ -431,7 +431,7 @@ def preflight(acct: MPAccount, appmsgid: str, mode: str, *,
         if not getattr(settings, "publish_allow_mass", False):
             return _blocked(
                 "开关", "群发未开启（PUBLISH_ALLOW_MASS=0）", acct, mode, appmsgid,
-                hint="群发会推给全部粉丝且消耗每月 4 次额度；确认要开后设 PUBLISH_ALLOW_MASS=1")
+                hint="群发会推给全部粉丝，每号每天一次（以账号实际权限为准）；确认要开后设 PUBLISH_ALLOW_MASS=1")
         if not confirm_mass:
             return _blocked("群发确认", "群发必须逐条显式确认", acct, mode, appmsgid)
 

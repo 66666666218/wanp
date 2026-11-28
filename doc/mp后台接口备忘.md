@@ -140,7 +140,7 @@ window.wx.cgiData = {
 | 动作 | 选择器 | 特性 |
 |---|---|---|
 | 发表（进推荐流、不推粉丝、不占额度） | `#js_publish_freely` | 响应留在原页 |
-| 群发（推全部粉丝、订阅号每月 4 次） | `#js_send` | 通过后**整页跳转** `/cgi-bin/masssendpage?t=mass/send&type=10&appmsgid=` |
+| 群发（推全部粉丝；频率以账号实际权限为准，本机实测每号每天一次） | `#js_send` | 通过后**整页跳转** `/cgi-bin/masssendpage?t=mass/send&type=10&appmsgid=` |
 
 `#js_send` 比保存多三道：头像昵称完整性校验（`showProfileCompleteDialog`）→ 法务自检 →
 首次 `setprotocolsign`。任一弹窗出现都不要硬点，记文案后中止。
@@ -218,7 +218,7 @@ python tools/probe_publish.py --account 1 --appmsgid <id> --headless
 |---|---|
 | 控件 | `label.weui-desktop-switch`（`aria/on` 判断 `weui-desktop-switch__checked` class）—— 与 `_NOTIFY_JS` 候选一致 |
 | 文案 | 邻近文本就是「群发通知」，另有「分组通知」「定时发表」两个开关同窗 |
-| **额度** | 窗里明示「**今天还有1次通知次数**」—— 是**每日通知额度**，不是每月 4 次的群发额度；`_NOTIFY_JS` 见「还有0次」不点只落 hint |
+| **额度** | 窗里明示「**今天还有1次通知次数**」—— 是**每日通知额度**，不是群发次数额度；`_NOTIFY_JS` 见「还有0次」不点只落 hint |
 | 弹窗按钮 | `发表` / `取消`（`CONFIRM_WORDS` 已覆盖） |
 
 发表流程实测还有两道关卡（均已处理）：
@@ -297,7 +297,8 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 全库全局唯一。同一成稿即使投到多个号，也只有第一个号能声明原创；后合并到它时跳过，
 不会出现同一作品两次原创。
 
-**群发频率**（用户指令 2026-11-28：每天第一次都可以）：订阅号每号每天只能群发一次。
+**群发频率**（用户指令 2026-11-28：每天第一次都可以）：每个号每天只能群发一次
+（本机实测；平台规则以账号实际权限为准）。
 `PUBLISH_MERGE_MODE=mass` 时，自动合并排 `mass` + `confirm_mass=1`；建排程时拒绝
 同号同本地日的第二条群发，合并前也会先查当天是否已有群发任务。
 
