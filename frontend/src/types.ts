@@ -887,6 +887,8 @@ export interface MergeStatus {
   enabled: boolean;
   auto_merge: boolean;
   allow_freepublish: boolean;
+  allow_mass: boolean;
+  mode: "publish" | "mass";
   merge_at: string;
   send_at: string;
   merge_max: number;

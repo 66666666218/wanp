@@ -293,6 +293,14 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 `PUBLISH_ORI_PER_WEEK`（默认 2）天 —— 同一周内结果一致，命中才给**首篇**置
 `applyori=1`（经 `MultiItem.extra` 覆盖模板 `applyori{i}`）。
 
+**作品不重复**（用户指令 2026-11-28）：`orig_declarations` 以成稿 `task_id` 为主键，
+全库全局唯一。同一成稿即使投到多个号，也只有第一个号能声明原创；后合并到它时跳过，
+不会出现同一作品两次原创。
+
+**群发频率**（用户指令 2026-11-28：每天第一次都可以）：订阅号每号每天只能群发一次。
+`PUBLISH_MERGE_MODE=mass` 时，自动合并排 `mass` + `confirm_mass=1`；建排程时拒绝
+同号同本地日的第二条群发，合并前也会先查当天是否已有群发任务。
+
 ## 错误码
 | 码 | 含义 | 处理 |
 |---|---|---|

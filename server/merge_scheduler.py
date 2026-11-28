@@ -28,10 +28,17 @@ from core import db
 from core.log import log as _log
 
 
+def _merge_mode() -> str:
+    mode = str(getattr(settings, "publish_merge_mode", "publish") or "").strip().lower()
+    return "mass" if mode == "mass" else "publish"
+
+
 def _enabled() -> bool:
-    """总开关。需要两个开关同时为真：自动合并 + 允许发表。"""
-    return (bool(getattr(settings, "publish_auto_merge", False))
-            and bool(getattr(settings, "wx_allow_freepublish", False)))
+    """总开关。自动合并 + 允许发表；群发模式还要允许群发。"""
+    if not (bool(getattr(settings, "publish_auto_merge", False))
+            and bool(getattr(settings, "wx_allow_freepublish", False))):
+        return False
+    return _merge_mode() != "mass" or bool(getattr(settings, "publish_allow_mass", False))
 
 
 def _scan_sec() -> int:
@@ -122,6 +129,8 @@ class MergeScheduler:
             "enabled": self.enabled(),
             "auto_merge": bool(getattr(settings, "publish_auto_merge", False)),
             "allow_freepublish": bool(getattr(settings, "wx_allow_freepublish", False)),
+            "allow_mass": bool(getattr(settings, "publish_allow_mass", False)),
+            "mode": _merge_mode(),
             "merge_at": f"{mh:02d}:{mm:02d}",
             "send_at": f"{sh:02d}:{sm:02d}",
             "merge_max": int(getattr(settings, "publish_merge_max", 8) or 8),
@@ -138,10 +147,11 @@ class MergeScheduler:
             "last_results": list(self._last_results),
             "stats": stats,
             "note": (
-                "每日自动合并已开启：到点把各号未合并的成稿合成一条多图文并排定时。"
+                "每日自动合并已开启：到点把各号未合并的成稿合成一条多图文，"
+                f"按「{'群发' if _merge_mode() == 'mass' else '发表'}」排定时。"
                 if self.enabled() else
-                "每日自动合并未开启（PUBLISH_AUTO_MERGE=0 或 "
-                "WX_ALLOW_FREEPUBLISH=0）：线程不运行。"
+                "每日自动合并未开启（需 PUBLISH_AUTO_MERGE=1、"
+                "WX_ALLOW_FREEPUBLISH=1；群发模式还需 PUBLISH_ALLOW_MASS=1）：线程不运行。"
             ),
         }
 

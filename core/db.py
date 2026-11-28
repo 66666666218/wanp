@@ -308,6 +308,17 @@ CREATE TABLE IF NOT EXISTS merge_batches (
 );
 CREATE INDEX IF NOT EXISTS ix_merge_date ON merge_batches(merge_date, status);
 CREATE INDEX IF NOT EXISTS ix_merge_draft ON merge_batches(account_id, merged_appmsgid);
+
+-- 原创声明去重: 一个成稿（rewrite_tasks.id）全库只允许声明一次。
+-- 同一篇即使被投到多个号，也只有第一个号能拿到原创，避免同一作品重复声明。
+CREATE TABLE IF NOT EXISTS orig_declarations (
+    task_id    INTEGER PRIMARY KEY,
+    article_id INTEGER DEFAULT 0,
+    account_id INTEGER DEFAULT 0,
+    merge_date TEXT DEFAULT '',
+    appmsgid   TEXT DEFAULT '',
+    created_at REAL
+);
 """
 
 
@@ -319,7 +330,8 @@ DEAD_RETS = (200003, 45166, 412)
 #: v2: 新增 publish_schedules（定时发表）
 #: v3: 新增 merge_batches（每日多图文合并）+ publish_schedules 两列
 #: v4: 合并批次保存已核实的有序逐篇摘要
-SCHEMA_VERSION = 4
+#: v5: 新增 orig_declarations（同一成稿全局只声明一次原创）
+SCHEMA_VERSION = 5
 
 
 def connect() -> sqlite3.Connection:
@@ -1295,11 +1307,31 @@ def pick_proxy(seed: str, group_name: str = "") -> str:
 PUBLISH_DONE = ("sent", "failed", "unknown", "canceled")
 
 
+def _mass_on_day(c: sqlite3.Connection, account_id: int, ts: float) -> bool:
+    """该号在 ts 所在的本地日是否已有未取消的群发任务。"""
+    day = time.strftime("%Y-%m-%d", time.localtime(float(ts)))
+    start = time.mktime(time.strptime(day, "%Y-%m-%d"))
+    return c.execute(
+        "SELECT 1 FROM publish_schedules WHERE account_id=? AND mode='mass' "
+        "AND status<>'canceled' AND due_at>=? AND due_at<? LIMIT 1",
+        (int(account_id or 0), start, start + 86400),
+    ).fetchone() is not None
+
+
+def mass_on_day(account_id: int, ts: float) -> bool:
+    with closing(connect()) as c:
+        return _mass_on_day(c, int(account_id or 0), float(ts))
+
+
 def _insert_schedule(c: sqlite3.Connection, *, account_id: int, appmsgid: str,
                      due_at: float, task_id: int = 0, article_id: int = 0,
                      html_path: str = "", title: str = "", mode: str = "publish",
                      confirm_mass: bool = False, notify: bool = False,
                      source_task_ids: str = "", created_by: str = "") -> int:
+    mode = mode or "publish"
+    # 订阅号每天只能群发一次；同号同本地日已有群发时直接拒绝，避免到点才发现。
+    if mode == "mass" and _mass_on_day(c, int(account_id or 0), float(due_at)):
+        raise sqlite3.IntegrityError("同号当天已有群发任务")
     now = time.time()
     cur = c.execute(
         "INSERT INTO publish_schedules "
@@ -1560,9 +1592,27 @@ def merge_batches_for_draft(account_id: int, appmsgid: str, *,
         (account_id, appmsgid)).fetchall()
 
 
+def claim_original(task_id: int, *, article_id: int = 0, account_id: int = 0,
+                   merge_date: str = "") -> bool:
+    """全局认领一次原创声明；同一成稿重复认领返回 False。"""
+    if int(task_id or 0) <= 0:
+        return False
+    with session() as c:
+        cur = c.execute(
+            "INSERT OR IGNORE INTO orig_declarations "
+            "(task_id, article_id, account_id, merge_date, appmsgid, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (int(task_id), int(article_id or 0), int(account_id or 0),
+             merge_date or "", "", time.time()),
+        )
+        return int(cur.rowcount or 0) == 1
+
+
 def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: str,
                                 due_at: float, title: str, notify: bool,
-                                sources: Sequence[DraftSource], item_binding: str) -> int:
+                                sources: Sequence[DraftSource], item_binding: str,
+                                mode: str = "publish",
+                                confirm_mass: bool = False) -> int:
     """同一写事务内确认原稿来源未变，再一起登记绑定与排程。
 
     来源已变化时抛 `DraftSourceChanged`；其余唯一约束冲突回滚并返回 0。
@@ -1580,7 +1630,8 @@ def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: s
                 raise DraftSourceChanged("合并回读后原稿的归属或白名单已变化")
             sid = _insert_schedule(
                 c, account_id=account_id, appmsgid=appmsgid, due_at=due_at,
-                task_id=tasks[0], title=title, notify=notify,
+                task_id=tasks[0], title=title, mode=mode,
+                confirm_mass=bool(confirm_mass), notify=notify,
                 source_task_ids=task_ids, created_by="merge_scheduler")
             if merge_batches_for_draft(account_id, appmsgid, conn=c):
                 raise sqlite3.IntegrityError("草稿已绑定其他批次")

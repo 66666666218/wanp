@@ -101,7 +101,9 @@ function MergeCard() {
         "立即合并会做三件**不可逆**的事：\n\n" +
         "① 把该号前 N 篇草稿合成一条多图文草稿\n" +
         "② 删掉被合并的原单篇草稿\n" +
-        "③ 排一条到点自动发表的定时任务\n\n" +
+        `③ 排一条到点自动${
+          status?.mode === "mass" ? "群发（推全部粉丝，消耗每月额度）" : "发表"
+        }的定时任务\n\n` +
         `范围：${currentId ? `号 ${currentId}` : "全部启用号"}\n\n确定现在合并？`,
       );
       if (!ok) return;
@@ -126,7 +128,9 @@ function MergeCard() {
   return (
     <Card
       title="每日自动合并（多图文）"
-      sub="把各号当天产出的多篇草稿合成一条多图文，到点自动发表 —— 默认关闭"
+      sub={`把各号当天产出的多篇草稿合成一条多图文，到点自动${
+        status?.mode === "mass" ? "群发" : "发表"
+      } —— 默认关闭`}
       extra={
         <button className="btn ghost sm" disabled={st.loading}
           onClick={() => { st.reload(); list.reload(); }}>
@@ -144,7 +148,10 @@ function MergeCard() {
             <Tag kind={status.enabled ? "ok" : "plain"}>
               自动合并 {status.enabled ? "已开启" : "关闭"}
             </Tag>
-            <Tag kind="plain">每天 {status.merge_at} 合并 → {status.send_at} 发表</Tag>
+            <Tag kind={status.mode === "mass" ? "err" : "info"}>
+              {status.mode === "mass" ? "群发" : "发表"}
+            </Tag>
+            <Tag kind="plain">每天 {status.merge_at} 合并 → {status.send_at} 发出</Tag>
             <Tag kind="plain">每号最多 {status.merge_max} 篇 · 只取最近 {status.merge_window_days} 天</Tag>
             <Tag kind={status.notify_first ? "warn" : "plain"}>
               首条{status.notify_first ? "带" : "不带"}「群发通知」
@@ -175,6 +182,13 @@ function MergeCard() {
             <b>并删除被合并的原单篇草稿</b>（不可逆）。超出 {status.merge_max} 篇的留到次日。
             每号每天只合并一次。
           </Notice>
+
+          {status.mode === "mass" && (
+            <Notice kind="err">
+              自动合并已配置为<b>群发</b>：到点会把合并稿推给全部粉丝，
+              消耗订阅号每月 4 次群发额度；每号每天只允许一次群发。
+            </Notice>
+          )}
 
           {status.last_error && <Notice kind="err">上一轮合并异常：{status.last_error}</Notice>}
 

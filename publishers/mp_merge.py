@@ -77,6 +77,12 @@ def local_today() -> str:
     return time.strftime("%Y-%m-%d")
 
 
+def merge_mode() -> str:
+    """自动合并稿的发送方式：mass=群发（推全部粉丝），其余一律按发表。"""
+    mode = str(getattr(settings, "publish_merge_mode", "publish") or "").strip().lower()
+    return "mass" if mode == "mass" else "publish"
+
+
 @dataclass(frozen=True)
 class MergeCandidate:
     task_id: int
@@ -202,7 +208,8 @@ def _record_failed_merge(result: MergeResult, day: str, sources: list[DraftSourc
 
 def _create_and_schedule(acct: MPAccount, result: MergeResult, day: str, items: list[MultiItem],
                          originals: list[EditorSnapshot], sources: list[DraftSource], *,
-                         due_at: float, notify: bool) -> tuple[str, EditorSnapshot]:
+                         due_at: float, notify: bool,
+                         mode: str = "publish") -> tuple[str, EditorSnapshot]:
     try:
         created = mp_draft_multi.create_multi_draft(acct, items)
     except Exception:  # noqa: BLE001 - 可能已经建稿，不自动再建
@@ -219,7 +226,8 @@ def _create_and_schedule(acct: MPAccount, result: MergeResult, day: str, items: 
         result.schedule_id = db.create_bound_merge_schedule(
             account_id=result.account_id, merge_date=day, appmsgid=draft,
             due_at=due_at, title=live.items[0].title, notify=notify,
-            sources=sources, item_binding=binding)
+            sources=sources, item_binding=binding,
+            mode=mode, confirm_mass=(mode == "mass"))
     except db.DraftSourceChanged as exc:
         raise SnapshotError(str(exc)) from None
     except Exception:  # noqa: BLE001 - 不暴露快照或数据库细节
@@ -290,6 +298,18 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
     """逐篇读审原稿，回读多图文并登记定时成功后才允许删原稿。"""
     r = MergeResult(account_id=int(acct.id or 0), account_name=acct.name or "")
     today = local_today()
+    mode = merge_mode()
+    if not dry_run and mode == "mass":
+        if not bool(getattr(settings, "publish_allow_mass", False)):
+            r.status, r.message = "failed", "群发开关 PUBLISH_ALLOW_MASS 未开启，已停止合并"
+            return r
+        try:
+            if db.mass_on_day(r.account_id, due_at):
+                r.status, r.message = "skipped", f"{acct.label} 今天已有群发任务"
+                return r
+        except Exception:  # noqa: BLE001 - 读不到就不合并，避免重复群发
+            r.status, r.message = "failed", "无法确认今天是否已有群发任务"
+            return r
     try:
         if db.get_merge_batch(r.account_id, today) is not None:
             r.status, r.message = "skipped", f"{acct.label} 今天已合并过"
@@ -318,12 +338,16 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
                        author=item.author, source_appmsgid=src.appmsgid, task_id=src.task_id)
              for item, src in zip((snap.items[0] for snap in originals), sources, strict=True)]
     _attach_covers(acct, items)
-    ori_applied = ori_today(str(acct.bizuin or acct.name or ""), today)
-    if ori_applied:
+    ori_day = bool(ori_today(str(acct.bizuin or acct.name or ""), today))
+    ori_applied = False
+    if ori_day and db.claim_original(
+            sources[0].task_id, article_id=sources[0].article_id,
+            account_id=r.account_id, merge_date=today):
         items[0].extra["applyori"] = "1"
+        ori_applied = True
     try:
         binding, live = _create_and_schedule(acct, r, today, items, originals, sources,
-                                             due_at=due_at, notify=notify)
+                                             due_at=due_at, notify=notify, mode=mode)
     except SnapshotError as exc:
         r.message = f"{exc}；原单篇草稿已保留"
         _record_failed_merge(r, today, sources)
@@ -335,9 +359,11 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
         r.status, r.message = "failed", f"{exc}；已停止清理剩余原稿，请核对合并任务"
         return r
     r.ok, r.status = True, "merged"
+    ori_note = ("，今日原创" if ori_applied else
+                "，今日原创跳过（该成稿已声明过）" if ori_day else "")
     r.message = (f"{acct.label} 已合并 {len(items)} 篇 → 草稿 {r.merged_appmsgid}"
                  f"，删原稿 {len(r.deleted)} 篇，定时 {r.schedule_id}"
-                 + ("，今日原创" if ori_applied else ""))
+                 + ("，群发" if mode == "mass" else "") + ori_note)
     _log(f"  · 多图文合并: {r.message}")
     return r
 

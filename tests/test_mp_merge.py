@@ -34,6 +34,8 @@ DAY = 86400
 @pytest.fixture()
 def merge_db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "data" / "gzhzdfw.db"))
+    # 本机 .env 可能已切到群发；合并用例默认按发表跑，群发用例自己覆盖。
+    monkeypatch.setattr(settings, "publish_merge_mode", "publish")
     return tmp_path
 
 
@@ -617,11 +619,13 @@ def test_migration_v3_keeps_unverified_batches_unbound(merge_db):
             PRAGMA user_version=3;
         """)
     with db.session() as c:
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 5
         indexes = {r[1] for r in c.execute("PRAGMA index_list(merge_batches)")}
         assert "ix_merge_draft" in indexes
         cols = {r[1] for r in c.execute("PRAGMA table_info(publish_schedules)")}
         assert {"notify", "source_task_ids"} <= cols
+        assert c.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                         "AND name='orig_declarations'").fetchone()
     row, = db.merge_batches_for_draft(1, NEW_DRAFT)
     assert row["item_binding"] == ""
     assert (row["item_count"], row["source_task_ids"], row["source_appmsgids"],
@@ -758,6 +762,90 @@ def test_merge_no_ori_off_its_day(merge_db, acct, monkeypatch):
     r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
     assert r.ok
     assert "applyori" not in (created[0][0].get("extra") or {})
+
+
+def test_original_claim_is_global_once(merge_db):
+    assert db.claim_original(7, article_id=70, account_id=1, merge_date="2026-11-28")
+    assert not db.claim_original(7, article_id=70, account_id=2, merge_date="2026-11-29")
+    assert db.claim_original(8, article_id=80, account_id=1, merge_date="2026-11-28")
+    assert not db.claim_original(0)
+
+
+def test_merge_skips_original_for_claimed_work(merge_db, acct, monkeypatch):
+    """同一成稿已被别的号声明过原创时，本条合并稿不再声明。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲", orig_score=9)
+    _add_task(task_id=2, account_id=1, appmsgid="1002", title="乙", orig_score=8)
+    created, _deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge, "ori_today", lambda b, t=None: True)
+    assert db.claim_original(1, article_id=-1, account_id=2, merge_date="2026-11-20")
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok
+    assert "applyori" not in (created[0][0].get("extra") or {})
+    assert "原创跳过" in r.message
+
+
+def test_merge_mass_mode_schedules_confirm(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+    _add_task(task_id=2, account_id=1, appmsgid="1002", title="乙")
+    created, _deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(settings, "publish_merge_mode", "mass")
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    monkeypatch.setattr(mp_merge, "ori_today", lambda b, t=None: False)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600, notify=False)
+    assert r.ok and "群发" in r.message
+    row = db.get_schedule(r.schedule_id)
+    assert (row["mode"], row["confirm_mass"]) == ("mass", 1)
+    assert created
+
+
+def test_merge_mass_refuses_without_switch(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(settings, "publish_merge_mode", "mass")
+    monkeypatch.setattr(settings, "publish_allow_mass", False)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "PUBLISH_ALLOW_MASS" in r.message
+    assert not created and not deleted and not db.list_schedules()
+
+
+def test_merge_mass_skips_when_day_already_has_mass(merge_db, acct, monkeypatch):
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    created, _deleted = _fake_draft(monkeypatch)
+    now = time.localtime()
+    noon = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 12, 0, 0, 0, 0, -1))
+    assert db.create_schedule(account_id=1, appmsgid="999", due_at=noon,
+                              mode="mass", confirm_mass=True) > 0
+    monkeypatch.setattr(settings, "publish_merge_mode", "mass")
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    r = mp_merge.merge_today(acct, limit=8, due_at=noon, notify=False)
+    assert r.status == "skipped" and "已有群发" in r.message
+    assert not created
+
+
+def test_mass_limited_to_one_per_account_per_day(merge_db):
+    now = time.localtime()
+    noon = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 12, 0, 0, 0, 0, -1))
+    first = db.create_schedule(account_id=1, appmsgid="100", due_at=noon,
+                               mode="mass", confirm_mass=True)
+    second = db.create_schedule(account_id=1, appmsgid="101", due_at=noon + 60,
+                                mode="mass", confirm_mass=True)
+    other = db.create_schedule(account_id=2, appmsgid="100", due_at=noon,
+                               mode="mass", confirm_mass=True)
+    tomorrow = db.create_schedule(account_id=1, appmsgid="101", due_at=noon + 86400,
+                                  mode="mass", confirm_mass=True)
+    assert first > 0 and second == 0 and other > 0 and tomorrow > 0
+    assert db.cancel_schedule(first)
+    again = db.create_schedule(account_id=1, appmsgid="102", due_at=noon + 120,
+                               mode="mass", confirm_mass=True)
+    assert again > 0
 
 
 def test_merge_all_filters_by_auto_tag(merge_db, monkeypatch):

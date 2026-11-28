@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-28 11:05] FEAT: 每日自动合并支持按配置群发（`PUBLISH_MERGE_MODE=mass`，需 `PUBLISH_ALLOW_MASS=1`），同号同本地日只允许一条群发，合并前预检并在建排程时拦截重复；原创声明新增 `orig_declarations` 全库按成稿去重，同一成稿只声明一次，已声明过则跳过并在合并消息中标注。 (Files: config/settings.py, core/db.py, publishers/mp_merge.py, server/merge_scheduler.py, frontend/src/types.ts, frontend/src/pages/Publish.tsx, tests/test_mp_merge.py, README.md, doc/API.md, doc/mp后台接口备忘.md, CHANGELOG)
+
 - [2026-11-28 10:27] FIX: 跨任务核对号内草稿的唯一归属，合并回读后在写事务内复核来源、清理原稿前再次核对整批并在每次删除前重读合并稿；网页、CLI 和定时发表共用原子抢占，只有有效租约可在同一事务内核对已审来源后写提交标记并记录结果，已标记或结果未知的任务不重发。 (Files: core/db.py, publishers/mp_publish_links.py, publishers/mp_publish.py, publishers/mp_merge.py, server/publish_scheduler.py, server/routers/publish.py, main.py, frontend/src/pages/Publish.tsx, tests/test_links.py, tests/test_mp_publish.py, tests/test_mp_merge.py, README.md, doc/API.md, doc/mp后台接口备忘.md, CHANGELOG)
 
 - [2026-11-27 21:07] FIX: 发表和群发前读取实际待发全稿，逐篇核对本篇可信来源及完整链接目标，检查全角和编码的裸链接；未知链接、组件或快照变化一律拦截，不点击、不自动重试。合并稿回读核实后原子登记逐篇绑定和排程，再核对原稿后才允许清理；旧批次不补造绑定。发表探针改为只读。 (Files: publishers/mp_editor_snapshot.py, publishers/mp_link_targets.py, publishers/mp_publish_links.py, publishers/mp_publish.py, publishers/mp_merge.py, core/db.py, server/publish_scheduler.py, server/routers/publish.py, tools/probe_publish.py, tests/test_links.py, tests/test_mp_editor_snapshot.py, tests/test_mp_publish.py, tests/test_mp_merge.py, README.md, doc/API.md, doc/mp后台接口备忘.md, CHANGELOG)

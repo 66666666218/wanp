@@ -914,11 +914,18 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 未标记提交的合并任务，将对应批次标记为 `failed`。已被领取的任务仍由发表闸门核对。
 原稿内容有变化或读不到时保留该篇。
 
+**发送方式（2026-11-28）**：`PUBLISH_MERGE_MODE` 控制合并稿排的是 `publish` 还是 `mass`。
+默认 `publish`；`mass` 还要求 `PUBLISH_ALLOW_MASS=1`，否则合并直接失败、不建草稿。
+群发排程的 `confirm_mass` 由合并器按配置显式置 1；同号同本地日只允许一条未取消的群发任务，
+建排程时冲突即回滚，合并前也会先查当天是否已有群发。
+原创声明以成稿 `task_id` 全库去重（`orig_declarations`），同一成稿只声明一次，已声明过则跳过。
+
 ### GET `/publish/merge/status` — 合并调度器状态
 
 ```json
 {
   "enabled": true, "auto_merge": true, "allow_freepublish": true,
+  "allow_mass": true, "mode": "mass",
   "merge_at": "07:30", "send_at": "08:00",
   "merge_max": 8, "merge_window_days": 3, "notify_first": true,
   "scan_sec": 300, "thread_alive": true, "running": false,
