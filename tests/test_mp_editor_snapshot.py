@@ -145,6 +145,7 @@ def test_chromium_reads_complete_saved_models_in_order(sample_editor, count: int
 
 @pytest.mark.parametrize(("change", "error"), [
     ("wx.version = 'future'", "编辑器版本尚未验证"),
+    ("document.scripts[0].src = 'https://evil.example/appmsg_edit.js'", "编辑器版本尚未验证"),
     ("wx.cgiData.bizUin = 222", "账号或草稿 ID 与编辑器不符"),
     ("wx.cgiData.appmsg_data.app_id = 101", "账号或草稿 ID 与编辑器不符"),
     ("wx.cgiData.appmsg_data.multi_item.pop()", "无法确认完整篇数"),
@@ -154,9 +155,15 @@ def test_chromium_reads_complete_saved_models_in_order(sample_editor, count: int
     ("delete models[1].source_url", "第 2 篇：缺少标题、摘要、正文"),
     ("delete models[1].weapp_link", "第 2 篇：跳转字段缺失"),
     ("models[1].link_info = {url: 'private'}", "第 2 篇：存在未核实的跳转组件"),
+    ("wx.cgiData.appmsg_data.multi_item[1].more_read_info = {article_list: ['private']}",
+     "第 2 篇：存在未核实的跳转组件或附加正文"),
+    ("models[1].appmsg_album_info = '{\"appmsg_album_infos\":[{\"x\":1}]}'",
+     "第 2 篇：存在未核实的跳转组件或附加正文"),
     ("models[1].digest = 'changed'", "第 2 篇：初始稿与实际篇目模型不一致"),
     ("document.querySelector('.rich_media_content a').setAttribute('href', 'private')",
      "第 2 篇：当前编辑区与已保存篇目不一致"),
+    ("history.replaceState(null, '', location.pathname + location.search"
+     " + '&timestamp=1&timestamp=2')", "不是指定草稿的普通编辑页"),
 ])
 def test_chromium_blocks_incomplete_or_inconsistent_snapshot(sample_editor, change: str, error: str):
     page = sample_editor(2)
@@ -166,13 +173,37 @@ def test_chromium_blocks_incomplete_or_inconsistent_snapshot(sample_editor, chan
     assert "private" not in str(exc.value)
 
 
+def test_chromium_accepts_new_editor_version_and_single_timestamp(sample_editor):
+    """2026-11-30 实测：新版编辑器 20638040 会在导航后补 1 个 timestamp。"""
+    page = sample_editor(2)
+    page.evaluate("wx.version = '20638040';"
+                  "history.replaceState(null, '', location.pathname + location.search"
+                  " + '&timestamp=1700000000')")
+    snap = editor.read_snapshot(page, ACCOUNT, DRAFT)
+    assert len(snap.items) == 2 and snap.active_index == 1
+
+
+def test_chromium_accepts_known_empty_link_shells(sample_editor):
+    """真实编辑器把未使用的跳转字段填成已知空壳，不能当「未核实组件」拦掉。"""
+    page = sample_editor(2)
+    page.evaluate("""() => {
+        for (const bag of [wx.cgiData.appmsg_data.multi_item[1], models[1]]) {
+            bag.more_read_info = {article_list: []};
+            bag.rumor_refutation = {extra_rumor: []};
+            bag.advert_info = {back_transition: ''};
+        }
+        models[1].appmsg_album_info = '{"appmsg_album_infos": []}';
+    }""")
+    snap = editor.read_snapshot(page, ACCOUNT, DRAFT)
+    assert len(snap.items) == 2
+    assert snap.items[1].title == "样本标题1"
+
+
 @pytest.mark.parametrize(("method", "resource", "url", "status", "fetched", "fulfilled"), [
     ("GET", "document", PAGE_URL, 200, True, True),
-    ("GET", "script", SCRIPT_URL, 200, True, True),
     ("GET", "document", PAGE_URL, 302, True, False),
     ("GET", "document", PAGE_URL + "&other=1", 200, False, False),
     ("POST", "document", PAGE_URL, 200, False, False),
-    ("POST", "script", SCRIPT_URL, 200, False, False),
     ("GET", "image", SCRIPT_URL, 200, False, False),
     ("GET", "script", "https://example.test/script.js", 200, False, False),
 ])
@@ -196,6 +227,53 @@ def test_precheck_routes_only_load_editor_and_static_resources(
     else:
         route.fulfill.assert_not_called()
         route.abort.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("method", "resource", "url", "action"),
+    [
+        # 2026-11-30 实测：静态资源直接 continue_（不再 fetch+fulfill），
+        # 代理号上才不会再因连接翻倍而 net::ERR_FAILED。
+        ("GET", "script", SCRIPT_URL, "continue"),
+        ("GET", "stylesheet", SCRIPT_URL.replace(".js", ".css"), "continue"),
+        ("GET", "font", SCRIPT_URL.replace(".js", ".woff2"), "continue"),
+        ("POST", "script", SCRIPT_URL, "abort"),
+        ("GET", "image", SCRIPT_URL, "abort"),
+        # 新版编辑器初始化会调一次子账号列表（精确放行这一个 GET），
+        # 仍走「不跟随重定向」的 fetch+fulfill。
+        ("GET", "xhr", "https://mp.weixin.qq.com/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=offline-test", "fetch"),
+        ("GET", "xhr", editor.editor_url(ACCOUNT, DRAFT).replace(
+            "/cgi-bin/appmsg?", "/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=offline-test&_x=1#"), "abort"),
+        ("GET", "xhr", "https://mp.weixin.qq.com/cgi-bin/switchacct?action=switch&f=json&lang=zh_CN&token=offline-test", "abort"),
+        ("POST", "xhr", "https://mp.weixin.qq.com/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=offline-test", "abort"),
+        ("GET", "xhr", "https://mp.weixin.qq.com/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=someone-else", "abort"),
+        ("GET", "xhr", "https://evil.example/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=offline-test", "abort"),
+    ],
+)
+def test_precheck_static_continues_and_switchacct_allowlist(
+    method: str, resource: str, url: str, action: str,
+):
+    """静态资源用 continue_（避免代理号连接翻倍）；子账号列表只放行精确的那一个。"""
+    req = SimpleNamespace(method=method, resource_type=resource, url=url,
+                          is_navigation_request=lambda: False)
+    route = Mock(request=req)
+    response = Mock(ok=True)
+    route.fetch.return_value = response
+    editor.allow_readonly_route(route, PAGE_URL)
+    if action == "continue":
+        route.continue_.assert_called_once_with()
+        route.abort.assert_not_called()
+        route.fetch.assert_not_called()
+    elif action == "fetch":
+        route.fetch.assert_called_once_with(max_redirects=0, timeout=30000)
+        route.fulfill.assert_called_once_with(response=response)
+        response.dispose.assert_called_once_with()
+        route.continue_.assert_not_called()
+        route.abort.assert_not_called()
+    else:
+        route.abort.assert_called_once_with()
+        route.continue_.assert_not_called()
+        route.fetch.assert_not_called()
 
 
 @pytest.mark.parametrize("flag", ["--go", "--click-and-probe"])

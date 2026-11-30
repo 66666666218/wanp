@@ -6,7 +6,7 @@ import re
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from core.log import log as _log
 from publishers.mp_link_targets import LinkError, canonical_body
@@ -26,9 +26,12 @@ if TYPE_CHECKING:
 
 EDITOR = "/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0"
 SEL_BODY = ".rich_media_content .ProseMirror"
-EDITOR_VERSION = "79944763"
-_EDITOR_SCRIPT = ("https://res.wx.qq.com/mpres/zh_CN/htmledition/js/"
-                  "media/appmsg_edit_v2_gray_fe.2f9bcd3e.js")
+# 2026-11-30 实测：未扫码号看到的编辑器已升到 20638040（原 79944763），
+# 新版会重定向补一个 `timestamp` 缓存参数。这里保留旧版是为了兼容还没
+# 切灰度的号；两个版本的结构校验点一致。再遇到未知版本仍按设计拦截。
+EDITOR_VERSIONS = ("79944763", "20638040")
+_EDITOR_SCRIPT_MARK = "/media/appmsg_edit_v2_gray_fe."
+_EDITOR_SCRIPT_HOST = "https://res.wx.qq.com/mpres/zh_CN/htmledition/"
 _ID = re.compile(r"[1-9][0-9]*")
 
 # 字段在初始快照和运行模型中的出现位置不同。少一个应有字段不等于空值。
@@ -80,28 +83,66 @@ def editor_url(acct: MPAccount, appmsgid: str) -> str:
     return f"{MP}{EDITOR}&" + urlencode({"appmsgid": appmsgid, "token": acct.token, "lang": "zh_CN"})
 
 
+def _readonly_subaccounts(url, req, token: str) -> bool:
+    """新版编辑器初始化会调一次子账号列表（只读 JSON），精确放行这一种。
+
+    2026-11-30 实测：`wx.version=20638040` 的编辑页在导航后会额外请求
+    `GET /cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=…`；
+    以前只放行文档和静态资源，这个请求被终止后编辑器就一直停在空壳，
+    `ProseMirror` 也不出现（表现为「无法加载指定草稿的只读编辑器」）。
+    只认这个 GET + 这个 action + 当前账号的 token，其它 switchacct 仍拦截。
+    """
+    if not token:
+        return False
+    query = parse_qs(url.query)
+    return (req.method == "GET" and url.scheme == "https"
+            and url.netloc == "mp.weixin.qq.com"
+            and url.path == "/cgi-bin/switchacct"
+            and req.resource_type in {"xhr", "fetch"}
+            and set(query) == {"action", "f", "lang", "token"}
+            and query.get("action") == ["get_acct_list"]
+            and query.get("f") == ["json"]
+            and query.get("lang") == ["zh_CN"]
+            and query.get("token") == [token])
+
+
 def allow_readonly_route(route: Route, editor: str) -> None:
-    """只取指定文档及微信静态资源；不跟随重定向或加载正文资源。"""
+    """只取指定文档及微信静态资源；不加载正文资源或发任何写请求。"""
     req = route.request
     url = urlsplit(req.url)
+    token = parse_qs(urlsplit(editor).query).get("token", [""])[0]
     allowed = (req.resource_type == "document" and req.is_navigation_request()
                and req.url == editor)
     static = (url.scheme == "https" and url.netloc == "res.wx.qq.com"
               and url.path.startswith("/mpres/")
               and req.resource_type in {"script", "stylesheet", "font"})
-    if req.method == "GET" and (allowed or static):
+    sub = _readonly_subaccounts(url, req, token)
+    if req.method != "GET" or not (allowed or static or sub):
+        with suppress(Exception):
+            route.abort()
+        return
+    if static:
+        # 2026-11-30 实测：以前每个静态资源也走一遍 fetch+fulfill（为了不跟随
+        # 重定向），在带认证代理的号上连接数翻倍、频繁 `net::ERR_FAILED`，整个
+        # 编辑器停在空壳（8 个代理号因此报「无法打开指定草稿的只读编辑器」）。
+        # 静态脚本一律直连放行：页面身份仍由 `_READ_JS` 对最终 URL、版本、
+        # 身份字段复核，未知请求（包括一切写请求）照旧中止。
+        with suppress(Exception):
+            route.continue_()
+        return
+    # 文档与子账号列表只各一次，仍用「不跟随重定向」的取回：拿不到原样页面
+    # 就中止，绝不读取跳转后的内容。
+    try:
+        response = route.fetch(max_redirects=0, timeout=30000)
         try:
-            # continue_ 不会对重定向的后续 URL 再调用此处理器。
-            response = route.fetch(max_redirects=0, timeout=30000)
-            try:
-                if response.ok:
-                    route.fulfill(response=response)
-                    return
-            finally:
-                with suppress(Exception):
-                    response.dispose()
-        except Exception:  # noqa: BLE001 - 不输出请求地址
-            pass
+            if response.ok:
+                route.fulfill(response=response)
+                return
+        finally:
+            with suppress(Exception):
+                response.dispose()
+    except Exception:  # noqa: BLE001 - 不输出请求地址
+        pass
     with suppress(Exception):
         route.abort()
 
@@ -202,9 +243,12 @@ def read_draft_snapshot(acct: MPAccount, appmsgid: str, *, headless: bool = True
 # 目标脚本提交时遍历同一目录的 article 实例。这里只用 data.getData()
 # 和 getView()；article.getData()/flush()/getEditorData() 都有写状态的副作用。
 _READ_JS = r"""
-([origin, version, script, biz, appid, bodySelector, fields, nav, covers]) => {
+([origin, versions, scriptHost, scriptMark, biz, appid, bodySelector, fields, nav, covers]) => {
   const fail = (reason, index = -1) => ({reason, index});
-  const knownParams = new Set(['t', 'action', 'type', 'isMul', 'appmsgid', 'token', 'lang']);
+  // 2026-11-30 实测：新版编辑器会在导航时补一个 `timestamp` 缓存参数（只有 1 个），
+  // 旧版没有。它不改变稿件身份，仍校验其余参数唯一且值正确。
+  const knownParams = new Set(['t', 'action', 'type', 'isMul', 'appmsgid', 'token', 'lang',
+                               'timestamp']);
   const url = new URL(location.href);
   const query = url.searchParams;
   const isId = (v, id) => ['number', 'string'].includes(typeof v) && String(v) === id;
@@ -214,7 +258,11 @@ _READ_JS = r"""
       query.get('type') !== '77' || query.get('isMul') !== '0' || query.get('appmsgid') !== appid)
     return fail('page');
   const wx = window.wx;
-  if (String(wx?.version) !== version || ![...document.scripts].some(s => s.src === script))
+  // 版本白名单（`EDITOR_VERSIONS`）：脚本文件名带 hash，会随灰度变化，
+  // 所以只核对脚本在合法主机下、文件名停在已知的编辑器 chunk 上。
+  const scripts = [...document.scripts].map(s => s.src);
+  if (!versions.includes(String(wx?.version)) ||
+      !scripts.some(s => s.startsWith(scriptHost) && s.includes(scriptMark)))
     return fail('version');
   const cgi = wx.cgiData;
   const data = cgi?.appmsg_data;
@@ -298,6 +346,25 @@ _REASONS = {
 }
 
 
+def _all_empty(value: object) -> bool:
+    """递归确认「整个结构没有任何内容」：空串/空列表/空对象/空字典套空值。
+
+    只对已识别的跳转组件调用。真正藏了链接的字段必然是非空字符串（或
+    带参数的地址），所以能通过这里就说明确实没有跳转目标。
+    """
+    if value is None or value is False:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, int | float):
+        return not value
+    if isinstance(value, dict):
+        return all(_all_empty(v) for v in value.values())
+    if isinstance(value, list | tuple):
+        return all(_all_empty(v) for v in value)
+    return False
+
+
 def _empty_component(key: str, value: object) -> bool:
     if key in {"free_content", "share_copyright_url"}:
         return value == ""
@@ -305,13 +372,17 @@ def _empty_component(key: str, value: object) -> bool:
         return value == []
     if value == "" or value is None or value == {}:
         return True
-    # 只接受已识别字段的明确空结构，不递归把未知对象当空。
-    if key in {"appmsg_album_info", "pay_album_info"} and isinstance(value, str):
+    # 2026-11-30 实测：真实编辑器把这些「未使用」的跳转字段填成已知的空壳，
+    # 例如 rumor_refutation={"extra_rumor": []}、more_read_info={"article_list": []}、
+    # advert_info={"back_transition": ""}。旧逻辑把这些空壳当「未核实组件」拦掉，
+    # 结果所有真实稿都发不出去。改为：已识别的跳转字段只要求整个结构为空，
+    # 出现任何非空内容（尤其地址）仍然拦截。
+    if isinstance(value, str) and key in {"appmsg_album_info", "pay_album_info"}:
         try:
             value = json.loads(value)
         except ValueError:
             return False
-    return value == {} or (key == "appmsg_album_info" and value == {"appmsg_album_infos": []})
+    return _all_empty(value)
 
 
 def _checked_item(pair: dict) -> EditorItem:
@@ -336,8 +407,9 @@ def _checked_item(pair: dict) -> EditorItem:
 def read_snapshot(page: Page, acct: MPAccount, appmsgid: str) -> EditorSnapshot:
     """同一次页面读取取得完整快照；异常只暴露可行动的固定文案。"""
     try:
-        raw = page.evaluate(_READ_JS, [MP, EDITOR_VERSION, _EDITOR_SCRIPT, str(acct.bizuin or ""),
-                                      appmsgid, SEL_BODY, _FIELDS, (*_SAVED_NAV, *_MODEL_NAV), _COVERS])
+        raw = page.evaluate(_READ_JS, [MP, list(EDITOR_VERSIONS), _EDITOR_SCRIPT_HOST,
+                                       _EDITOR_SCRIPT_MARK, str(acct.bizuin or ""),
+                                       appmsgid, SEL_BODY, _FIELDS, (*_SAVED_NAV, *_MODEL_NAV), _COVERS])
         if reason := raw.get("reason"):
             prefix = f"第 {raw['index'] + 1} 篇：" if raw["index"] >= 0 else ""
             raise SnapshotError(prefix + _REASONS[reason])

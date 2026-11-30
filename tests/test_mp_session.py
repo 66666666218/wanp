@@ -456,12 +456,19 @@ def test_sess_applies_proxy_and_ua_headers(monkeypatch):
 
 
 def test_chromium_proxy_normalizes_socks5h():
-    """Chromium 不认 socks5h://，启动浏览器时必须转成 socks5://。"""
+    """Chromium 不认 socks5h://，启动浏览器时必须转成 socks5://。
+
+    ★ 2026-11-30 实测：Playwright 内置 Chromium **不支持带账号密码的 socks5**，
+    直接抛 `Browser does not support socks5 proxy authentication`。同一端口
+    同时接受 HTTP CONNECT，所以带认证时改 `http://`；不带认证仍保持 socks5。
+    """
     from publishers.mp_session import chromium_proxy
 
     assert chromium_proxy("socks5h://u:p@host.example:1080") == {
-        "server": "socks5://host.example:1080", "username": "u", "password": "p"}
+        "server": "http://host.example:1080", "username": "u", "password": "p"}
+    assert chromium_proxy("socks5h://host.example:1080")["server"] == "socks5://host.example:1080"
     assert chromium_proxy("socks5://host:1080")["server"] == "socks5://host:1080"
+    assert chromium_proxy("socks5://host:1080", has_auth=True)["server"] == "http://host:1080"
     assert chromium_proxy("http://host:8080")["server"] == "http://host:8080"
     assert chromium_proxy("") is None
 

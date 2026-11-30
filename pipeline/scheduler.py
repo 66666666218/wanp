@@ -324,7 +324,7 @@ def run_round(days: int, limit: int, variants: int, push: bool,
     if push:
         try:
             from publishers import dispatch as _dsp
-            from publishers import mp_session, mp_store
+            from publishers import mp_store
 
             if _dsp.route_of(account_id) == "cookie":
                 acct = mp_store.get(account_id) or mp_store.default()

@@ -43,6 +43,9 @@ _BLOCK_TAGS = frozenset("""
     address article aside blockquote caption dd div dl dt figcaption figure footer h1 h2 h3 h4
     h5 h6 header hr li main ol p pre section table tbody td th thead tr ul
 """.split())
+# 模型侧保存的草稿在图片标签后常留一个换行；编辑器渲染后会去掉。只把紧跟图片的
+# 「纯空白换行」当排版差异归一化，真正的文字或结构仍逐字节比较。
+_PW_SEPARATORS = _BLOCK_TAGS | {"img"}
 _PASSIVE_TAGS = _BLOCK_TAGS | frozenset("""
     a abbr b br cite code del em i img ins mark s small span strong sub sup u wbr
 """.split())
@@ -54,7 +57,8 @@ _IMAGE_ATTRS = frozenset("""
 """.split())
 _TAG_ATTRS = {
     "a": frozenset({"href", "name", "target", "rel"}),
-    "img": _IMAGE_ATTRS,
+    # `contenteditable` 由编辑器渲染层添加，不代表跳转；`_attr` 只放行这一个值。
+    "img": _IMAGE_ATTRS | {"contenteditable"},
     "ol": frozenset({"start"}),
     "li": frozenset({"value"}),
     "td": frozenset({"colspan", "rowspan"}),
@@ -62,6 +66,40 @@ _TAG_ATTRS = {
 }
 _COMPONENT_CLASS = re.compile(r"weapp|mini[-_]?program|appmsg[-_]?link|link[-_]?card", re.I)
 _ACTIVE_STYLE = re.compile(r"\\|@|\b(?:url|expression|attr)\s*\(|behavior\s*:", re.I)
+# 2026-11-30 实测：新版微信编辑器（`wx.version=20638040`）的 ProseMirror 会用
+# `<section>/<article>/<header>/<footer>/<figure>` 等 HTML5 容器排版。libxml2
+# 的 HTML 解析器**不认这些标签**（`HTML_UNKNOWN_TAG`），严格模式直接报
+# `Tag section invalid`，导致所有真实稿被「HTML 结构无法核实」拦死。
+# 只放过「标签名落在已知安全集合里的 HTML_UNKNOWN_TAG」：节点会被原样保留，
+# 白名单之外的未知标签仍然拦截；其它任何解析错误（晦涩嵌套、非法属性、
+# 非法声明）也照旧拦截。
+_LXML_UNKNOWN_TAG = {"UNKNOWN_TAG", "HTML_UNKNOWN_TAG"}
+# 2026-11-30 实测：新版 ProseMirror 编辑器会把图片「渲染」成带纯排版标记的表单：
+# 外层包一个无属性 `<span>`、img 加 `contenteditable=false` 与 `rich_pages wxw-img`
+# 等编辑器专用 class，再补一张 `ProseMirror-separator` 占位图和
+# `ProseMirror-trailingBreak` 占位 `<br>`；列表还会补 `list-paddingleft-*`。
+# 这些都只是编辑器渲染层，模型侧（`data.multi_item`）没有，字节比较必然失败。
+# 它们是**已知**的渲染标记：先对原始结构跑完整审查（`LinkAudit.body`），
+# 再只对这些标记做归一化；出现未知标记、未知属性、改了文字的包裹仍然拦截。
+_PM_MARK_IMG_CLASS = "ProseMirror-separator"
+_PM_MARK_BR_CLASSES = frozenset({"ProseMirror-trailingBreak"})
+# 编辑器会给图片/列表补上这些纯样式 class；只认这些，别的 class 原样保留。
+_PM_EDITOR_CLASS = re.compile(
+    r"^(?:rich_pages|wxw-img|list-paddingleft-\d+|ProseMirror-separator"
+    r"|ProseMirror-trailingBreak)$")
+
+
+def _is_pm_marker(node: etree._Element) -> bool:
+    """编辑器补的占位节点：只有空 alt 且没有实际地址的 separator 图、占位 br。"""
+    if not isinstance(node.tag, str) or len(node) or (node.text or "").strip():
+        return False
+    cls = (node.get("class") or "").split()
+    if node.tag == "img":
+        return (_PM_MARK_IMG_CLASS in cls and not node.get("src")
+                and set(node.attrib) <= {"class", "alt", "src"})
+    if node.tag == "br":
+        return bool(cls) and set(cls) <= _PM_MARK_BR_CLASSES and set(node.attrib) <= {"class"}
+    return False
 
 
 class LinkError(ValueError):
@@ -154,6 +192,19 @@ class _FragmentGuard(HTMLParser):
         raise LinkError("有未核实的 HTML 指令")
 
 
+def _known_tag_errors(log: list) -> bool:
+    """解析错误日志里，除「已知白名单标签不被 libxml2 认识」外没有别的问题。"""
+    known = _PASSIVE_TAGS - {"br", "hr", "img", "wbr"}
+    unknown = re.compile(r"^Tag (\S+) invalid$")
+    for entry in log:
+        if entry.type_name in _LXML_UNKNOWN_TAG:
+            m = unknown.match(str(entry.message).strip())
+            if m and m[1] in known:
+                continue
+        return False
+    return True
+
+
 def _body_root(content: str, attr_check: Callable[[str, str, str], None] | None = None
                ) -> etree._Element:
     try:
@@ -162,17 +213,114 @@ def _body_root(content: str, attr_check: Callable[[str, str, str], None] | None 
         guard = _FragmentGuard(attr_check)
         guard.feed(content)
         guard.close()
-        parser = html.HTMLParser(recover=False, no_network=True)
-        return html.fragment_fromstring(content, create_parent="div", parser=parser)
+        # 严格解析先跑一遍，保留旧行为对结构完整性的要求。
+        strict_log: list = []
+        try:
+            strict_parser = html.HTMLParser(recover=False, no_network=True)
+            root = html.fragment_fromstring(content, create_parent="div", parser=strict_parser)
+            strict_log = list(strict_parser.error_log)
+        except etree.LxmlError:
+            # 若严格模式失败，用容错模式重建；只放过已知标签未被识别这一种告警，
+            # 其余错误（错嵌套、重复属性、CDATA/PI/DOCTYPE 等）仍拦截。
+            safe = html.HTMLParser(recover=True, no_network=True)
+            root = html.fragment_fromstring(content, create_parent="div", parser=safe)
+            if not _known_tag_errors(list(safe.error_log)):
+                raise
+            strict_log = list(safe.error_log)
+        if not _known_tag_errors(strict_log):
+            raise LinkError("HTML 结构无法核实")
+        return root
     except LinkError:
         raise
     except (AssertionError, ValueError, etree.LxmlError):
         raise LinkError("HTML 结构无法核实") from None
 
 
+def _drop_placeholder(node: etree._Element) -> None:
+    """把纯占位节点从父节点移除，保留它的 tail 文本。"""
+    parent = node.getparent()
+    if parent is None:
+        return
+    idx = parent.index(node)
+    tail = node.tail or ""
+    parent.remove(node)
+    if not tail:
+        return
+    if idx > 0:
+        prev = parent[idx - 1]
+        prev.tail = (prev.tail or "") + tail
+    else:
+        parent.text = (parent.text or "") + tail
+
+
+def _strip_pm_markers(root: etree._Element) -> None:
+    """去掉编辑器渲染层的已知标记：占位图/br、单独包图的无属性 span、
+    `contenteditable=false` 与 `rich_pages wxw-img`/`list-paddingleft-*` class。
+
+    只动**已确认**的渲染标记；任何一处不符（未知属性、span 里有文字或其它元素、
+    图片带 `a` 外壳等）就原样保留，之后仍会被逐字节比较拦下。
+    """
+    # 先处理占位节点和包裹层，再统一清 class，避免迭代顺序影响结果。
+    for node in list(root.iter()):
+        if isinstance(node.tag, str) and node.tag in {"img", "br"} and _is_pm_marker(node):
+            _drop_placeholder(node)
+    for node in list(root.iter()):
+        if isinstance(node.tag, str) and node.tag == "span":
+            kids = list(node)
+            if (len(kids) == 1 and kids[0].tag == "img"
+                    and not (node.text or "").strip() and not (kids[0].tail or "").strip()
+                    and not (set(node.attrib) - {"leaf"})):
+                # 只剥「无属性且只包一张图」的 span。
+                parent = node.getparent()
+                if parent is not None:
+                    parent.replace(node, kids[0])
+    # 2026-11-30 实测：新编辑器把每个块容器的内容再包一层**无属性**的
+    # `<section>`（`<li>` 和 `<blockquote>` 都实测出现过；12 个列表项正好多出
+    # 228 字节 = 19×12）。只剥「唯一子节点、无属性」的这一层；带属性或混排的
+    # section 原样保留，仍会被比较拦下。
+    for node in list(root.iter()):
+        if not isinstance(node.tag, str) or node.tag not in {"li", "blockquote"}:
+            continue
+        if len(node) != 1:
+            continue
+        sec = node[0]
+        if not isinstance(sec.tag, str) or sec.tag != "section" or sec.attrib:
+            continue
+        kids = list(sec)
+        if kids:
+            kids[0].text = (sec.text or "") + (kids[0].text or "")
+            idx = node.index(sec)
+            node.remove(sec)
+            for i, kid in enumerate(kids):
+                node.insert(idx + i, kid)
+            kids[-1].tail = (kids[-1].tail or "") + (sec.tail or "")
+        else:
+            node.text = (node.text or "") + (sec.text or "")
+            node.remove(sec)
+    for node in root.iter():
+        if not isinstance(node.tag, str):
+            continue
+        if node.get("contenteditable") == "false":
+            del node.attrib["contenteditable"]
+        # 编辑器把 `data-src` 镜像成 `src`；只在模型侧原本没有 src 时视为渲染镜像，
+        # 两侧都有的（图片可能带 `src`）目录仍按原样比较。
+        if node.tag == "img":
+            ds, src = node.get("data-src"), node.get("src")
+            if ds and src == ds:
+                del node.attrib["src"]
+        if "class" in node.attrib:
+            cls = node.get("class", "").split()
+            own = [c for c in cls if not _PM_EDITOR_CLASS.match(c)]
+            if own:
+                node.attrib["class"] = " ".join(own)
+            else:
+                del node.attrib["class"]
+
+
 def canonical_body(content: str) -> str:
-    """比较格式等价的正文：只统一 HTML 序列化和块之间的排版空白。"""
+    """比较格式等价的正文：只统一 HTML 序列化、编辑器渲染标记和块之间排版空白。"""
     root = _body_root(content)
+    _strip_pm_markers(root)
     for node in root.iter():
         if not isinstance(node.tag, str):
             continue
@@ -182,7 +330,7 @@ def canonical_body(content: str) -> str:
         if (len(node) and node[0].tag in _BLOCK_TAGS
                 and node.text is not None and not node.text.strip() and "\n" in node.text):
             node.text = None
-        if (node.tag in _BLOCK_TAGS and node.tail is not None and not node.tail.strip()
+        if (node.tag in _PW_SEPARATORS and node.tail is not None and not node.tail.strip()
                 and "\n" in node.tail):
             node.tail = None
     return html.tostring(root, encoding="unicode", method="html")
@@ -229,6 +377,8 @@ class LinkAudit:
             except ValueError:
                 pass
             raise LinkError("有未核实的图片资源属性")
+        elif key == "contenteditable" and value != "false":
+            raise LinkError("有未核实的编辑属性")
 
     def body(self, content: str, *, field: str = "正文") -> None:
         try:

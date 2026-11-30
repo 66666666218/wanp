@@ -164,7 +164,12 @@ form: appmsgid=<id>
 
 ### 全稿只读快照与逐篇校验
 
-`mp_editor_snapshot.py` 仅接收已核对的编辑器 `79944763` / `appmsg_edit_v2_gray_fe.2f9bcd3e.js`。
+`mp_editor_snapshot.py` 仅接收已核对的编辑器版本 `79944763` / `20638040`：`wx.version`
+必须在白名单内，且页面里有 `https://res.wx.qq.com/mpres/zh_CN/htmledition/` 下文件名包含
+`/media/appmsg_edit_v2_gray_fe.` 的脚本（hash 随灰度变化，不再比对整个文件名）。
+未知版本仍拦截。查询参数除既有的 `t/action/type/isMul/appmsgid/token/lang` 外，还允许
+**恰好一个** `timestamp`（2026-11-30 实测：新版编辑器导航后由脚本 `replaceState` 补上，
+不是重定向）；重复或其它参数一律拦截。
 在同页核对 `wx.cgiData` 的账号、草稿 ID、`data_seq`；将 `appmsg_data.multi_item`、目录
 `#js_appmsg_preview .js_appmsg_item` 和目录元素上的 `article.data.getData()` 模型一一对应，
 按实际篇序检查。当前篇还要与标题/正文 ProseMirror、摘要、作者、阅读原文和当前编辑器视图一致。
@@ -172,6 +177,32 @@ form: appmsgid=<id>
 只读核验需要 Playwright 1.48 或更新版本及对应 Chromium，以拦截 WebSocket 和其他非白名单请求。
 编辑器核验阶段只取指定文档和微信静态资源，不跟随重定向、不保存、不切篇。
 `dry_run=True` 不发起发表预检请求、不调用云端发布授权、也不点击；探针仅核对编辑器结构。
+
+#### 2026-11-30 实测：新编辑器加载与渲染层（9 条合并告警的根因）
+
+- **静态资源直接放行（`route.continue_()`），不再 `fetch()+fulfill()`**。旧写法在带认证
+  代理的号上连接数翻倍、频繁 `net::ERR_FAILED`，编辑器停在空壳。文档与子账号列表仍用
+  「不跟随重定向」的取回，拿不到原样页面就中止。
+- **只放行一次子账号列表**：新版初始化必调
+  `GET https://mp.weixin.qq.com/cgi-bin/switchacct?action=get_acct_list&f=json&lang=zh_CN&token=<本号token>`。
+  拦掉后 `ProseMirror` 不出现。只认这个 GET、这个 action、当前账号 token，其它
+  `switchacct`（含 `action=switch`）仍拦截。
+- **Playwright 不支持带认证的 socks5**：`launch(proxy={server:'socks5://…', username, password})`
+  直接抛 `Browser does not support socks5 proxy authentication`。号续的 `socks5h://` 端口同时
+  接受 HTTP CONNECT，所以 `chromium_proxy()` 对有认证的 socks 改成 `http://host:port` 并保留
+  账号密码；无认证仍保持 socks5。HTTP 请求层照旧用 socks5h。
+- **HTML5 容器**：编辑器正文用 `<section>/<article>/<header>/<footer>/<figure>` 等排版，
+  libxml2 严格模式报 `Tag X invalid`。只放过标签名落在已知安全集合里的
+  `HTML_UNKNOWN_TAG`；未知标签、错嵌套、重复属性、DOCTYPE/PI 照旧拦截。
+- **ProseMirror 渲染标记归一化**（只用于比较，不改审查规则）：图外包无属性 `<span>`、
+  img 的 `contenteditable="false"`、`rich_pages wxw-img`、`list-paddingleft-*`、
+  `ProseMirror-separator` 占位图（空 alt 且无 src）、`ProseMirror-trailingBreak` 占位 br、
+  `data-src` 镜像成 `src`、`<li>`/`<blockquote>` 内容再包一层无属性 `<section>`、
+  图片标签后的纯空白换行。任何一处不符（占位图带真 src、span 里有文字、未知 class）都原样保留，
+  仍会被逐字节比较拦下。原始结构审查（`LinkAudit.body`）先跑，归一化只影响比较结果。
+- **已知空壳跳转字段放行**：真实编辑器把未使用的字段填成 `more_read_info={"article_list":[]}`、
+  `rumor_refutation={"extra_rumor":[]}`、`advert_info={"back_transition":""}` 等；只要求整个结构
+  递归为空，出现任何非空内容（尤其地址）仍拦截；未知跳转字段名由前端正则单独拦。
 
 任一篇缺少正文、跳转字段或可信绑定，或编辑器版本、组件、跳转目标无法确认，就不点击提交。
 链接对比保留实际目标的协议、主机、路径、分享码大小写与查询含义；不访问链接、不自动替换。

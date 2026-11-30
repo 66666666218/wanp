@@ -19,7 +19,7 @@ from core.constants import find_pan_urls, is_pan_url, normalize_pan, pan_identit
 from core.db import DraftSource, Task
 from pipeline import link_swap
 from publishers.mp_editor_snapshot import EditorItem
-from publishers.mp_link_targets import LinkAudit, LinkError
+from publishers.mp_link_targets import LinkAudit, LinkError, canonical_body
 from publishers.mp_publish_links import audit_item
 from sources.redian_source import _split_links
 
@@ -518,6 +518,96 @@ def test_publish_audits_non_body_fields(field: str, label: str):
     values[field] = "https://other.example.test/share"
     with pytest.raises(LinkError, match=label):
         audit_item(EditorItem(**values), DraftSource(1, "100", 9, (OWNED_SHARE,)))
+
+
+# ---------------- 新版编辑器：HTML5 容器与 ProseMirror 渲染层 ----------------
+# 2026-11-30 实测（wx.version=20638040）：编辑器用 HTML5 容器排版，libxml2
+# 不认这些标签；渲染层还会补一堆纯排版标记。两侧（模型 data.multi_item 与
+# 编辑器 ProseMirror）必须能比较相等，同时任何真正改了内容的差异仍要拦下。
+_IMG = "https://img.example.test/a.png"
+
+
+@pytest.mark.parametrize("tag", ["section", "article", "header", "footer", "figure",
+                                 "figcaption", "main", "aside", "mark"])
+def test_publish_accepts_html5_containers(tag: str):
+    """已知安全 HTML5 容器必须放行（原严格解析直接 `Tag X invalid` 全拦）。"""
+    LinkAudit([]).body(f"<{tag}><p>正文</p></{tag}>")
+    assert f"<{tag}>" in canonical_body(f"<{tag}><p>正文</p></{tag}>")
+
+
+@pytest.mark.parametrize("content", [
+    "<nav>菜单</nav>",
+    "<custom-el>x</custom-el>",
+    "<video src='https://other.example.test/v'></video>",
+    "<p><em>x</p></em>",
+    "<p>x</p><!DOCTYPE html>",
+    "<?xml version='1.0'?><p>x</p>",
+    "<a href='#ok' href='https://other.example.test/'>重复</a>",
+])
+def test_publish_still_fails_closed_on_unknown_or_broken_structure(content: str):
+    """放开的只有白名单容器；未知标签、错嵌套、声明、重复属性照旧拦截。"""
+    with pytest.raises(LinkError):
+        LinkAudit([]).body(content)
+
+
+def test_publish_canonical_body_ignores_pm_render_markers():
+    """模型侧（无标记）与编辑器渲染侧（补标记）必须比较相等。"""
+    model = f'<p><img data-src="{_IMG}" alt="图"></p>'
+    rendered = (f'<p><span><img data-src="{_IMG}" src="{_IMG}" alt="图"'
+                ' contenteditable="false" class="rich_pages wxw-img"></span>'
+                '<img class="ProseMirror-separator" alt="">'
+                '<br class="ProseMirror-trailingBreak"></p>')
+    list_model = "<ul><li>要点</li></ul>"
+    list_rendered = ('<ul class="list-paddingleft-1"><li class="list-paddingleft-3">'
+                     "<section>要点</section></li></ul>")
+    quote_model = "<blockquote><p>引用</p></blockquote>"
+    quote_rendered = "<blockquote><section><p>引用</p></section></blockquote>"
+    assert canonical_body(model) == canonical_body(rendered)
+    assert canonical_body(list_model) == canonical_body(list_rendered)
+    assert canonical_body(quote_model) == canonical_body(quote_rendered)
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    # 占位图带真 src：不是编辑器补的占位，不能当渲染标记吞掉
+    (f'<p><img data-src="{_IMG}" alt="图"></p>',
+     f'<p><img data-src="{_IMG}" alt="图">'
+     '<img class="ProseMirror-separator" src="https://other.example.test/x.png" alt=""></p>'),
+    # span 里有文字：不是纯图包裹层，不能剥
+    (f'<p>文字<img data-src="{_IMG}" alt="图"></p>',
+     f'<p><span>文字<img data-src="{_IMG}" alt="图"></span></p>'),
+    # 白名单之外的 class 原样保留
+    (f'<p><img data-src="{_IMG}" alt="图"></p>',
+     f'<p><img data-src="{_IMG}" alt="图" class="rich_pages wxw-img evil"></p>'),
+    # 正文文字不同不能靠渲染标记掩盖
+    ("<p>正文甲</p>", "<p>正文乙</p>"),
+])
+def test_publish_canonical_body_keeps_real_differences(left: str, right: str):
+    assert canonical_body(left) != canonical_body(right)
+
+
+def test_publish_audits_rendered_editor_content():
+    """渲染标记不影响审查：我方链接放行，别人的链接仍拦截。"""
+    owned = "https://pan.baidu.com/s/DemoAbC?pwd=abcd"
+    rendered = (f'<section><p>正文 <a href="{owned}">资料</a></p>'
+                f'<p><span><img data-src="{_IMG}" src="{_IMG}" alt="图"'
+                ' contenteditable="false" class="rich_pages wxw-img"></span>'
+                '<img class="ProseMirror-separator" alt="">'
+                '<br class="ProseMirror-trailingBreak"></p>'
+                '<ul class="list-paddingleft-1"><li><section>要点</section></li></ul></section>')
+    LinkAudit([owned]).body(rendered)
+    with pytest.raises(LinkError, match="跳转地址"):
+        LinkAudit([owned]).body(rendered.replace(owned, "https://other.example.test/x"))
+
+
+@pytest.mark.parametrize(("content", "reason"), [
+    # img 的 contenteditable 是已知属性，但只允许 "false"（编辑器渲染层会加）
+    ('<p><img src="https://img.example.test/a.png" contenteditable="true"></p>', "编辑属性"),
+    # 其它标签上的 contenteditable 根本不在允许属性里
+    ('<p contenteditable="true">正文</p>', "导航属性或组件"),
+])
+def test_publish_rejects_unverified_contenteditable(content: str, reason: str):
+    with pytest.raises(LinkError, match=reason):
+        LinkAudit([]).body(content)
 
 
 if __name__ == "__main__":

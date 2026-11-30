@@ -428,12 +428,20 @@ QR_SELECTOR = "img.login__type__container__scan__qrcode"
 _HOME_HINT = "cgi-bin/home"
 
 
-def chromium_proxy(proxy_url: str) -> dict | None:
+def chromium_proxy(proxy_url: str, *, has_auth: bool = False) -> dict | None:
     """把账号代理转成 Chromium `launch(proxy=...)` 能接受的格式。
 
     ★ Chromium 不认 socks5h://（ERR_NO_SUPPORTED_PROXIES）；Chrome 的 socks5
       本身就是远端解析 DNS，所以这里统一转成 socks5。HTTP 请求层仍保留
       socks5h（requests/PySocks 需要显式 h）。
+
+    ★ 2026-11-30 实测：Playwright 内置 Chromium **不支持带账号密码的 socks5**
+      代理，`launch(proxy={'server':'socks5://..','username':..})` 直接抛
+      `Browser does not support socks5 proxy authentication`，只报旧编辑器版本、
+      看起来像平台改版，其实是浏览器根本没起来（重复发 9 条合并失败告警）。
+      同一端口同时接受 HTTP CONNECT（tx01/tx02 实测均通过），且带认证的 HTTP
+      代理 Playwright 支持，所以有认证时改用 `http://` 连同一个 host:port。
+      指纹只与 UA/Cookie 相关，出口 IP 不变，账号身份不受影响。
     """
     if not proxy_url:
         return None
@@ -442,7 +450,10 @@ def chromium_proxy(proxy_url: str) -> dict | None:
     u = urlparse(proxy_url)
     if not (u.scheme and u.hostname):
         return {"server": proxy_url}
+    auth = bool(u.username and u.password) or has_auth
     scheme = "socks5" if u.scheme.lower().startswith("socks") else u.scheme
+    if scheme == "socks5" and auth:
+        scheme = "http"
     pd = {"server": f"{scheme}://{u.hostname}:{u.port or 1080}"}
     if u.username:
         pd["username"] = u.username
