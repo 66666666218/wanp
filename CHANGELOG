@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-30 15:10] FEAT: 养号稿「慢投」——按每日额度推进草稿箱（用户口径：一次投太多会被风控）。新增 `NURTURE_PUSH_PER_DAY`（默认 1 篇/号/天，0=只出稿不投）；`core/db.py` 升 SCHEMA_VERSION 5→6，`rewrite_tasks` 加 `drafted_at`（首次进草稿箱时间，`mark_pushed` 只写一次），新增 `nurture_pushed_today()` / `nurture_backlog()`；`pipeline/nurture.py::push_backlog()` 只取 `status='rewritten'`、从最早一篇开始、投前再过 `check_clean()`，失败留在 `rewritten` 等下次；`pipeline/scheduler.py` 每轮生成改 `push=False`（只出稿）并调 `push_backlog`，`force` 不能突破每日上限；CLI 加 `nurture --push-backlog/--limit`、`--status` 显示今日额度+积压；新增 `POST /api/nurture/push-backlog`、`GET /api/nurture` 返回 `push_quota`，卡密闸门从 `== /api/nurture` 改为前缀匹配。 (Files: core/db.py, config/settings.py, pipeline/nurture.py, pipeline/scheduler.py, main.py, server/schemas.py, server/routers/nurture.py, server/main.py, tests/test_nurture.py, tests/test_mp_merge.py, doc/API.md, README.md, CHANGELOG)
+
 - [2026-11-30 13:35] FIX: 养号稿不再进每日合并 —— `core/db.py::drafted_for_merge()` 增加 `COALESCE(kind,'resource') <> 'nurture'`，多图文合并只取带链接的资源稿；养号稿（零链接、独立单篇）留在草稿箱，等带链接的发表完再单独发。仓库 `.env` 现状已符合「不要一次堆进草稿箱」：`AUTO_PUSH=0` 让定时任务只出养号稿不投草稿，每号 3 天一篇 + 跨号 7 天方向冷却。无接口变更。 (Files: core/db.py, publishers/mp_merge.py, tests/test_mp_merge.py, CHANGELOG)
 
 - [2026-11-30 13:10] FIX: 测试不再直连真实库 —— `tests/test_core.py::TestDecisionTable` 以前直连 `data/gzhzdfw.db` 调 `prune_decisions(1)`，跑全量测试会把迁移来的 24135 行决策流水删除（本次已踩中并恢复）；改为 setUp 切到临时库。新增 `tools/restore_decisions.py`（默认 dry-run，按主键从安装版库幂等补回 decisions）。 (Files: tests/test_core.py, tools/restore_decisions.py, CHANGELOG)

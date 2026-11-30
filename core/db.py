@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS rewrite_tasks (
     error           TEXT DEFAULT '',
     created_at      REAL,
     updated_at      REAL,
+    drafted_at      REAL DEFAULT 0,             -- 首次进草稿箱时间(养号稿每日额度按它计数)
     UNIQUE(article_id, variant_no)
 );
 
@@ -331,7 +332,8 @@ DEAD_RETS = (200003, 45166, 412)
 #: v3: 新增 merge_batches（每日多图文合并）+ publish_schedules 两列
 #: v4: 合并批次保存已核实的有序逐篇摘要
 #: v5: 新增 orig_declarations（同一成稿全局只声明一次原创）
-SCHEMA_VERSION = 5
+#: v6: rewrite_tasks 新增 drafted_at（首次进草稿箱时间；养号稿每日投放额度按它计数）
+SCHEMA_VERSION = 6
 
 
 def connect() -> sqlite3.Connection:
@@ -395,6 +397,9 @@ def _migrate(c: sqlite3.Connection) -> None:
                      # 多账号 / 双内容形态: 老库补齐后按 0 + resource 解释, 行为不变
                      ("account_id", "INTEGER DEFAULT 0"),
                      ("kind", "TEXT DEFAULT 'resource'"),
+                     # 首次进草稿箱时间: 养号稿的每日投放额度按它计数, 不能靠
+                     # updated_at(任何一次改标题/回填封面都会把它刷新成"今天")。
+                     ("drafted_at", "REAL DEFAULT 0"),
                      # 这一版成稿投过哪些号(逗号分隔)。★ 只记 account_id 会被覆盖:
                      # 同一篇投 A 号再投 B 号, account_id 变成 B, A 号的投放事实就丢了。
                      ("pushed_accounts", "TEXT DEFAULT ''")):
@@ -757,8 +762,13 @@ def mark_pushed(task_id: int, account_id: int, media_id: str,
         c.execute(
             "UPDATE rewrite_tasks SET pushed_accounts=?, "
             "draft_media_id=COALESCE(NULLIF(?,''), draft_media_id), "
-            "status='drafted', error='', account_id=? WHERE id=?",
-            (raw, (media_id or "").strip(), int(account_id), int(task_id)))
+            "status='drafted', error='', account_id=?, "
+            # ★ 首次进草稿箱时间只写一次: 养号稿每日额度按它计数,
+            #   重复登记(同号再投/换号重投)不能把它刷新成"今天"。
+            "drafted_at=CASE WHEN COALESCE(drafted_at,0)=0 THEN ? "
+            "                ELSE drafted_at END "
+            "WHERE id=?",
+            (raw, (media_id or "").strip(), int(account_id), time.time(), int(task_id)))
         c.commit()
     return raw
 
@@ -898,6 +908,37 @@ def nurture_tasks(limit: int = 30, account_id: int | None = None) -> list[sqlite
         return list(c.execute(
             "SELECT * FROM rewrite_tasks WHERE kind='nurture'" + cond +
             " ORDER BY article_id DESC, variant_no ASC LIMIT ?", (*args, limit)))
+
+
+def nurture_pushed_today(account_id: int) -> int:
+    """该号今天已新建进草稿箱的养号稿篇数(每日额度用)。
+
+    ★ 按 `drafted_at` 而不是 `updated_at`: 后者任何一次改动(回填封面、改标题)
+      都会把它刷新, 额度会被历史稿反复占用。
+    老数据迁移前 drafted_at=0, 用 updated_at 兜底 —— 宁可少投一天,
+    也不能因为历史稿没有 drafted_at 就判成"今天一篇都没投"而一口气补投十几篇。
+    """
+    with closing(connect()) as c:
+        r = c.execute(
+            "SELECT COUNT(*) FROM rewrite_tasks "
+            "WHERE kind='nurture' AND status='drafted' AND COALESCE(account_id,0)=? "
+            "  AND COALESCE(NULLIF(drafted_at,0), updated_at, 0) >= ?",
+            (int(account_id), today_start())).fetchone()
+    return int(r[0] or 0)
+
+
+def nurture_backlog(account_id: int, limit: int = 10) -> list[sqlite3.Row]:
+    """该号待投的养号稿(只出稿未投), 按出稿时间从早到晚。
+
+    ★ 先出先投: 积压的都是几个月前生成的, 让最老的一篇先动,
+      而不是每次挑最新那篇 —— 否则老稿永远轮不到, 草稿箱里全是新稿。
+    """
+    with closing(connect()) as c:
+        return list(c.execute(
+            "SELECT * FROM rewrite_tasks "
+            "WHERE kind='nurture' AND status='rewritten' AND COALESCE(account_id,0)=? "
+            "ORDER BY COALESCE(created_at, updated_at, 0) ASC, id ASC LIMIT ?",
+            (int(account_id), max(1, int(limit)))))
 
 
 def set_task_account(task_id: int, account_id: int) -> None:

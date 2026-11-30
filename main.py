@@ -1282,6 +1282,14 @@ def cmd_nurture(a: argparse.Namespace) -> int:
         else:
             eta = f"（还有 {st['days_left']} 天）"
         print(f"  下次可出: {st['next_text']}{eta}")
+        quota = max(0, int(settings.nurture_push_per_day))
+        try:
+            used = db.nurture_pushed_today(acct)
+        except Exception:  # noqa: BLE001
+            used = 0
+        backlog = 0 if quota <= 0 else len(db.nurture_backlog(acct, limit=500))
+        print(f"  投放额度: 今天已投 {used}/{quota} 篇 · 积压待投 {backlog} 篇"
+              f"（每号每天慢慢投，一次投太多会被风控）")
         print(f"  累计: {st['count']} 篇")
         rows = db.nurture_tasks(10, account_id=acct)
         if rows:
@@ -1290,6 +1298,17 @@ def cmd_nurture(a: argparse.Namespace) -> int:
             for r in rows:
                 print(f"{r['article_id']:>6} {r['status']:>10} {r['word_count']:>6}  "
                       f"{(r['new_title'] or '')[:44]}")
+        return 0
+
+    if a.push_backlog:
+        force_q = bool(getattr(a, "force", False))
+        limit = max(1, int(a.limit)) if getattr(a, "limit", 0) else None
+        out = nurture.push_backlog(acct, limit=limit, force_quota=force_q)
+        if not out:
+            print("没有可投的积压养号稿（额度用完或库里没有 status=rewritten 的）")
+            return 0
+        for t in out:
+            print(f"✓ 养号稿已投: {t.new_title}  ({t.status}, 草稿 {t.draft_media_id or '-'})")
         return 0
 
     out = nurture.generate(account_id=acct, direction=a.direction or "",
@@ -4125,10 +4144,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("nurture", help="养号稿: 纯原创正能量, 不带任何链接")
     p.add_argument("--status", action="store_true", help="只看状态和倒计时, 不出稿")
+    p.add_argument("--push-backlog", action="store_true",
+                   help="不出稿, 只把积压的养号稿按每日额度慢慢推进草稿箱")
+    p.add_argument("--limit", type=int, default=0,
+                   help="配合 --push-backlog: 本次最多投几篇(默认 = 今日剩余额度)")
     p.add_argument("--direction", default="", help="自定义立意(留空 = 从方向池挑)")
     p.add_argument("--variants", type=int, default=1, help="出几版(1-3)")
     p.add_argument("--push", action="store_true", help="出稿后直接投草稿箱")
-    p.add_argument("--force", action="store_true", help="忽略间隔, 立刻出")
+    p.add_argument("--force", action="store_true",
+                   help="忽略间隔立刻出; 配合 --push-backlog = 无视每日额度")
     p.add_argument("--account", type=int, default=0,
                    help="目标公众号 id(默认 0 = 默认号: .env 官方号优先, 否则 mp 后台默认号)")
     p.set_defaults(fn=cmd_nurture)

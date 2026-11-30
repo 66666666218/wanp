@@ -74,6 +74,13 @@ class NurtureIn(BaseModel):
     account_id: int = Field(0, description="目标公众号")
 
 
+class NurtureBacklogIn(BaseModel):
+    account_id: int = Field(0, description="目标公众号")
+    limit: int = Field(0, ge=0, le=20,
+                       description="本次最多投几篇; 0 = 今日剩余额度")
+    force: bool = Field(False, description="无视每日额度(排障用, 会被风控)")
+
+
 # ---------------------------------------------------------------- mp 登录态 / 续期
 class MpImportIn(BaseModel):
     cookie: str = Field(..., min_length=10, description="完整 Cookie 字符串")

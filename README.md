@@ -1024,6 +1024,7 @@ DECIDE_MAX_ACCOUNTS_PER_RES=8  # 同一资源每天最多铺到几个号(0=不�
 DECIDE_TITLE_DUP_SIM=0.70      # 跨号成稿标题近似阈值(归一后 bigram Jaccard, 0=只拦完全相同)
 BURST_STRONG_EXTRA=2        # 强爆款(>=2x阈值)在普通爆款名额外额外几篇/天
 NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
+NURTURE_PUSH_PER_DAY=1      # 养号稿每次号每天最多投几篇(0=只出稿不投, 投太多会被风控)
 ```
 
 当前策略是"**同资源可多号分发，但必须换标题/正文**"：
@@ -1279,12 +1280,34 @@ python main.py source      # 会多一段「外部数据源」告诉你接上了
 养号稿补的是"正常创作者"的内容底色：**有人味、有观点、不推销、不导流**。
 
 ```bash
-python main.py nurture --status    # 节奏 / 上次 / 下次 / 累计
-python main.py nurture             # 到期才出，没到期直接告诉你下次什么时候
-python main.py nurture --force     # 现在就要一篇
+python main.py nurture --status        # 节奏 / 上次 / 下次 / 投放额度 / 积压
+python main.py nurture                 # 到期才出，没到期直接告诉你下次什么时候
+python main.py nurture --force         # 现在就要一篇
 python main.py nurture --direction "把一件很小的事坚持做下去" --variants 2
-python main.py nurture --push      # 出稿并投草稿箱
+python main.py nurture --push          # 出稿并投草稿箱（人工指定, 不看每日额度）
+python main.py nurture --push-backlog  # 把积压的老稿按每日额度慢慢投
 ```
+
+### 慢投：一次投太多会被风控（2026-11-30）
+
+养号稿的**投放节奏和生成节奏是两条线**：
+
+- 生成仍按 `NURTURE_INTERVAL_DAYS`（默认 3 天一篇）；
+- 投放走 `NURTURE_PUSH_PER_DAY`（**默认 1 篇/号/天**，`0` = 只出稿不自动投）。
+  每轮 `cron` 开头生成完，都会顺手把积压的 `status='rewritten'` 老稿
+  按额度推进草稿箱 —— **从最早一篇开始**，让 11-23 攒下的那一批按天逐篇消化。
+- 额度按 `rewrite_tasks.drafted_at`（首次进草稿箱时间）计数；
+  重复登记不会刷新它，所以历史稿不会反复占掉今天的额度。
+  迁移前的老数据 `drafted_at=0`，回退用 `updated_at` 兜底 —— 宁可少投一天，
+  也不会因为没记录就判成"今天一篇都没投"而一口气补投十几篇。
+- 每篇投前**再过一遍** `check_clean()`：积压稿可能是在规则收紧前生成的，
+  带链接/盘关键词的一律跳过，状态留在 `rewritten` 等人工改。
+- 投失败的那篇状态**也是** `rewritten`（不是 `failed`）—— 明天还能再试，
+  不会被误记成"已投"跳过。
+- 网页 `POST /nurture/push-backlog` 与 CLI 同一套额度；`GET /nurture`
+  返回 `push_quota`（今日已投 / 剩余 / 积压）供页面展示。
+- 养号稿**永不并入带链接的多图文合并**（见 `publishers/mp_merge.py`），
+  也不受 `AUTO_PUSH` 控制 —— 后者只管资源稿。
 
 - **不是洗稿**：没有源文，`article_id` 用**负数**（-1 起，不与 redian 正数 id 冲突），`kind='nurture'`；
 - **禁项硬扫**（8 类）：网址、网盘域名、引导加好友、关键词回复导流、资源/下载类字眼、
@@ -1346,7 +1369,9 @@ VBS 里 `Run(cmd, 0, True)` 的 `0` = `SW_HIDE`，在进程创建阶段就不建
 调度默认走智能决策：每轮先评估候选池，只对 `publish` 的动手。**每日配额**
 （`DAILY_QUOTA`，默认 2；可用 `DAILY_QUOTA_OVERRIDES` 按号覆盖）按"今天已推进篇数"消耗——洗完不投也算推进，否则在
 `AUTO_PUSH=0` 的默认模式下配额永不消耗，多轮调度会一天产出几十篇。
-养号稿**不占**这个配额：它按自己的 `NURTURE_INTERVAL_DAYS`（默认 3 天）走，每轮开头检查一次是否到期。
+养号稿**不占**这个配额：它按自己的 `NURTURE_INTERVAL_DAYS`（默认 3 天）走，每轮开头检查一次是否到期；
+出稿后**投放**另有 `NURTURE_PUSH_PER_DAY`（默认 1 篇/号/天）的慢投额度，避免草稿箱一次涌入太多被风控。
+养号稿的投放与 `AUTO_PUSH` 无关（后者只决定资源稿投不投）。
 
 自动投放规则（四道闸）：**未命中合规红线**（诱导/夸大）→ **未与已出稿撞车** → 同篇多版里优先"合规通过 + 事实干净"的那版 → **原创度**。
 - 默认只自动投 `safe`；`.env` 里 `AUTO_PUSH_REVIEW=1` 后，`review` 版本也会建草稿

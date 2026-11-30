@@ -107,6 +107,14 @@ class NurtureResult:
     direction: str = ""
 
 
+def _row(r, key: str, default=None):
+    """sqlite3.Row 用 []；测试里的 SimpleNamespace 用属性 —— 两种都认。"""
+    try:
+        return r[key]
+    except (TypeError, KeyError, IndexError):
+        return getattr(r, key, default)
+
+
 def _seasonal_direction(now: datetime | None = None) -> tuple[str, str] | None:
     now = now or datetime.now()
     for cat, d, (m, day) in _SEASONAL:
@@ -398,3 +406,91 @@ def generate(
     if not out:
         _log("养号稿：三次尝试都没出合格的稿（都踩了禁项或撞车），建议手动指定方向")
     return out
+
+
+def push_backlog(account_id: int = 0, *, limit: int | None = None,
+                 force_quota: bool = False) -> list[db.Task]:
+    """把积压的养号稿**按每日额度**慢慢推进草稿箱。
+
+    ★ 用户 2026-11-30 口径：养号稿慢慢投，一次投太多会被风控。
+      额度 = `NURTURE_PUSH_PER_DAY`（默认 1 篇/号/天），置 0 = 不自动投。
+      只取 `status='rewritten'` 的（已投过的不动），从**最早**的一篇开始，
+      这样 11-23 攒下来的那批会按天逐篇消化，而不是永远轮不到老稿。
+
+    ★ 与 `AUTO_PUSH` 无关：后者只管资源稿（`cron --push`），
+      养号稿的投放节奏是独立的一条线，别让两件事互相绑死。
+
+    返回本次实际投进草稿箱的任务。任何一篇失败只记日志并继续下一篇
+    （失败的那篇状态仍是 rewritten，下次还能再试，不会被误记为已投）。
+    """
+    if not account_id:
+        from publishers import dispatch as _dsp
+
+        account_id = _dsp._target_id(0)
+    quota = max(0, int(getattr(settings, "nurture_push_per_day", 1)))
+    if quota <= 0:
+        if not force_quota:
+            return []
+        _log("! 养号稿额度为 0, 仍按 --force 投放 —— 注意一次投太多会被风控")
+    elif int(limit or 0) > quota or force_quota:
+        # 调用方要的篇数超过每日额度: 宁可少投, 不能为了跑一次 CLI 顶风控。
+        _log(f"! 本次最多投 {quota} 篇(每日额度上限), 请求的 {limit or quota} 篇已截断")
+        limit = quota
+    n = max(1, int(limit)) if limit is not None else quota
+    # ★ force_quota("本次就投这么多")只在熟练排障时用: 它免掉"今日已投"的扣减,
+    #   但不能反过来把 quota>0 的上限也免掉 —— 那就是"一下投太多"本身。
+    if not force_quota:
+        used = db.nurture_pushed_today(account_id)
+        n = min(n, quota - used)
+        if n <= 0:
+            _log(f"养号稿投放额度已用完(今天已投 {used}/{quota} 篇)，明天再投下一篇")
+            return []
+
+    rows = db.nurture_backlog(account_id, limit=n)
+    if not rows:
+        return []
+
+    from pipeline import cover_pick
+    from publishers import dispatch as draft_sink
+
+    out: list[db.Task] = []
+    for row in rows:
+        tid = int(_row(row, "id") or 0)
+        title = str(_row(row, "new_title") or _row(row, "src_title") or "").strip()
+        html_path = str(_row(row, "html_path") or "")
+        try:
+            if not tid or not title or not html_path:
+                _log("    ! 养号稿缺标题或正文, 跳过")
+                continue
+            html = Path(html_path).read_text(encoding="utf-8")
+            # 第二道闸: 积压稿可能是在规则收紧前生成的, 投前再扫一遍禁项。
+            bad = check_clean(html)
+            if bad:
+                _log(f"    ✗ 积压养号稿命中禁项({'、'.join(sorted(set(bad)))})，跳过: {title[:30]}")
+                continue
+            res = draft_sink.push_draft(
+                title=title, html=html, digest=str(_row(row, "digest") or ""),
+                cover=cover_pick.cover_for_task(row).url,
+                # ★ 零链接稿传空名单（不是 None）：正文里任何盘链都判他人 ⇒ 拒投。
+                my_links=[],
+                account_id=account_id,
+                source=html_path,
+            )
+            db.mark_pushed(tid, int(res.account_id or account_id), res.media_id, html_path)
+            _log(f"  ✓ 养号稿已投({len(out) + 1}/{n}): {title[:40]} — {res.message}")
+            out.append(_task_from_row(row))
+        except Exception as e:  # noqa: BLE001 - 单篇失败不阻断后续
+            _log(f"    ✗ 养号稿投放失败: {type(e).__name__}: {e}")
+    return out
+
+
+def _task_from_row(row) -> db.Task:
+    """把库行还原成任务对象（投放成功后调用方要拿标题/路径展示）。"""
+    return db.Task(
+        article_id=int(_row(row, "article_id") or 0),
+        variant_no=int(_row(row, "variant_no") or 1),
+        account_id=int(_row(row, "account_id") or 0),
+        kind="nurture", new_title=str(_row(row, "new_title") or ""),
+        html_path=str(_row(row, "html_path") or ""), status="drafted",
+        draft_media_id=str(_row(row, "draft_media_id") or ""),
+    )

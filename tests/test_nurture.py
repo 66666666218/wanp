@@ -274,6 +274,184 @@ class TestGenerate(_Base):
         self.assertIn("草稿箱已满", out[0].task.error)
 
 
+class _FakeRes:
+    def __init__(self, media_id: str = "MEDIA123", account_id: int = 7):
+        self.media_id = media_id
+        self.account_id = account_id
+        self.account_name = "资源号"
+        self.message = "已投"
+
+
+class TestPushBacklog(_Base):
+    """养号稿积压的**慢投**: 一次投太多会被风控, 所以按每日额度慢慢来。
+
+    用户口径(2026-11-30): 先发完带链接的, 再每天投一篇养号稿。
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._quota = settings.nurture_push_per_day
+        settings.nurture_push_per_day = 1
+
+    def tearDown(self) -> None:
+        settings.nurture_push_per_day = self._quota
+        super().tearDown()
+
+    def _seed(self, n: int, account_id: int = 7, base: float | None = None) -> list[int]:
+        """塞 n 篇待投养号稿, 时间从早到晚(早的 id 在列表前面)。"""
+        base = base or (time.time() - 10 * 86400)
+        ids = []
+        for i in range(n):
+            p = self.tmp / "outputs" / f"n{account_id}_{i}.html"
+            p.write_text(CLEAN_BODY, encoding="utf-8")
+            # ★ article_id 按号错开: upsert 的唯一键是 (article_id, variant_no),
+            #   两号用同一组 id 会互相覆盖(测试里踩过)。
+            t = db.Task(article_id=-100 - account_id * 50 - i, variant_no=1,
+                        account_id=account_id, kind="nurture",
+                        new_title=f"老稿{i}", src_title=f"立意{i}",
+                        html_path=str(p), status="rewritten")
+            db.upsert_task(t)
+            with db.session() as c:
+                c.execute("UPDATE rewrite_tasks SET created_at=?, updated_at=? WHERE id=?",
+                          (base + i * 3600, base + i * 3600, t.id))
+            ids.append(t.id)
+        return ids
+
+    def test_quota_one_per_day(self):
+        ids = self._seed(3)
+        sent = []
+
+        def _fake_push(**kw):
+            sent.append(kw)
+            return _FakeRes(media_id=f"M{len(sent)}", account_id=7)
+
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", _fake_push):
+            out = nurture.push_backlog(7)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(sent[0]["account_id"], 7)
+        self.assertEqual(sent[0]["my_links"], [])       # 零链接稿传空名单
+        # 最先投的是最早那篇(ids[0])
+        self.assertEqual(int(db.nurture_backlog(7, limit=1)[0]["id"]), ids[1])
+        # 投过的那篇变成 drafted, 其余仍是 rewritten
+        with db.session() as c:
+            st = [r[0] for r in c.execute(
+                "SELECT status FROM rewrite_tasks WHERE kind='nurture' ORDER BY id")]
+        self.assertEqual(st, ["drafted", "rewritten", "rewritten"])
+
+    def test_quota_used_today_blocks_second(self):
+        self._seed(2)
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", lambda **kw: _FakeRes()):
+            nurture.push_backlog(7)
+            again = nurture.push_backlog(7)
+        self.assertEqual(again, [], "当天额度用完不能再投")
+
+    def test_oldest_first(self):
+        self._seed(3)
+        settings.nurture_push_per_day = 2
+        seen = []
+
+        def _fake_push(**kw):
+            seen.append(kw["title"])
+            return _FakeRes(media_id=f"M{len(seen)}")
+
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", _fake_push):
+            out = nurture.push_backlog(7)
+
+        self.assertEqual([r.new_title for r in out], ["老稿0", "老稿1"])
+        self.assertEqual(seen, ["老稿0", "老稿1"])
+
+    def test_quota_zero_disables(self):
+        self._seed(1)
+        settings.nurture_push_per_day = 0
+        import publishers.dispatch as dsp
+
+        pushed = []
+        with mock.patch.object(dsp, "push_draft", lambda **kw: pushed.append(kw)):
+            self.assertEqual(nurture.push_backlog(7), [])
+        self.assertEqual(pushed, [])
+
+    def test_force_ignores_today_usage_but_not_cap(self):
+        """force 只免"今天已投过"的扣减; 每日上限仍然在 —— 那是风控口径本身。"""
+        self._seed(3)
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", lambda **kw: _FakeRes()):
+            nurture.push_backlog(7)                     # 用掉今天的 1 篇
+            out = nurture.push_backlog(7, force_quota=True)
+        self.assertEqual(len(out), 1, "force 也不能突破每日 1 篇上限")
+
+    def test_failure_stays_rewritten(self):
+        """投失败的那篇不能被当成"投过了"跳过 —— 状态停在 rewritten, 明天再试。"""
+        self._seed(1)
+        import publishers.dispatch as dsp
+
+        def _boom(**kw):
+            raise RuntimeError("200003 invalid session")
+
+        with mock.patch.object(dsp, "push_draft", _boom):
+            out = nurture.push_backlog(7)
+        self.assertEqual(out, [])
+        with db.session() as c:
+            r = c.execute("SELECT status, drafted_at FROM rewrite_tasks "
+                          "WHERE kind='nurture'").fetchone()
+        self.assertEqual(r["status"], "rewritten")
+        self.assertEqual(int(r["drafted_at"] or 0), 0)
+
+    def test_dirty_backlog_skipped(self):
+        """规则收紧前生成的稿里若有链接/盘关键词, 投前第二道闸要拦住。"""
+        self._seed(1)
+        with db.session() as c:
+            c.execute("UPDATE rewrite_tasks SET html_path=? WHERE kind='nurture'",
+                      (str(self.tmp / "outputs" / "bad.html"),))
+        (self.tmp / "outputs" / "bad.html").write_text(
+            "加我微信领取资源包 https://example.com", encoding="utf-8")
+        import publishers.dispatch as dsp
+
+        pushed = []
+        with mock.patch.object(dsp, "push_draft", lambda **kw: pushed.append(kw)):
+            self.assertEqual(nurture.push_backlog(7), [])
+        self.assertEqual(pushed, [])
+
+    def test_drafted_at_written_once(self):
+        """首次进草稿箱时间只写一次: 重复登记不能把它刷成今天(否则额度天天重置)。"""
+        self._seed(1)
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", lambda **kw: _FakeRes()):
+            nurture.push_backlog(7)
+        self.assertEqual(db.nurture_backlog(7, limit=1), [])   # 已投, 积压里没了
+        with db.session() as c:
+            row = c.execute("SELECT id, drafted_at FROM rewrite_tasks "
+                            "WHERE kind='nurture'").fetchone()
+        first = float(row["drafted_at"])
+        self.assertGreater(first, db.today_start())
+        # 同号再登记一次(换草稿 id): drafted_at 不能被刷新
+        db.mark_pushed(int(row["id"]), 7, "M-again", "")
+        with db.session() as c:
+            second = c.execute("SELECT drafted_at FROM rewrite_tasks "
+                               "WHERE kind='nurture'").fetchone()[0]
+        self.assertEqual(first, float(second))
+
+    def test_account_isolation(self):
+        """7 号的积压不该被 8 号的额度或积压影响。"""
+        self._seed(2, account_id=7)
+        self._seed(2, account_id=8)
+        import publishers.dispatch as dsp
+
+        with mock.patch.object(dsp, "push_draft", lambda **kw: _FakeRes()):
+            out = nurture.push_backlog(7)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(db.nurture_pushed_today(7), 1)
+        self.assertEqual(db.nurture_pushed_today(8), 0)
+        self.assertEqual(len(db.nurture_backlog(8, limit=10)), 2)
+
+
 class TestCrossDirectionCooldown(unittest.TestCase):
     def test_recent_cross_directions(self):
         from types import SimpleNamespace

@@ -638,6 +638,12 @@ class Settings:
     nurture_interval_days: int = field(
         default_factory=lambda: int(_get("NURTURE_INTERVAL_DAYS", "3")))
     nurture_words: int = field(default_factory=lambda: int(_get("NURTURE_WORDS", "1100")))
+    # 养号稿每天最多投几篇进草稿箱（每号每天独立计数）。0 = 不自动投，只出稿。
+    # ★ 用户 2026-11-30 口径：养号稿慢慢投，一次投太多会被风控。
+    #   积压的养号稿由定时任务按这个额度从最早的一篇开始逐日推进，
+    #   而不是一次性把十几篇全塞进草稿箱。
+    nurture_push_per_day: int = field(
+        default_factory=lambda: max(0, int(_get("NURTURE_PUSH_PER_DAY", "1") or 1)))
     # 同一养号立意跨账号冷却天数。实测 2026-10-24 号2~号6 五篇养号稿
     # 全用同一个方向（"把一件很小的事坚持做下去"），标题都是擦灶台/擦桌子。
     nurture_cross_cooldown_days: int = field(

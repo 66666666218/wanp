@@ -186,7 +186,9 @@ def create_app() -> FastAPI:
             or path.startswith("/api/mp/login")
             or path.startswith("/api/mp/import")
             or path.startswith("/api/mp/renew/switch")
-            or (path == "/api/nurture" and method not in ("GET", "HEAD"))
+            # ★ 用 startswith 而不是 == : 新增的 /api/nurture/push-backlog
+            #   也会真的建草稿, 精确匹配会把它漏在卡密闸门外。
+            or (path.startswith("/api/nurture") and method not in ("GET", "HEAD"))
             or (path.startswith("/api/tasks/")
                 and (path.endswith("/push") or path.endswith("/push-all")))
             # ★ 定时发表会真的把内容发出去，安装版必须和投放同级别卡密校验

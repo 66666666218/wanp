@@ -367,29 +367,68 @@ def _maybe_trend() -> None:
         _log(f"  · 趋势采样跳过: {type(e).__name__}: {e}")
 
 
+def _drain_nurture(account_id: int, n_new: int) -> int:
+    """把积压的养号稿**按每日额度**慢慢推进草稿箱。
+
+    ★ 用户 2026-11-30 口径: 一下投太多会被风控, 所以养号稿不走 `AUTO_PUSH`，
+      也不跟着资源稿的节奏走 —— 每天每号默认只投 1 篇(`NURTURE_PUSH_PER_DAY`)。
+    ★ 额度由 `nurture.push_backlog` 自己按 `drafted_at` 结算(生成≠投放,
+      所以 `n_new` 不扣额度, 只在日志里说明当成稿）。
+    ★ 投之前先确认这个号能写草稿(只读 cookie 会一路失败到 200003, 白跑)。
+    """
+    quota = max(0, int(getattr(settings, "nurture_push_per_day", 1)))
+    if quota <= 0:
+        return 0
+    try:
+        from publishers import dispatch as _dsp
+
+        if _dsp.route_of(account_id) == "cookie":
+            from publishers import mp_session, mp_store
+
+            acct = mp_store.get(account_id) or mp_store.default()
+            can, why = mp_session.can_edit(acct) if acct else (False, "没有 mp 登录态")
+            if not can:
+                _log(f"  · 养号稿积压投放跳过: 账号 {account_id} 不能写草稿({why})")
+                return 0
+        from pipeline import nurture
+
+        out = nurture.push_backlog(account_id)
+        if out:
+            _log(f"  ✓ 养号稿积压投放: {len(out)} 篇(今日额度 {quota}/号"
+                 f"{f', 本轮新出 {n_new} 篇' if n_new else ''})")
+        return len(out)
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ! 养号稿积压投放失败: {e}")
+        return 0
+
+
 def _maybe_nurture(account_id: int = 0) -> int:
-    """养号稿到期就出一篇。任何异常都只记日志, 不能拖垮整轮资源稿。
+    """养号稿到期就出一篇；无论到不到期, 都按每日额度补投积压的老稿。
+
+    任何异常都只记日志, 不能拖垮整轮资源稿。
 
     ★ 到期与否按**目标账号**判断：多账号下每个号各有各的 3 天周期，
       用全局状态会让 A 号的产出把 B 号的养号稿一整天都压住。
+    ★ 生成用 `push=False`(只出稿), 投放统一走 `push_backlog` 的每日额度 ——
+      否则一到期现场投一篇、又补投一篇积压, 一天就是 2 篇, 正是用户说的风控口径。
     """
     if not settings.nurture_enabled:
         return 0
+    n_new = 0
     try:
         from pipeline import nurture
 
         st = nurture.status(account_id)
-        if not st["due"]:
-            return 0
-        _log(f"\n养号稿到期(账号 {account_id} · 上次 {st['last_text'] or '从无'}, "
-             f"每 {st['interval_days']} 天一篇)")
-        out = nurture.generate(account_id=account_id, push=settings.auto_push)
-        if out:
-            _log(f"  ✓ 养号稿已出: {out[0].task.new_title}")
-        return len(out)
+        if st["due"]:
+            _log(f"\n养号稿到期(账号 {account_id} · 上次 {st['last_text'] or '从无'}, "
+                 f"每 {st['interval_days']} 天一篇)")
+            out = nurture.generate(account_id=account_id, push=False)
+            if out:
+                _log(f"  ✓ 养号稿已出(未投): {out[0].task.new_title}")
+            n_new = len(out)
     except Exception as e:  # noqa: BLE001
         _log(f"  ! 养号稿生成失败: {e}")
-        return 0
+    return n_new + _drain_nurture(account_id, n_new)
 
 
 def rotation_targets(all_accounts: bool, account_id: int = 0) -> list[int]:
@@ -476,7 +515,7 @@ def start(interval_min: int = 0, once: bool = False, days: int = 2,
             if settings.daily_quota_overrides else "")
          + f" · 同资源冷却 {settings.cooldown_days} 天 · "
           f"养号稿每 {settings.nurture_interval_days} 天一篇"
-          f"{'(含自动投放)' if settings.auto_push else '(只出稿)'}")
+          f" · 投放额度 {settings.nurture_push_per_day} 篇/号/天")
     if not once:
         _log("Ctrl+C 停止")
 

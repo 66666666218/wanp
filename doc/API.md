@@ -51,8 +51,9 @@
 | 手机预览 | GET | `/preview/{aid}/{variant}` | 返回 HTML 预览页 |
 | 取成稿文件 | GET | `/files/{aid}/{variant}/{kind}` | `kind=html|md` |
 | 洗稿 | POST | `/rewrite` | 后台任务；指定 ids 或按候选顺序 |
-| 养号状态 | GET | `/nurture` | 到期判断 + 历史 |
+| 养号状态 | GET | `/nurture` | 到期判断 + 历史 + `push_quota` |
 | 生成养号稿 | POST | `/nurture` | 后台任务 |
+| 慢投积压养号稿 | POST | `/nurture/push-backlog` | 按每日额度推进草稿箱（同步） |
 | 账号列表 | GET | `/accounts` | 官方 API 账号 |
 | 新增账号 | POST | `/accounts` | AppID/AppSecret |
 | 修改账号 | POST | `/accounts/{aid}` | 留空的 secret 不改 |
@@ -307,6 +308,56 @@
 
 - `ids` 为空时按候选顺序取 `limit` 篇。
 - `mode`：`auto`（≥800 字改写 / <800 字扩写）/ `rewrite` / `expand`。
+
+### POST `/nurture/push-backlog` — 慢投积压养号稿（2026-11-30 新增）
+
+**用户口径**：养号稿一次投太多会被风控。所以**不跟资源稿的 `AUTO_PUSH` 走**，
+按「每号每天 N 篇」慢慢推进草稿箱（`NURTURE_PUSH_PER_DAY`，默认 1）。
+
+请求（全部可省略）：
+
+```json
+{"account_id": 0, "limit": 0, "force": false}
+```
+
+- `account_id=0` → 默认号的真实 id（与 `dispatch._target_id` 同口径）。
+- `limit=0` → 取今日剩余额度；给了值也会被截断到 `NURTURE_PUSH_PER_DAY`。
+- `force=true` → 只免「今天已投过 N 篇」的扣减，**不突破每日上限**（排障用）。
+
+响应：
+
+```json
+{
+  "pushed": 1,
+  "titles": ["把一件小事做十九年"],
+  "account_id": 1,
+  "quota": {"per_day": 1, "used_today": 1},
+  "message": "已投 1 篇"
+}
+```
+
+额度用完不是错误，返回 `pushed=0` 并给出原因：
+
+```json
+{"pushed": 0, "titles": [], "message": "今天这个号已经投了 1/1 篇，明天再投下一篇"}
+```
+
+规则：
+
+- 只取 `status='rewritten'` 的积压稿，**从最早一篇**开始投（老稿先消化）。
+- 投前正文再过一遍 `nurture.check_clean()`（规则收紧前生成的稿可能带链接）；
+  命中禁项的直接跳过。
+- 投成功才 `mark_pushed`（写 `drafted_at`）；失败的留在 `rewritten` 等下次，
+  不会被误记为已投。
+- 每日额度按 `drafted_at` 计数，**重复登记不会刷新它**。
+
+`GET /nurture` 同时返回额度面板：
+
+```json
+{"push_quota": {"per_day": 1, "used_today": 1, "left_today": 0, "backlog": 113}}
+```
+
+CLI：`python main.py nurture --status` 看额度/积压；`nurture --push-backlog` 手动慢投。
 
 ---
 
@@ -581,7 +632,8 @@ GET /api/cloud/license
 - `POST /api/cloud/license/heartbeat`：续签并检测禁用；
 - `DELETE /api/cloud/license`：只清本机缓存，不释放服务端绑定；
 - `LICENSE_ENFORCE=1` 时，未激活/失效会拦 `/rewrite`、`/decisions/apply`、
-  `/tasks/*/push`、`/mp/login`、`/mp/import`、`/mp/renew/switch`、`POST /nurture`；
+  `/tasks/*/push`、`/mp/login`、`/mp/import`、`/mp/renew/switch`、
+  `POST /nurture`（含 `/nurture/push-backlog`，按前缀匹配）；
 - `LLM_VIA_LICENSE_SERVER=1` 时洗稿走 `/llm/chat/completions`，客户端不再需要上游 Key。
 
 ### 出稿引擎 `/llm/engine`（2026-11-09 新增；**2026-11-19 改为统一云端**）

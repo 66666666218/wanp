@@ -3,9 +3,10 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
 
+from config.settings import settings
 from core import accounts, db
 from server import jobs
-from server.schemas import NurtureIn
+from server.schemas import NurtureBacklogIn, NurtureIn
 
 router = APIRouter(tags=["nurture"])
 
@@ -43,7 +44,20 @@ def nurture_info(limit: int = Query(12, ge=1, le=100),
         aid = it["account_id"]
         it["account_name"] = accts.get(aid) or ("默认账号(.env)" if aid == 0 else f"账号{aid}")
     st = nurture.status(account_id)
-    return {"status": st, "items": items, "account_id": account_id}
+    # ★ 积压投放额度: 一次投太多会被风控, 所以页面上要看得到"今天还能投几篇"
+    #   和"还压着多少篇"。account_id 为空时按默认号展示(与 status 同口径)。
+    try:
+        quota = max(0, int(settings.nurture_push_per_day))
+        q_acct = account_id
+        if q_acct is None:
+            q_acct = st.get("account_id") or 0
+        used = db.nurture_pushed_today(int(q_acct or 0)) if quota > 0 else 0
+        backlog = len(db.nurture_backlog(int(q_acct or 0), limit=500)) if quota > 0 else 0
+    except Exception:  # noqa: BLE001 - 额度展示失败不能拖垮状态页
+        quota, used, backlog = 0, 0, 0
+    return {"status": st, "items": items, "account_id": account_id,
+            "push_quota": {"per_day": quota, "used_today": used,
+                           "left_today": max(0, quota - used), "backlog": backlog}}
 
 
 @router.post("/nurture")
@@ -79,3 +93,51 @@ def nurture_create(body: NurtureIn) -> dict:
 
     job = jobs.runner.submit("nurture", work, total=body.variants, message="排队中")
     return {"job_id": job.id, "total": body.variants}
+
+
+@router.post("/nurture/push-backlog")
+def nurture_push_backlog(body: NurtureBacklogIn) -> dict:
+    """把积压的养号稿按每日额度慢慢推进草稿箱(同步执行)。
+
+    ★ 一次投太多会被风控: 默认每号每天只投 `NURTURE_PUSH_PER_DAY` 篇,
+      额度用完了返回 pushed=0 + 原因, 不是错误。
+    ★ 只取 status='rewritten' 的老稿、从最早一篇开始, 投成功的才标 drafted,
+      失败的仍留在 rewritten 等下次 —— 不会把失败当"已投"跳过。
+    """
+    from pipeline import nurture
+
+    running = jobs.runner.any_running()
+    if running:
+        raise HTTPException(409, detail=f"已有任务在执行({running.kind}), 请等它跑完")
+    acct = body.account_id
+    if not acct:
+        from publishers import dispatch as _dsp
+
+        acct = _dsp._target_id(0)
+    if not acct:
+        raise HTTPException(400, detail="没有可用的公众号: 先配 .env 或 mplogin 扫码")
+
+    quota = max(0, int(settings.nurture_push_per_day))
+    if quota <= 0 and not body.force:
+        return {"pushed": 0, "titles": [],
+                "message": "NURTURE_PUSH_PER_DAY=0：养号稿只出稿不自动投"}
+    try:
+        used = db.nurture_pushed_today(acct)
+    except Exception:  # noqa: BLE001
+        used = 0
+    limit = body.limit or None
+    if limit is None and not body.force:
+        limit = max(0, quota - used)
+        if limit <= 0:
+            return {"pushed": 0, "titles": [],
+                    "message": f"今天这个号已经投了 {used}/{quota} 篇，明天再投下一篇"}
+
+    out = nurture.push_backlog(acct, limit=limit, force_quota=body.force)
+    return {
+        "pushed": len(out),
+        "titles": [t.new_title for t in out],
+        "account_id": acct,
+        "quota": {"per_day": quota, "used_today": used + len(out)},
+        "message": (f"已投 {len(out)} 篇" if out
+                    else "没有可投的积压养号稿(或全部投放失败, 详见日志)"),
+    }

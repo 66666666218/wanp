@@ -630,7 +630,7 @@ def test_migration_v3_keeps_unverified_batches_unbound(merge_db):
             PRAGMA user_version=3;
         """)
     with db.session() as c:
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert c.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
         indexes = {r[1] for r in c.execute("PRAGMA index_list(merge_batches)")}
         assert "ix_merge_draft" in indexes
         cols = {r[1] for r in c.execute("PRAGMA table_info(publish_schedules)")}
