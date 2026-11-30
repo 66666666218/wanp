@@ -1726,18 +1726,23 @@ def mark_merge_batch(batch_id: int, *, status: str | None = None,
 
 
 def drafted_for_merge(*, window_days: int = 3) -> list[sqlite3.Row]:
-    """可参与多图文合并的成稿行（已进草稿箱、非重复稿、窗口期内）。
+    """可参与多图文合并的成稿行（已进草稿箱、非重复稿、非养号稿、窗口期内）。
 
     不做"是否已合并"过滤 —— 那要解析 `merge_batches.source_task_ids`，
     由 `merged_task_ids()` 单独提供，调用方用集合差集排除，避免 SQL 里拼字符串。
     按稿件分数降序：第 0 篇是多图文的头条，应该是最好的那篇。
+
+    ★ 养号稿**永不进合并**：它是"零链接、单独一篇、慢慢养"的内容，
+    并进带链接的多图文里既违和，合并成功后还会把它的单稿草稿删掉。
+    用户 2026-11-30 口径：「先发完带链接的，再发一篇养号稿」。
     """
     since = time.time() - max(1, int(window_days)) * 86400
     with closing(connect()) as c:
         return c.execute(
             "SELECT * FROM rewrite_tasks "
             "WHERE status='drafted' AND COALESCE(pushed_accounts,'') <> '' "
-            "  AND COALESCE(dup,'') = '' AND COALESCE(updated_at,0) >= ? "
+            "  AND COALESCE(dup,'') = '' AND COALESCE(kind,'resource') <> 'nurture' "
+            "  AND COALESCE(updated_at,0) >= ? "
             "ORDER BY COALESCE(orig_score,0) DESC, COALESCE(flavor_score,0) DESC, "
             "         id ASC",
             (since,)).fetchall()

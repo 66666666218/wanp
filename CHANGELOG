@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-30 13:35] FIX: 养号稿不再进每日合并 —— `core/db.py::drafted_for_merge()` 增加 `COALESCE(kind,'resource') <> 'nurture'`，多图文合并只取带链接的资源稿；养号稿（零链接、独立单篇）留在草稿箱，等带链接的发表完再单独发。仓库 `.env` 现状已符合「不要一次堆进草稿箱」：`AUTO_PUSH=0` 让定时任务只出养号稿不投草稿，每号 3 天一篇 + 跨号 7 天方向冷却。无接口变更。 (Files: core/db.py, publishers/mp_merge.py, tests/test_mp_merge.py, CHANGELOG)
+
 - [2026-11-30 13:10] FIX: 测试不再直连真实库 —— `tests/test_core.py::TestDecisionTable` 以前直连 `data/gzhzdfw.db` 调 `prune_decisions(1)`，跑全量测试会把迁移来的 24135 行决策流水删除（本次已踩中并恢复）；改为 setUp 切到临时库。新增 `tools/restore_decisions.py`（默认 dry-run，按主键从安装版库幂等补回 decisions）。 (Files: tests/test_core.py, tools/restore_decisions.py, CHANGELOG)
 
 - [2026-11-30 11:50] FIX: 运行环境反转到仓库库：计划任务入口 `tools/run_task_installed.bat` 不再设 `GZH_HOME=%APPDATA%\gzhzdfw-desktop`，三个定时任务与本机服务（`python -m server.main`）共用仓库库 `data/gzhzdfw.db`；新增 `tools/migrate_from_desktop.py`（默认 dry-run，`--apply` 前自动在线备份）把安装版库的 rewrite_tasks/decisions/trend_watch/trend_samples/outputs 并入仓库库（撞号另存、UNIQUE 冲突跳过、不迁 mp_accounts/mp_proxies/alerts/renew_attempts）；`desktop/main.js` 的 `dataHome()` 支持 `GZH_HOME` 显式覆盖；`main.py::_warn_stale_home()` 改为两口径提示（仓库库陈旧=定时任务没跑 / 别的 GZH_HOME 陈旧=去掉再查）。无接口变更。 (Files: tools/migrate_from_desktop.py, tools/run_task_installed.bat, desktop/main.js, main.py, tests/test_home_guard.py, README.md, doc/运行环境统一-2026-11-10.md, CHANGELOG)

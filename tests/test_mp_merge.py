@@ -47,7 +47,8 @@ def acct():
 def _add_task(*, task_id: int, account_id: int, appmsgid: str,
               title: str = "标题", pushed_bare: bool = False,
               dup: str = "", status: str = "drafted", my_links: str = "",
-              age_days: float = 0.0, orig_score: float = 10.0) -> int:
+              age_days: float = 0.0, orig_score: float = 10.0,
+              kind: str = "resource") -> int:
     """插一条已投草稿的成稿行。`pushed_bare` = 老库里只有号没有草稿 id 的写法。"""
     pushed = str(account_id) if pushed_bare else f"{account_id}:{appmsgid}"
     ts = time.time() - age_days * DAY
@@ -55,12 +56,12 @@ def _add_task(*, task_id: int, account_id: int, appmsgid: str,
         c.execute(
             "INSERT INTO rewrite_tasks (id, article_id, variant_no, new_title, "
             "src_title, html_path, status, dup, pushed_accounts, draft_media_id, "
-            "orig_score, flavor_score, created_at, updated_at, my_links) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "orig_score, flavor_score, created_at, updated_at, my_links, kind) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (int(task_id), -int(task_id), 1, title, title,
              f"outputs/{task_id}/v1.html", status, dup, pushed,
              ("" if pushed_bare else appmsgid),
-             float(orig_score), 5.0, ts, ts, my_links),
+             float(orig_score), 5.0, ts, ts, my_links, kind),
         )
     return int(task_id)
 
@@ -186,6 +187,16 @@ def test_collect_skips_dup_and_bare_and_stale(merge_db, acct):
     _add_task(task_id=4, account_id=1, appmsgid="1004", age_days=10)       # 超窗口
     cands = mp_merge.collect_candidates(acct, limit=10, window_days=3)
     assert [c.appmsgid for c in cands] == ["1001"]
+
+
+def test_collect_excludes_nurture(merge_db, acct):
+    """养号稿不进合并：先发带链接的，养号稿单独一篇再发（用户 2026-11-30 口径）。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002", kind="nurture")
+    cands = mp_merge.collect_candidates(acct, limit=10)
+    assert [c.appmsgid for c in cands] == ["1001"], "养号稿不能被并进带链接的多图文"
 
 
 def test_collect_excludes_already_merged(merge_db, acct):
