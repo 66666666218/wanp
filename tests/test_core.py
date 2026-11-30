@@ -912,6 +912,26 @@ class TestVariantLead(unittest.TestCase):
 
 
 class TestDecisionTable(unittest.TestCase):
+    # ★ 2026-11-30: 这组用例以前直连真实 data/gzhzdfw.db, prune_decisions(1) 当场
+    #   把迁移来的 24135 行决策流水删光。决策流水是"同资源冷却/选题回放"的输入,
+    #   不能拿真库当测试夹具 —— 统一改到临时库。
+    def setUp(self):
+        import tempfile
+
+        from config.settings import settings
+
+        self._db_path = settings.db_path
+        self._tmp = tempfile.mkdtemp()
+        settings.db_path = str(Path(self._tmp) / "t.db")
+
+    def tearDown(self):
+        import shutil
+
+        from config.settings import settings
+
+        settings.db_path = self._db_path
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
     def test_prune_decisions_commits(self):
         """closing(connect()) 不提交事务 —— 不显式 commit 的话 DELETE 会被静默回滚"""
         from core import db
