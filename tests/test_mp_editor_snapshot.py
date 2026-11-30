@@ -145,6 +145,7 @@ def test_chromium_reads_complete_saved_models_in_order(sample_editor, count: int
 
 @pytest.mark.parametrize(("change", "error"), [
     ("wx.version = 'future'", "编辑器版本尚未验证"),
+    ("document.scripts[0].removeAttribute('src')", "编辑器版本尚未验证"),
     ("document.scripts[0].src = 'https://evil.example/appmsg_edit.js'", "编辑器版本尚未验证"),
     ("wx.cgiData.bizUin = 222", "账号或草稿 ID 与编辑器不符"),
     ("wx.cgiData.appmsg_data.app_id = 101", "账号或草稿 ID 与编辑器不符"),
@@ -181,6 +182,27 @@ def test_chromium_accepts_new_editor_version_and_single_timestamp(sample_editor)
                   " + '&timestamp=1700000000')")
     snap = editor.read_snapshot(page, ACCOUNT, DRAFT)
     assert len(snap.items) == 2 and snap.active_index == 1
+
+
+@pytest.mark.parametrize("version", ["79944763", "20638040", "33266387", "99999999", "123456789012"])
+def test_chromium_accepts_any_plausible_build_number(sample_editor, version: str):
+    """`wx.version` 是 mpres 静态构建号，按灰度分支各自发版（实测已见 3 个并存）。
+
+    白名单追不上新构建号；真正的安全断言是结构核对，所以纯数字构建号一律放行，
+    包括从未记录过的值。
+    """
+    page = sample_editor(2)
+    page.evaluate(f"wx.version = '{version}'")
+    assert len(editor.read_snapshot(page, ACCOUNT, DRAFT).items) == 2
+
+
+@pytest.mark.parametrize("version", ["''", "123", "1234567890123", "'future'", "'33266387x'", "-1"])
+def test_chromium_rejects_implausible_build_number(sample_editor, version: str):
+    """空值、太短/太长、非纯数字的版本号仍判为「编辑器版本尚未验证」。"""
+    page = sample_editor(2)
+    page.evaluate(f"wx.version = {version}")
+    with pytest.raises(editor.SnapshotError, match="编辑器版本尚未验证"):
+        editor.read_snapshot(page, ACCOUNT, DRAFT)
 
 
 def test_chromium_accepts_known_empty_link_shells(sample_editor):

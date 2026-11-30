@@ -26,10 +26,14 @@ if TYPE_CHECKING:
 
 EDITOR = "/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&isMul=0"
 SEL_BODY = ".rich_media_content .ProseMirror"
-# 2026-11-30 实测：未扫码号看到的编辑器已升到 20638040（原 79944763），
-# 新版会重定向补一个 `timestamp` 缓存参数。这里保留旧版是为了兼容还没
-# 切灰度的号；两个版本的结构校验点一致。再遇到未知版本仍按设计拦截。
-EDITOR_VERSIONS = ("79944763", "20638040")
+# 2026-11-30 实测：`wx.version` 是 mpres 的**静态构建号**，按灰度分支各自发版，
+# 同一批号上同时存在 79944763 / 20638040 / 33266387 三个值（11、15 号落在
+# 33266387，其余号在 20638040）。所以「逐个值加白名单」永远追不上，每发一次版
+# 就全局失效。改为：版本必须是纯数字构建号（6–12 位），且页面里必须有合法主机
+# 下的 `appmsg_edit_v2_gray_fe.*` 编辑器脚本。真正证明「读的是实际发表所用模型」
+# 的是 `_READ_JS` 的身份/篇数/篇序/模型与目录及编辑区逐项核对，版本号只用来
+# 识别明显异常（空值、非数字、脚本缺失）。已知值仅用于观测记录。
+EDITOR_VERSIONS = ("79944763", "20638040", "33266387")
 _EDITOR_SCRIPT_MARK = "/media/appmsg_edit_v2_gray_fe."
 _EDITOR_SCRIPT_HOST = "https://res.wx.qq.com/mpres/zh_CN/htmledition/"
 _ID = re.compile(r"[1-9][0-9]*")
@@ -243,7 +247,7 @@ def read_draft_snapshot(acct: MPAccount, appmsgid: str, *, headless: bool = True
 # 目标脚本提交时遍历同一目录的 article 实例。这里只用 data.getData()
 # 和 getView()；article.getData()/flush()/getEditorData() 都有写状态的副作用。
 _READ_JS = r"""
-([origin, versions, scriptHost, scriptMark, biz, appid, bodySelector, fields, nav, covers]) => {
+([origin, knownVersions, scriptHost, scriptMark, biz, appid, bodySelector, fields, nav, covers]) => {
   const fail = (reason, index = -1) => ({reason, index});
   // 2026-11-30 实测：新版编辑器会在导航时补一个 `timestamp` 缓存参数（只有 1 个），
   // 旧版没有。它不改变稿件身份，仍校验其余参数唯一且值正确。
@@ -258,10 +262,13 @@ _READ_JS = r"""
       query.get('type') !== '77' || query.get('isMul') !== '0' || query.get('appmsgid') !== appid)
     return fail('page');
   const wx = window.wx;
-  // 版本白名单（`EDITOR_VERSIONS`）：脚本文件名带 hash，会随灰度变化，
-  // 所以只核对脚本在合法主机下、文件名停在已知的编辑器 chunk 上。
+  // `wx.version` 是 mpres 的静态构建号，每发一次版就变（实测已见 79944763 /
+  // 20638040 / 33266387 三个并存）。白名单挡不住新构建号，真正起作用的是这个
+  // 函数后面的结构核对；这里只拦明显异常的版本（空值/非纯数字）并确认编辑器
+  // 脚本来自合法主机下的 appmsg_edit_v2_gray_fe.* chunk。
   const scripts = [...document.scripts].map(s => s.src);
-  if (!versions.includes(String(wx?.version)) ||
+  const version = String(wx?.version ?? '');
+  if (!/^[0-9]{6,12}$/.test(version) ||
       !scripts.some(s => s.startsWith(scriptHost) && s.includes(scriptMark)))
     return fail('version');
   const cgi = wx.cgiData;
@@ -329,7 +336,7 @@ _READ_JS = r"""
     if (!node.attributes.length && [...node.childNodes].every(n => n.nodeType === Node.TEXT_NODE))
       node.replaceWith(...node.childNodes);
   }
-  return {items, data_seq: data.data_seq, index, active: {
+  return {items, data_seq: data.data_seq, index, version, active: {
     title: title.innerText.trim(), titleHtml: title.innerHTML, digest: digest.value,
     author: author.value, body: copy.innerHTML, checked: source.checked,
     source: display.textContent.trim(),
@@ -413,6 +420,10 @@ def read_snapshot(page: Page, acct: MPAccount, appmsgid: str) -> EditorSnapshot:
         if reason := raw.get("reason"):
             prefix = f"第 {raw['index'] + 1} 篇：" if raw["index"] >= 0 else ""
             raise SnapshotError(prefix + _REASONS[reason])
+        version = str(raw.get("version") or "")
+        if version not in EDITOR_VERSIONS:
+            # 构建号每发版就变，不能拦；记一行便于复盘时知道当时的编辑器版本。
+            _log(f"  · 只读编辑器出现未记录的构建号 {version}（结构核对通过）")
         items = []
         for i, pair in enumerate(raw["items"], 1):
             try:

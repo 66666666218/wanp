@@ -56,6 +56,8 @@ class MergeResult:
     deleted: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     titles: list[str] = field(default_factory=list)
+    # 平台侧已删除、本地仍记 drafted 的候选草稿 id（只读筛出，不改本地状态）
+    stale_drafts: list[str] = field(default_factory=list)
     message: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -66,7 +68,8 @@ class MergeResult:
             "merged_appmsgid": self.merged_appmsgid,
             "schedule_id": self.schedule_id,
             "deleted": list(self.deleted), "errors": list(self.errors),
-            "titles": list(self.titles), "message": self.message,
+            "titles": list(self.titles), "stale_drafts": list(self.stale_drafts),
+            "message": self.message,
         }
 
     def __bool__(self) -> bool:
@@ -293,6 +296,34 @@ def _delete_originals(acct: MPAccount, originals: list[EditorSnapshot], merged: 
         result.errors.append(f"原草稿 {draft} 删除未确认")
 
 
+def _live_candidates(acct: MPAccount, cands: list[MergeCandidate]
+                     ) -> tuple[list[MergeCandidate], list[MergeCandidate]]:
+    """按草稿列表接口把候选分成「还在箱里」和「平台已删」两堆。
+
+    2026-11-30 事故：本地 `rewrite_tasks` 仍记 `status='drafted'`，可平台侧
+    草稿已被删除（11 号 `100000145`、15 号 `100000128`、6 号 `100000809`）。
+    这类草稿打开编辑页只会得到 `系统错误(320003)` 空白页，读快照必然超时；
+    如果把它当普通候选，该号每天合并都会 failed 并推飞书，而且坏稿要等
+    `PUBLISH_MERGE_WINDOW_DAYS` 天滑出窗口才停 —— 典型的「毒丸候选」。
+
+    列表接口读不到、或没能翻到底时**不筛**：证明不了「已删除」就不能丢稿。
+    被筛掉的候选本地状态不动，留给人看；只在日志里记草稿 id，不记标题。
+    """
+    try:
+        box, complete = mp_draft.list_draft_ids(acct)
+    except Exception:  # noqa: BLE001 - 读不到列表就按原样全试
+        _log("  · 无法读取草稿箱列表，候选不做过期过滤")
+        return cands, []
+    if not complete:
+        _log("  · 草稿箱列表未翻到底，候选不做过期过滤")
+        return cands, []
+    live = [c for c in cands if c.appmsgid in box]
+    gone = [c for c in cands if c.appmsgid not in box]
+    for c in gone:
+        _log(f"  · 候选草稿 {c.appmsgid} 已不在草稿箱，本次跳过（task={c.task_id}）")
+    return live, gone
+
+
 def merge_today(acct: MPAccount, *, limit: int, due_at: float,
                 notify: bool = True, window_days: int = 3,
                 dry_run: bool = False) -> MergeResult:
@@ -321,6 +352,14 @@ def merge_today(acct: MPAccount, *, limit: int, due_at: float,
         return r
     if not cands:
         r.status, r.message = "skipped", f"{acct.label} 没有可合并的稿件"
+        return r
+
+    cands, gone = _live_candidates(acct, cands)
+    r.stale_drafts = [c.appmsgid for c in gone]
+    if not cands:
+        r.status = "skipped"
+        r.message = (f"{acct.label} 的候选草稿已不在草稿箱"
+                     f"（{len(gone)} 篇），本次不合并")
         return r
 
     try:

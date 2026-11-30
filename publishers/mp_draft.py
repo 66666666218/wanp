@@ -219,6 +219,43 @@ def update_draft_http(acct: MPAccount, appmsgid: str, title: str,
 _COVER_RE = re.compile(r'"cdn_235_1_url"\s*:\s*"([^"]*)"')
 
 
+def list_draft_ids(acct: MPAccount, limit: int = 500, timeout: int = 40
+                   ) -> tuple[set[str], bool]:
+    """列出草稿箱里实际存在的 appmsgid，并告知是否翻到了底。
+
+    用途：合并前筛掉「本地还记得、平台已删除」的候选。这类草稿打开编辑页会
+    返回 `系统错误(320003)` 且没有任何可恢复信息（2026-11-30 实测 11 号
+    `100000145`、15 号 `100000128`），读快照只能得到「无法加载」；把它当普通
+    候选会让该号每天合并失败一次。列表接口不读正文、无副作用。
+
+    ★ 列表接口单页最多 50 条，必须翻页；没翻到底就**无法证明**某篇已删除，
+      返回的 `complete=False` 就是在提醒调用方别据此筛稿。`limit` 只防异常
+      账号无限翻页。
+    """
+    out: set[str] = set()
+    begin = 0
+    page_size = 50
+    s = session_from(acct)
+    while len(out) < limit:
+        count = min(page_size, limit - len(out))
+        r = s.get(MP + LIST_URL, params={
+            "type": "77", "action": "list", "begin": str(begin), "count": str(count),
+            "f": "json", "token": acct.token, "lang": "zh_CN"}, timeout=timeout)
+        js = _safe_json(r.text) or {}
+        items = (js.get("app_msg_info") or {}).get("item") or []
+        before = len(out)
+        for it in items:
+            mid = str(it.get("app_id") or "")
+            if mid:
+                out.add(mid)
+        if len(items) < page_size:
+            return out, True  # 已翻到底
+        if len(out) == before:
+            return out, False  # 翻页没有新条目，停在原地只会空转
+        begin += len(items)
+    return out, False  # 到上限仍可能有下一页：不能据此判断缺失
+
+
 def list_draft_covers(acct: MPAccount, count: int = 200,
                       timeout: int = 40) -> dict[str, str]:
     """列出草稿箱里每篇的封面（`app_id → img_url`，空串=没封面）。

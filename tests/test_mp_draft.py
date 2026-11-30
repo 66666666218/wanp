@@ -325,6 +325,69 @@ def test_list_draft_covers_paginates(monkeypatch):
     assert fake.begins == [0, 50]
 
 
+def test_list_draft_ids_paginates_and_reports_complete(monkeypatch):
+    """翻到底才返回 complete=True；不足一页的那次就是最后一页。"""
+    class Resp:
+        def __init__(self, data):
+            self.text = __import__("json").dumps(data)
+
+    class FakeSession:
+        def __init__(self, pages):
+            self.pages, self.begins = pages, []
+
+        def get(self, url, params=None, timeout=None, **kw):
+            begin = int(params["begin"])
+            self.begins.append(begin)
+            items = [{"app_id": 100000000 + i} for i in self.pages.get(begin, [])]
+            return Resp({"app_msg_info": {"item": items}})
+
+    fake = FakeSession({0: range(50), 50: range(50, 70)})
+    monkeypatch.setattr(mp_draft, "session_from", lambda a: fake)
+    ids, complete = mp_draft.list_draft_ids(MPAccount(token="t", bizuin="1"))
+    assert complete is True and len(ids) == 70
+    assert fake.begins == [0, 50]
+
+
+def test_list_draft_ids_stops_at_limit_without_claiming_complete(monkeypatch):
+    """到上限还没翻到底 → complete=False，调用方不能据此认定某篇已删。"""
+    class Resp:
+        def __init__(self, data):
+            self.text = __import__("json").dumps(data)
+
+    class FakeSession:
+        def get(self, url, params=None, timeout=None, **kw):
+            begin = int(params["begin"])
+            items = [{"app_id": 100000000 + i} for i in range(begin, begin + 50)]
+            return Resp({"app_msg_info": {"item": items}})
+
+    monkeypatch.setattr(mp_draft, "session_from", lambda a: FakeSession())
+    ids, complete = mp_draft.list_draft_ids(
+        MPAccount(token="t", bizuin="1"), limit=100)
+    assert complete is False and len(ids) == 100
+
+
+def test_list_draft_ids_stops_when_page_adds_nothing(monkeypatch):
+    """平台重复返回同一页时立刻停，别无限空转。"""
+    class Resp:
+        def __init__(self, data):
+            self.text = __import__("json").dumps(data)
+
+    class FakeSession:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, params=None, timeout=None, **kw):
+            self.calls += 1
+            items = [{"app_id": 100000000 + i} for i in range(50)]  # 每页都同样 50 条
+            return Resp({"app_msg_info": {"item": items}})
+
+    fake = FakeSession()
+    monkeypatch.setattr(mp_draft, "session_from", lambda a: fake)
+    ids, complete = mp_draft.list_draft_ids(MPAccount(token="t", bizuin="1"), limit=500)
+    assert complete is False and len(ids) == 50
+    assert fake.calls == 2, "第二次没有新条目就停"
+
+
 # ---------------- 建稿后封面兜底（2026-10-27 实盘事故） ----------------
 def test_browser_fallback_patches_cover(monkeypatch):
     """HTTP 失败退到浏览器时，浏览器路线不认 cover_url —— 必须事后补写。

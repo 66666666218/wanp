@@ -104,6 +104,10 @@ def _fake_draft(monkeypatch, *, ok: bool = True, change=None):
     monkeypatch.setattr(mp_merge.mp_draft, "list_draft_covers", lambda a: {
         row["draft_media_id"]: "https://img.example.test/cover.png"
         for row in db.drafted_for_merge()})
+    # 默认：本地记 drafted 的稿都还在草稿箱，等价于没有过期候选。
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_ids",
+                        lambda a, limit=500: ({row["draft_media_id"]
+                                               for row in db.drafted_for_merge()}, True))
     return created, deleted
 
 
@@ -250,6 +254,75 @@ def test_merge_today_builds_batch_and_schedule(merge_db, acct, monkeypatch):
     assert binding["version"] == 1
     assert (binding["account"], binding["draft"]) == (acct.id, NEW_DRAFT)
     assert [item[:2] for item in binding["items"]] == [[1, "1001"], [2, "1002"]]
+
+
+def test_merge_skips_candidate_deleted_on_platform(merge_db, acct, monkeypatch):
+    """平台上已删、本地仍记 drafted 的稿不能当候选 —— 否则该号每天必失败。
+
+    2026-11-30 实测：这类草稿编辑页返回 `系统错误(320003)`，读快照只会超时。
+    """
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+    _add_task(task_id=2, account_id=1, appmsgid="1002", title="乙")
+    created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_ids",
+                        lambda a, limit=500: ({"1001"}, True))  # 1002 已被平台删
+
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and r.item_count == 1
+    assert [it["title"] for it in created[0]] == ["标题1001"], "只合还在箱里的那篇"
+    assert deleted == ["1001"]
+    assert r.stale_drafts == ["1002"]
+
+
+def test_merge_all_candidates_stale_is_skipped_not_failed(merge_db, acct, monkeypatch):
+    """全部候选都已过期 → skipped，不建批次、不排定时、不删稿。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_ids",
+                        lambda a, limit=500: (set(), True))
+
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "skipped" and "已不在草稿箱" in r.message
+    assert not created and not deleted and db.list_schedules() == []
+    assert db.get_merge_batch(1, mp_merge.local_today()) is None, "跳过不该占住今天"
+
+
+@pytest.mark.parametrize(("result", "label"), [
+    (lambda: ({"1001"}, False), "未翻到底"),
+])
+def test_merge_incomplete_box_list_keeps_all_candidates(
+        merge_db, acct, monkeypatch, result, label):
+    """列表没翻到底就证明不了「已删除」：一个候选都不能丢。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+    _add_task(task_id=2, account_id=1, appmsgid="1002", title="乙")
+    created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_ids", lambda a, limit=500: result())
+
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and r.item_count == 2, label
+    assert r.stale_drafts == []
+
+
+def test_merge_box_list_failure_keeps_all_candidates(merge_db, acct, monkeypatch):
+    """列表接口读不到时保守回退，不能让整个号因一次读失败就不合并。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001", title="甲")
+
+    def boom(a, limit=500):
+        raise RuntimeError("网络错误")
+
+    created, deleted = _fake_draft(monkeypatch)
+    monkeypatch.setattr(mp_merge.mp_draft, "list_draft_ids", boom)
+
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and r.item_count == 1 and deleted == ["1001"]
 
 
 def test_merge_twice_same_day_is_skipped(merge_db, acct, monkeypatch):

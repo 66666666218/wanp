@@ -164,10 +164,12 @@ form: appmsgid=<id>
 
 ### 全稿只读快照与逐篇校验
 
-`mp_editor_snapshot.py` 仅接收已核对的编辑器版本 `79944763` / `20638040`：`wx.version`
-必须在白名单内，且页面里有 `https://res.wx.qq.com/mpres/zh_CN/htmledition/` 下文件名包含
-`/media/appmsg_edit_v2_gray_fe.` 的脚本（hash 随灰度变化，不再比对整个文件名）。
-未知版本仍拦截。查询参数除既有的 `t/action/type/isMul/appmsgid/token/lang` 外，还允许
+`mp_editor_snapshot.py` 把 `wx.version` 当作 mpres 的**静态构建号**：只要求是 6–12 位纯数字，
+且页面里有 `https://res.wx.qq.com/mpres/zh_CN/htmledition/` 下文件名包含
+`/media/appmsg_edit_v2_gray_fe.` 的脚本（hash 随灰度变化，不比对整个文件名）。
+2026-11-30 实测同一批号上并存 79944763 / 20638040 / 33266387 三个构建号（按灰度分支各自发版），
+所以不再维护版本白名单 —— 追不上新构建号；只拦空值、非纯数字、脚本缺失，未记录的构建号
+仅记一行日志。查询参数除既有的 `t/action/type/isMul/appmsgid/token/lang` 外，还允许
 **恰好一个** `timestamp`（2026-11-30 实测：新版编辑器导航后由脚本 `replaceState` 补上，
 不是重定向）；重复或其它参数一律拦截。
 在同页核对 `wx.cgiData` 的账号、草稿 ID、`data_seq`；将 `appmsg_data.multi_item`、目录
@@ -203,6 +205,34 @@ form: appmsgid=<id>
 - **已知空壳跳转字段放行**：真实编辑器把未使用的字段填成 `more_read_info={"article_list":[]}`、
   `rumor_refutation={"extra_rumor":[]}`、`advert_info={"back_transition":""}` 等；只要求整个结构
   递归为空，出现任何非空内容（尤其地址）仍拦截；未知跳转字段名由前端正则单独拦。
+
+#### 2026-11-30 实测：平台已删的草稿返回「系统错误(320003)」
+
+同一账号下个别草稿已从平台草稿箱消失，但本地 `rewrite_tasks` 仍是 `status='drafted'`。
+打开它的编辑页只得到一张静态 500 错误页：
+
+```
+<body class="page_error page_500">
+<h2>系统错误(320003)，请点击<a href="/">返回首页</a></h2>
+<script>handleModifyAfterSendRet('320003' * 1)</script>
+```
+
+该页只加载 `error.*.css` 和 `layout/error_fe.*.js`，`window.wx` 不存在、`.ProseMirror`
+永不出现；`read_draft_snapshot` 因此只能超时并报「无法加载指定草稿的只读编辑器」。
+320003 不落在 `handleModifyAfterSendRet` 的任何分支上，没有 `errmsg`、`ret`、`appmsgid`
+等可读字段 —— 无法从错误页恢复任何信息。
+
+**识别手段：草稿列表接口**（`GET /cgi-bin/appmsg?type=77&action=list&begin=…&count=…&f=json`），
+与编辑页无关、不读正文、无副作用；已删的 id 不会出现在列表里。与之对照，
+`mp_draft.py` 建稿前的封面探测本来就用这个接口，注释里早记着「编辑页对个别坏草稿会返回 320003」。
+`collect_candidates()` 的本地查询看不见平台侧删除，所以这类稿会变成「毒丸候选」：
+每天合并都 failed 并推飞书，直到它滑出 `PUBLISH_MERGE_WINDOW_DAYS` 窗口为止。
+
+**处置**：`mp_merge._live_candidates()` 在逐篇读快照前先取一次完整列表，
+把不在列表里的候选标进 `MergeResult.stale_drafts` 并跳过（只记草稿 id，不改本地状态）。
+列表读不到、或没翻到底（列表单页最多 50 条，`mp_draft.list_draft_ids()` 返回
+`complete=False`）时**一条候选都不筛**——证明不了「已删除」就不能丢稿。
+全部候选都已过期时返回 `skipped` 而不是 `failed`，不建批次、不排定时、不删原稿。
 
 任一篇缺少正文、跳转字段或可信绑定，或编辑器版本、组件、跳转目标无法确认，就不点击提交。
 链接对比保留实际目标的协议、主机、路径、分享码大小写与查询含义；不访问链接、不自动替换。
