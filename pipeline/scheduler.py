@@ -264,6 +264,46 @@ def auto_pick_best(article_id: int, push: bool, account_id: int | None = None) -
         return f"投放失败: {e}"
 
 
+def _probe_ok(acct) -> tuple[bool, str]:
+    """投放前探活：能读列表 **且** 能写草稿才算通过。"""
+    from publishers import mp_session
+
+    ok, why = mp_session.probe(acct)
+    if not ok:
+        return False, why
+    write_ok, wwhy = mp_session.can_edit(acct)
+    return (True, "") if write_ok else (False, wwhy)
+
+
+def _renew_then_reprobe(acct, why: str) -> bool:
+    """探活失败时先续期一次再复查（用户 2026-11-30 口径），仍失败才放弃。
+
+    ★ 定时任务在 06:00 出稿，而 cookie 会话常在凌晨失效 —— 先拿现有 cookie
+      把会话续上（switch/keepalive 都会刷新 token 与 cookie），比直接跳过整个号
+      更划算。续期失败/退避/别的进程在续 都直接返回 False，不重试不排队。
+    ★ `renew_owner=haoxu` 的号由号续侧托管，本地 switch 会互相作废会话，只复查不改。
+    """
+    from publishers import mp_renew
+
+    if getattr(acct, "renew_owner", "self") == "haoxu":
+        _log(f"  ! 账号 {acct.id} 探活失败({why})；该号由号续托管，本地不续期")
+        return False
+    _log(f"  · 账号 {acct.id} 探活失败({why}) → 先用现有 cookie 续期，再复查")
+    try:
+        res = mp_renew.renew(acct)
+        mp_renew.save_if_changed(acct, res)
+        _log(f"  · 续期结果: {res.reason} {res.text[:120]}")
+    except Exception as e:  # noqa: BLE001 - 续期异常按失败处理，不阻断后续日志
+        _log(f"  ! 续期异常: {type(e).__name__}: {e}")
+        return False
+    ok, again = _probe_ok(acct)
+    if ok:
+        _log(f"  ✓ 续期后复查通过: 账号 {acct.id} 可以继续出稿")
+    else:
+        _log(f"  ✗ 续期后仍不可用({again})，本轮跳过该号")
+    return ok
+
+
 def run_round(days: int, limit: int, variants: int, push: bool,
               agent: bool = True, account_id: int = 0) -> int:
     """跑一轮。
@@ -288,25 +328,26 @@ def run_round(days: int, limit: int, variants: int, push: bool,
 
             if _dsp.route_of(account_id) == "cookie":
                 acct = mp_store.get(account_id) or mp_store.default()
-                ok, why = (mp_session.probe(acct) if acct
-                           else (False, "没有 mp 登录态"))
-                if ok:
-                    # ★ 能读列表 ≠ 能写草稿。只读 cookie 在这里就拦掉,
-                    #   不再"先生成 3 篇、再逐篇 200003"。
-                    write_ok, wwhy = mp_session.can_edit(acct)
-                    if not write_ok:
-                        _log(f"  ! 账号 {account_id} 能读但不能写({wwhy}) → 本轮跳过; "
-                             f"请 mplogin 扫码, 或导入可写 cookie")
-                        return n
-                else:
+                if not acct:
+                    _log(f"  ! 账号 {account_id} 没有 mp 登录态 → 本轮跳过")
+                    return n
+                # ★ 能读列表 ≠ 能写草稿。只读 cookie 在这里就拦掉,
+                #   不再"先生成 3 篇、再逐篇 200003"。
+                ok, why = _probe_ok(acct)
+                if not ok:
                     auth_bad = any(k in why for k in
                                    ("登录态", "cookie", "重新扫码", "invalid",
-                                    "没有 mp 登录态"))
-                    if auth_bad:
-                        _log(f"  ! 账号 {account_id} 投放前探活失败: {why} → 本轮跳过, "
-                             f"请运行 python main.py mplogin --account {account_id}")
-                        return n
-                    _log(f"  · 账号 {account_id} 探活异常({why}), 继续尝试出稿")
+                                    "没有 mp 登录态", "不能写", "写草稿"))
+                    if not auth_bad:
+                        _log(f"  · 账号 {account_id} 探活异常({why}), 继续尝试出稿")
+                    else:
+                        # ★ 用户 2026-11-30 口径：先拿现有 cookie 续期一次再复查，
+                        #   仍失败才跳过本轮（06:00 的定时任务最常撞上凌晨会话失效）。
+                        if not _renew_then_reprobe(acct, why):
+                            _log(f"  ! 账号 {account_id} 投放前探活失败且续期无效 → "
+                                 f"本轮跳过; 请运行 python main.py mplogin "
+                                 f"--account {account_id}")
+                            return n
         except Exception as e:  # noqa: BLE001 - 探活异常不阻断本地出稿
             _log(f"  ! 账号 {account_id} 投放前检查异常: {e}")
 

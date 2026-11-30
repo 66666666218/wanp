@@ -48,6 +48,19 @@ def _scan_sec() -> int:
         return 300
 
 
+def _window_days() -> int:
+    """候选稿回看天数（`PUBLISH_MERGE_WINDOW_DAYS`，默认 14）。
+
+    ★ 2026-11-30 用户口径 3 → 14 天。原先三处 `getattr(..., 3) or 3`
+      各自带一个硬编码兜底，改默认值会漏掉某一处、调度器仍按 3 天选稿；
+      收敛到一个函数，以后只改这一个地方。
+    """
+    try:
+        return max(1, int(getattr(settings, "publish_merge_window_days", 14) or 14))
+    except (TypeError, ValueError):
+        return 14
+
+
 def _parse_hhmm(text: str, default: tuple[int, int]) -> tuple[int, int]:
     try:
         hh, mm = (int(x) for x in str(text or "").strip().split(":", 1))
@@ -134,8 +147,7 @@ class MergeScheduler:
             "merge_at": f"{mh:02d}:{mm:02d}",
             "send_at": f"{sh:02d}:{sm:02d}",
             "merge_max": int(getattr(settings, "publish_merge_max", 8) or 8),
-            "merge_window_days": int(
-                getattr(settings, "publish_merge_window_days", 3) or 3),
+            "merge_window_days": _window_days(),
             "notify_first": bool(getattr(settings, "publish_notify_first", True)),
             "scan_sec": _scan_sec(),
             "thread_alive": bool(self._thread and self._thread.is_alive()),
@@ -207,8 +219,7 @@ class MergeScheduler:
             for r in mp_merge.merge_all(
                     limit=per_account, due_at=due,
                     notify=bool(getattr(settings, "publish_notify_first", True)),
-                    window_days=int(
-                        getattr(settings, "publish_merge_window_days", 3) or 3)):
+                    window_days=_window_days()):
                 d = r.as_dict()
                 d["date"] = day
                 results.append(d)

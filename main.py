@@ -774,7 +774,7 @@ def cmd_cron(a: argparse.Namespace) -> int:
         print(f"  ! 记忆重建跳过: {e}")
 
     # 号续托管的号：号续每天 00:01 会 switch 并更换 cookie，
-    # 出稿前必须先同步，否则 05:00 用的还是昨天的会话。
+    # 出稿前必须先同步，否则 06:00 用的还是昨天的会话。
     try:
         n = _sync_haoxu_accounts()
         if n:
@@ -827,6 +827,7 @@ def _print_merge_status() -> int:
     """打印合并开关 + 今日批次（读操作，无需开总开关）。"""
     from config.settings import settings
     from core import db
+    from server.merge_scheduler import _window_days
 
     enabled = bool(getattr(settings, "publish_auto_merge", False)
                    and getattr(settings, "wx_allow_freepublish", False))
@@ -839,7 +840,7 @@ def _print_merge_status() -> int:
           f" · 每天 {getattr(settings, 'publish_merge_at', '07:30')} 合并 → "
           f"{getattr(settings, 'publish_send_at', '08:00')} 发表")
     print(f"  每号最多 {getattr(settings, 'publish_merge_max', 8)} 篇 · "
-          f"只取最近 {getattr(settings, 'publish_merge_window_days', 3)} 天 · "
+          f"只取最近 {_window_days()} 天 · "
           f"首条{'带' if getattr(settings, 'publish_notify_first', True) else '不带'}群发通知")
     st = db.merge_stats()
     print(f"  今日({st['date']}): 批次 {st['accounts']} / 已排定时 {st['scheduled']}"
@@ -867,12 +868,13 @@ def _run_merge(account: int = 0, dry_run: bool = False) -> int:
         print("  ✗ 自动发表未开启（WX_ALLOW_FREEPUBLISH=0），不会合并。")
         return 1
     from publishers import mp_merge
+    from server.merge_scheduler import _window_days
 
     results = mp_merge.merge_all(
         limit=int(getattr(settings, "publish_merge_max", 8) or 8),
         due_at=mp_merge.send_due_of_today(),
         notify=bool(getattr(settings, "publish_notify_first", True)),
-        window_days=int(getattr(settings, "publish_merge_window_days", 3) or 3),
+        window_days=_window_days(),
         account_id=int(account or 0), dry_run=dry_run,
     )
     if not results:
@@ -1309,6 +1311,39 @@ def cmd_nurture(a: argparse.Namespace) -> int:
             return 0
         for t in out:
             print(f"✓ 养号稿已投: {t.new_title}  ({t.status}, 草稿 {t.draft_media_id or '-'})")
+        return 0
+
+    # 养号稿每日单发：正常由 server 调度器到点跑；CLI 只给排障用。
+    if getattr(a, "publish", False) or getattr(a, "publish_status", False):
+        from server import nurture_publish_scheduler as np_sched
+
+        st = np_sched.scheduler.status()
+        print("== 养号稿每日单发 ==")
+        print(f"  开关: {'开' if st['enabled'] else '关'}"
+              f"  ·  时间点: 每天 {st['publish_at']} 之后"
+              f"  ·  标签: {st['auto_tag'] or '（全部启用号）'}")
+        print(f"  线程: {'运行中' if st['thread_alive'] else '未运行'}"
+              f"  ·  上次: {'—' if not st['last_run'] else time.strftime('%H:%M:%S', time.localtime(st['last_run']))}")
+        if st["last_error"]:
+            print(f"  上次错误: {st['last_error']}")
+        for r in st["last_results"]:
+            print(f"  · 号{r['account_id']} 草稿 {r['appmsgid']}: "
+                  f"{r.get('verdict')}/{r.get('step')} {r.get('error') or ''}")
+        if getattr(a, "publish_status", False) and not getattr(a, "publish", False):
+            return 0
+        if not st["enabled"]:
+            print("  ✗ 未开启（需 NURTURE_PUBLISH_ENABLED=1 且 WX_ALLOW_FREEPUBLISH=1）")
+            return 1
+        res = np_sched.scheduler.run_once(force=bool(getattr(a, "force", False)))
+        if res.get("skipped") == "not_yet":
+            print(f"  还没到今天的 {st['publish_at']}；确实要现在发就加 --force")
+            return 0
+        for it in res.get("results") or []:
+            print(f"  · 号{it['account_id']} {it['title'][:32]}: "
+                  f"{it.get('verdict')}/{it.get('step')} "
+                  f"{it.get('error') or it.get('message') or ''}")
+        if not res.get("results"):
+            print("  (今天各号都已排过或没有已投未发的养号稿)")
         return 0
 
     out = nurture.generate(account_id=acct, direction=a.direction or "",
@@ -4151,8 +4186,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--direction", default="", help="自定义立意(留空 = 从方向池挑)")
     p.add_argument("--variants", type=int, default=1, help="出几版(1-3)")
     p.add_argument("--push", action="store_true", help="出稿后直接投草稿箱")
+    p.add_argument("--publish", action="store_true",
+                   help="立刻跑一轮养号稿每日单发(正常由服务端 09:00 自动跑)")
+    p.add_argument("--publish-status", action="store_true",
+                   help="只看养号稿每日单发的状态, 不发表")
     p.add_argument("--force", action="store_true",
-                   help="忽略间隔立刻出; 配合 --push-backlog = 无视每日额度")
+                   help="忽略间隔立刻出; 配合 --push-backlog = 无视每日额度; "
+                        "配合 --publish = 忽略时间点")
     p.add_argument("--account", type=int, default=0,
                    help="目标公众号 id(默认 0 = 默认号: .env 官方号优先, 否则 mp 后台默认号)")
     p.set_defaults(fn=cmd_nurture)

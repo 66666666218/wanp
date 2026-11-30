@@ -941,6 +941,48 @@ def nurture_backlog(account_id: int, limit: int = 10) -> list[sqlite3.Row]:
             (int(account_id), max(1, int(limit)))))
 
 
+def nurture_scheduled_today(account_id: int) -> bool:
+    """该号今天是否已由养号定时器排过发表任务（每天每号最多一条）。
+
+    ★ 按 `due_at` 的本地日判断而不是 created_at: 排程时间点固定在当天，
+      重排/取消后同日再跑仍算"今天已经排过"，不会因为状态变化而重复建任务。
+    """
+    day = time.strftime("%Y-%m-%d", time.localtime())
+    start = time.mktime(time.strptime(day, "%Y-%m-%d"))
+    with closing(connect()) as c:
+        return c.execute(
+            "SELECT 1 FROM publish_schedules WHERE account_id=? "
+            "AND created_by='nurture_scheduler' AND status<>'canceled' "
+            "AND due_at>=? AND due_at<? LIMIT 1",
+            (int(account_id), start, start + 86400)).fetchone() is not None
+
+
+def nurture_drafted(account_id: int, *, exclude_appmsgid: str = "",
+                    limit: int = 50) -> list[sqlite3.Row]:
+    """该号草稿箱里**还没发表**的养号稿（供养号定时发表挑选）。
+
+    ★ 只认 `pushed_accounts` 里带草稿 id 的（`号id:草稿id`）: 裸号记录拿不到
+      appmsgid 就没法定位草稿，宁可跳过也不能猜一个 id。
+    ★ 排除已有过**未取消**发表任务（任意状态）的稿：发表不改变
+      `rewrite_tasks.status`（仍是 drafted），不过滤的话每天都会挑回同一篇。
+      每篇最多自动试一次 —— 发成功的不该再发；被拦截/失败的那篇留在草稿箱
+      转人工，不能让整个队列每天卡在同一篇上（limit=1 时后面的永远轮不到）。
+    """
+    with closing(connect()) as c:
+        rows = list(c.execute(
+            "SELECT * FROM rewrite_tasks t "
+            "WHERE t.kind='nurture' AND t.status='drafted' "
+            "AND COALESCE(t.account_id,0)=? AND instr(t.pushed_accounts, ?) > 0 "
+            "AND NOT EXISTS (SELECT 1 FROM publish_schedules s "
+            "  WHERE s.task_id=t.id AND s.account_id=t.account_id "
+            "  AND s.created_by='nurture_scheduler' AND s.status<>'canceled') "
+            "ORDER BY COALESCE(t.drafted_at, t.updated_at, 0) ASC, t.id ASC LIMIT ?",
+            (int(account_id), f"{int(account_id)}:", max(1, int(limit)))))
+    # 带草稿 id 的记录一定含冒号；裸号记录 parse 出来是空串，直接跳过。
+    return [row for row in rows
+            if parse_pushed(row["pushed_accounts"] or "").get(int(account_id), "")]
+
+
 def set_task_account(task_id: int, account_id: int) -> None:
     with closing(connect()) as c:
         c.execute("UPDATE rewrite_tasks SET account_id=?, updated_at=? WHERE id=?",

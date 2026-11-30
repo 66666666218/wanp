@@ -32,6 +32,55 @@ def _item(r) -> dict:
     }
 
 
+@router.get("/nurture/publish-status")
+def nurture_publish_status() -> dict:
+    """养号稿「每日单发」调度器状态（开关 / 时间点 / 上次结果）。"""
+    from server.nurture_publish_scheduler import scheduler as np_scheduler
+
+    return np_scheduler.status()
+
+
+@router.post("/nurture/publish-run")
+def nurture_publish_run(force: bool = Query(False, description="手动立即跑一轮(仍受总开关)")) -> dict:
+    """手动触发一轮养号稿单发（异步 job）。
+
+    ★ 正常节奏由 `server/nurture_publish_scheduler.py` 到点自动跑；
+      这里只给排障用：`force=true` 时忽略「还没到 NURTURE_PUBLISH_AT」。
+      每天每号最多一条的幂等仍在 —— 排过就跳过。
+    """
+    from server import jobs
+    from server import nurture_publish_scheduler as np_sched
+
+    running = jobs.runner.any_running()
+    if running:
+        raise HTTPException(409, detail=f"已有任务在执行({running.kind}), 请等它跑完")
+    st = np_sched.scheduler.status()
+    if not st["enabled"]:
+        raise HTTPException(
+            409, detail="养号稿单发未开启（需 NURTURE_PUBLISH_ENABLED=1 且 "
+                       "WX_ALLOW_FREEPUBLISH=1）")
+
+    if not force:
+        import time as _t
+
+        from server.nurture_publish_scheduler import _today_at, publish_at
+
+        if _t.time() < _today_at(publish_at()):
+            raise HTTPException(
+                400, detail=f"还没到今天的 {st['publish_at']}；确实要现在发就用 force=true")
+
+    def work(job: jobs.Job) -> dict:
+        job.update(message="挑选各号养号稿")
+        res = np_sched.scheduler.run_once(force=True)
+        results = res.get("results") or []
+        job.update(total=len(results), done=len(results),
+                   message=f"处理 {len(results)} 个号")
+        return res
+
+    job = jobs.runner.submit("nurture_publish", work, message="准备养号稿单发")
+    return {"job_id": job.id, "status": st}
+
+
 @router.get("/nurture")
 def nurture_info(limit: int = Query(12, ge=1, le=100),
                  account_id: int | None = Query(None, ge=0,
@@ -57,7 +106,21 @@ def nurture_info(limit: int = Query(12, ge=1, le=100),
         quota, used, backlog = 0, 0, 0
     return {"status": st, "items": items, "account_id": account_id,
             "push_quota": {"per_day": quota, "used_today": used,
-                           "left_today": max(0, quota - used), "backlog": backlog}}
+                           "left_today": max(0, quota - used), "backlog": backlog},
+            "publish_scheduler": _nurture_publish_status()}
+
+
+def _nurture_publish_status() -> dict:
+    """养号稿单发的简要状态（嵌进 /nurture，前端不用再拉一次）。"""
+    try:
+        from server.nurture_publish_scheduler import scheduler as np_scheduler
+
+        st = np_scheduler.status()
+        return {"enabled": st["enabled"], "publish_at": st["publish_at"],
+                "thread_alive": st["thread_alive"], "last_error": st["last_error"]}
+    except Exception:  # noqa: BLE001 - 状态展示失败不能拖垮养号页
+        return {"enabled": False, "publish_at": "", "thread_alive": False,
+                "last_error": "无法读取养号发表调度器状态"}
 
 
 @router.post("/nurture")

@@ -31,6 +31,7 @@ from config.settings import settings
 from core.log import setup as log_setup
 from server import cloud_license_scheduler
 from server.merge_scheduler import scheduler as merge_scheduler
+from server.nurture_publish_scheduler import scheduler as nurture_publish_scheduler
 from server.publish_scheduler import scheduler as publish_scheduler
 from server.renew_scheduler import scheduler as renew_scheduler
 from server.routers import (
@@ -133,9 +134,12 @@ def create_app() -> FastAPI:
         publish_scheduler.start()
         # 每日合并：PUBLISH_AUTO_MERGE=0（默认）或 WX_ALLOW_FREEPUBLISH=0 时不启动
         merge_scheduler.start()
+        # 养号稿每日单发：NURTURE_PUBLISH_ENABLED=0 或 WX_ALLOW_FREEPUBLISH=0 时不启动
+        nurture_publish_scheduler.start()
         try:
             yield
         finally:
+            nurture_publish_scheduler.stop()
             merge_scheduler.stop()
             publish_scheduler.stop()
             cloud_license_scheduler.scheduler.stop()

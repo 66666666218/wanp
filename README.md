@@ -1025,6 +1025,8 @@ DECIDE_TITLE_DUP_SIM=0.70      # 跨号成稿标题近似阈值(归一后 bigram
 BURST_STRONG_EXTRA=2        # 强爆款(>=2x阈值)在普通爆款名额外额外几篇/天
 NURTURE_CROSS_COOLDOWN_DAYS=7  # 同一养号立意跨号冷却天数
 NURTURE_PUSH_PER_DAY=1      # 养号稿每次号每天最多投几篇(0=只出稿不投, 投太多会被风控)
+NURTURE_PUBLISH_ENABLED=1   # 养号稿每日单发：到点把各号草稿箱里的一篇养号稿发出去
+NURTURE_PUBLISH_AT=09:00    # 单发时间点（晚于合并群发 08:00，每天每号最多一条）
 ```
 
 当前策略是"**同资源可多号分发，但必须换标题/正文**"：
@@ -1286,7 +1288,22 @@ python main.py nurture --force         # 现在就要一篇
 python main.py nurture --direction "把一件很小的事坚持做下去" --variants 2
 python main.py nurture --push          # 出稿并投草稿箱（人工指定, 不看每日额度）
 python main.py nurture --push-backlog  # 把积压的老稿按每日额度慢慢投
+python main.py nurture --publish-status   # 看「每日单发」调度器状态
+python main.py nurture --publish [--force] # 立刻跑一轮养号稿单发（排障用）
 ```
+
+### 每日单发：发完带链接的，再发一篇养号稿（2026-11-30）
+
+`server/nurture_publish_scheduler.py` 每天到 `NURTURE_PUBLISH_AT`（默认 09:00，
+晚于合并群发 08:00）后，给每个「全自动发表」标签号从草稿箱挑**一篇**已投的养号稿，
+排一条 `publish` 定时并立即执行 —— 用户口径："发完带链接的，然后再发一篇我们的养号稿"。
+
+- 每号每天最多一条；某篇只要被自动排过一次（不论成功/拦截），后续不再挑它：
+  发成功的不会再发，被拦下的留在草稿箱转人工，不会每天卡在同一篇上。
+- 走 `server/publish_scheduler.py` 同一套逐篇链接校验：养号稿零链接，
+  正文出现任何外链都会被拦（`status=failed`、`clicked_at=0`、不重试）。
+- 只碰「全自动发表」号（与合并同口径），需扫码组的号不进自动流程；
+  仍受 `WX_ALLOW_FREEPUBLISH=1` 总开关约束。
 
 ### 慢投：一次投太多会被风控（2026-11-30）
 
@@ -1355,9 +1372,11 @@ python main.py cron --no-agent           # 关掉决策, 退回按时间排序�
 python main.py cron --account 2          # 全部产出落到第 2 个号
 ```
 
-**每日固定出稿时间**：Windows 计划任务 `gzhzdfw-sampling` 每天 **05:00** 跑
+**每日固定出稿时间**：Windows 计划任务 `gzhzdfw-sampling` 每天 **06:00** 跑
 `cron --once --all-accounts --push`，把当天配额内的草稿准备好；发布窗口按
 `doc/策略-2026-10-26.md` 的实测建议：日更系列 **06:00–08:00**，工具/模拟器 10:00 前后补一条。
+投放前探活失败的号会**先拿现有 cookie 续期一次再复查**（用户 2026-11-30 口径），
+续期仍不行才跳过该号 —— 06:00 的定时任务最常撞上凌晨会话失效。
 爆款加急仍由 `gzhzdfw-burst` 每 10 分钟独立检查。
 
 **后台静默运行**：这几个任务走 `wscript.exe //B //Nologo tools\run_task_hidden.vbs <参数>`，
@@ -1509,12 +1528,13 @@ python main.py publish --add --account 1 --appmsgid <稿件ID> --task <成稿ID>
 
 **养号稿永不进合并**（`drafted_for_merge()` 排除 `kind='nurture'`）：养号稿是零链接的
 独立单篇，并进带链接的多图文既违和、合并成功后还会把它删掉。用户 2026-11-30 口径：
-先把带链接的合并稿发完，再单独发一篇养号稿。定时任务当前 `AUTO_PUSH=0`，只出养号稿
-不投草稿，等人工推进（每号 3 天一篇，不堆草稿箱）。
+先把带链接的合并稿发完，再单独发一篇养号稿（`NURTURE_PUBLISH_AT`，默认 09:00）。
 
 ```
+06:00  cron --once --all-accounts --push：按配额出稿并投草稿（探活失败先续期再重试）
 07:30  扫描各号「已投草稿」→ 合成一条多图文 → 建 08:00 定时任务
 08:00  按 PUBLISH_MERGE_MODE 发表或群发（首条发表时可勾「群发通知」）
+09:00  养号稿每日单发：每号从草稿箱挑一篇养号稿单发（每天最多一条）
 ```
 
 群发模式下每号每天只允许一条群发：数据库在建排程时就拒绝同号同本地日的第二条；
@@ -1526,7 +1546,7 @@ python main.py publish --add --account 1 --appmsgid <稿件ID> --task <成稿ID>
 | `PUBLISH_MERGE_AT` / `PUBLISH_SEND_AT` | `07:30` / `08:00` | 合并时点 / 发出时点（本地时间） |
 | `PUBLISH_MERGE_MODE` | `publish` | 合并稿的发送方式：`publish`=发表；`mass`=群发（推全部粉丝，还需 `PUBLISH_ALLOW_MASS=1`，每号每天一次） |
 | `PUBLISH_MERGE_MAX` | `8` | 每号每天最多合几篇，多出来的**留到次日** |
-| `PUBLISH_MERGE_WINDOW_DAYS` | `3` | 只捞最近 N 天的未合并稿，再老的不自动发（需手工补） |
+| `PUBLISH_MERGE_WINDOW_DAYS` | `14` | 只捞最近 N 天的未合并稿，再老的不自动发（需手工补）。2026-11-30 由 3 扩到 14：出稿量长期大于每日合并上限，3 天窗口下积压草稿会成僵尸；逐篇快照校验仍会拦下失效或来源不符的旧稿 |
 | `PUBLISH_NOTIFY_FIRST` | `1` | 首篇发表时勾「群发通知」。★ 是**每日**通知额度（确认窗会写「今天还有N次」），额度尽时自动不勾 |
 | `PUBLISH_ORI_PER_WEEK` | `2` | 每号每周随机 2 天给首篇声明原创（用户策略：一周两天原创，分散不过频）。同一成稿全库只声明一次，已声明过就跳过 |
 

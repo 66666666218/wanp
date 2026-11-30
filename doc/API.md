@@ -54,6 +54,8 @@
 | 养号状态 | GET | `/nurture` | 到期判断 + 历史 + `push_quota` |
 | 生成养号稿 | POST | `/nurture` | 后台任务 |
 | 慢投积压养号稿 | POST | `/nurture/push-backlog` | 按每日额度推进草稿箱（同步） |
+| 养号稿单发状态 | GET | `/nurture/publish-status` | 开关 / 时间点 / 上次结果 |
+| 立即跑养号稿单发 | POST | `/nurture/publish-run?force=false` | 异步 job；`force=true` 忽略时间点 |
 | 账号列表 | GET | `/accounts` | 官方 API 账号 |
 | 新增账号 | POST | `/accounts` | AppID/AppSecret |
 | 修改账号 | POST | `/accounts/{aid}` | 留空的 secret 不改 |
@@ -358,6 +360,48 @@
 ```
 
 CLI：`python main.py nurture --status` 看额度/积压；`nurture --push-backlog` 手动慢投。
+
+### GET `/nurture/publish-status` — 养号稿单发调度器状态（2026-11-30 新增）
+
+```json
+{
+  "enabled": true,
+  "nurture_publish_enabled": true,
+  "allow_freepublish": true,
+  "auto_tag": "全自动发表",
+  "publish_at": "09:00",
+  "scan_sec": 60,
+  "thread_alive": true,
+  "running": false,
+  "last_run": 1764027600.0,
+  "last_error": "",
+  "last_results": [{"account_id": 9, "appmsgid": "100000xxx",
+                    "ok": true, "verdict": "sent", "step": "结果判定"}],
+  "note": "养号稿每日单发已开启：09:00 后每个「全自动发表」号从草稿箱挑一篇养号稿单发…"
+}
+```
+
+### POST `/nurture/publish-run?force=false` — 立即跑一轮养号稿单发（2026-11-30 新增）
+
+异步 job，返回 `{"job_id": ..., "status": {...}}`。
+
+- 正常节奏由服务端 `NURTURE_PUBLISH_AT`（默认 09:00）到点自动跑，本接口只给排障用。
+- `force=false` 且还没到时间点 → `400`（提示加 `force=true`）。
+- 开关未开（`NURTURE_PUBLISH_ENABLED=0` 或 `WX_ALLOW_FREEPUBLISH=0`）→ `409`。
+- **幂等**：每天每号最多排一条（`publish_schedules` 里 `created_by='nurture_scheduler'`
+  且 `due_at` 落在当天、未取消）；某篇养号稿只要被自动排过一次（任意结果），
+  后续不再挑它 —— 发成功的不会再发，被拦截的转人工，不会每天卡在同一篇。
+- 发表走 `server/publish_scheduler.py` 同一套逐篇链接校验：养号稿零链接，
+  正文出现任何外链都会被拦下（`status=failed`、`clicked_at=0`）。
+
+`GET /nurture` 现在额外返回简要状态：
+
+```json
+{"publish_scheduler": {"enabled": true, "publish_at": "09:00",
+                       "thread_alive": true, "last_error": ""}}
+```
+
+CLI：`python main.py nurture --publish-status` 看状态；`nurture --publish [--force]` 立即跑一轮。
 
 ---
 
@@ -979,7 +1023,7 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
   "enabled": true, "auto_merge": true, "allow_freepublish": true,
   "allow_mass": true, "mode": "mass",
   "merge_at": "07:30", "send_at": "08:00",
-  "merge_max": 8, "merge_window_days": 3, "notify_first": true,
+  "merge_max": 8, "merge_window_days": 14, "notify_first": true,
   "scan_sec": 300, "thread_alive": true, "running": false,
   "started_at": 1793230000.0, "last_run": 0.0, "last_finished": 0.0,
   "last_error": "", "last_results": [],
@@ -1038,7 +1082,7 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 | `PUBLISH_MERGE_AT` | `07:30` | 每天几点扫描合并 |
 | `PUBLISH_SEND_AT` | `08:00` | 合并出的多图文排到几点发表 |
 | `PUBLISH_MERGE_MAX` | `8` | 每号每天最多合并几篇，多的留到次日 |
-| `PUBLISH_MERGE_WINDOW_DAYS` | `3` | 只自动合并最近几天的稿 |
+| `PUBLISH_MERGE_WINDOW_DAYS` | `14` | 只自动合并最近几天的稿（2026-11-30 由 3 扩到 14，让积压草稿重回窗口；逐篇快照校验仍会拦下失效或来源不符的旧稿） |
 | `PUBLISH_NOTIFY_FIRST` | `1` | 首条带「群发通知」 |
 | `PUBLISH_MERGE_SCAN_SEC` | `300` | 合并扫描间隔（最小 60） |
 

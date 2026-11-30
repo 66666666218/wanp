@@ -180,8 +180,11 @@ class Settings:
     publish_merge_max: int = field(
         default_factory=lambda: int(_get("PUBLISH_MERGE_MAX", "8") or 8))
     # 只捞最近几天的稿件，更老的陈稿不再自动发（可在页面上手工补）。
+    # ★ 2026-11-30 用户口径 3 → 14 天：出稿量长期大于每日合并上限，
+    #   3 天窗口下大批已投草稿没轮到合并就成了僵尸草稿（11-23 一天 198 篇）。
+    #   14 天把积压拉回窗口，逐篇快照校验仍会拦下失效/来源不符的旧稿。
     publish_merge_window_days: int = field(
-        default_factory=lambda: int(_get("PUBLISH_MERGE_WINDOW_DAYS", "3") or 3))
+        default_factory=lambda: max(1, int(_get("PUBLISH_MERGE_WINDOW_DAYS", "14") or 14)))
     # 合并出的那条发表时是否勾「群发通知」（仅每号当天这一条）。
     publish_notify_first: bool = field(
         default_factory=lambda: _get("PUBLISH_NOTIFY_FIRST", "1") == "1")
@@ -648,6 +651,15 @@ class Settings:
     # 全用同一个方向（"把一件很小的事坚持做下去"），标题都是擦灶台/擦桌子。
     nurture_cross_cooldown_days: int = field(
         default_factory=lambda: max(0, int(_get("NURTURE_CROSS_COOLDOWN_DAYS", "7"))))
+    # 养号稿独立定时**发表**：每天到点把各号草稿箱里的一篇养号稿单发出去。
+    # ★ 用户 2026-11-30 口径："发完带链接的，然后再发一篇我们的养号稿"。
+    #   养号稿原先只投草稿箱、没有发表路径（114 篇积压），补这条独立定时。
+    #   每天每号最多一篇（`NURTURE_PUBLISH_AT` 之后才动手）；仍受
+    #   `WX_ALLOW_FREEPUBLISH` 总开关约束；只碰「全自动发表」标签的号。
+    nurture_publish_enabled: bool = field(
+        default_factory=lambda: _get("NURTURE_PUBLISH_ENABLED", "1") == "1")
+    nurture_publish_at: str = field(
+        default_factory=lambda: _get("NURTURE_PUBLISH_AT", "09:00"))
 
     # ---- 多账号 ----
     # 默认目标账号 id (0 = 上面的 .env 账号; 1 起是网站/CLI 添加的账号)

@@ -195,7 +195,7 @@ def run_merge(body: MergeRunIn, request: Request) -> dict:
             limit=int(getattr(settings, "publish_merge_max", 8) or 8),
             due_at=mp_merge.send_due_of_today(),
             notify=bool(getattr(settings, "publish_notify_first", True)),
-            window_days=int(getattr(settings, "publish_merge_window_days", 3) or 3),
+            window_days=merge_scheduler._window_days(),
             account_id=int(body.account_id or 0),
             dry_run=bool(body.dry_run),
         )
