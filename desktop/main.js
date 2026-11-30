@@ -87,6 +87,10 @@ function ensureHome() {
 }
 
 function dataHome() {
+  // GZH_HOME 显式覆盖：本机自用安装版可指向仓库数据集，与 CLI/本机服务共用
+  // 一个库（2026-11-30 起本机续期与出稿都在仓库库里跑）。发行给客户时该变量
+  // 不设，仍回落到用户目录，互不影响。
+  if (process.env.GZH_HOME) return process.env.GZH_HOME;
   // 开发时直接用项目目录（沿用现有 data/outputs）；打包后写用户目录
   return isDev ? path.join(__dirname, "..") : HOME;
 }

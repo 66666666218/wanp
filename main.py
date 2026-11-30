@@ -4557,20 +4557,19 @@ def _setup_console() -> None:
 
 
 def _warn_stale_home() -> None:
-    """开发目录的库如果没有显式 GZH_HOME，提示"这不是线上的号"。
+    """库太久没新任务时提醒"该看的不是这个库"。
 
     ★ 2026-11-23 踩坑：手工在仓库里跑 mpprobe，看到 16 个号全 200003，
-      以为线上全掉线、准备重新扫码。实际线上是安装版的数据目录
-      （`%APPDATA%\\gzhzdfw-desktop`，见 doc/运行环境统一-2026-11-10.md），
-      那里的号一直写可用、每天还在出 20 多篇草稿；仓库 `data/` 从 11-10 起
-      就停止更新了，里面的 cookie 早就自然过期。扫码是白扫。
+      以为线上全掉线、准备重新扫码。当时线上是安装版的数据目录。
+    ★ 2026-11-30 反转：本机计划任务与 `server.main` 服务统一改用仓库库
+      `data/gzhzdfw.db`，安装版目录不再是自动运行的线上数据。于是现在：
+      - 跑在仓库库且很旧 → 说明定时任务没在跑（看 logs/ 与任务计划程序）；
+      - 用了别的 GZH_HOME 且很旧 → 提示线上在这套仓库库，去掉 GZH_HOME 再查。
     """
-    from config.settings import HOME, is_installed_home
+    from config.settings import HOME, ROOT
 
-    if is_installed_home(HOME):
-        return
     try:
-        st = Path(settings.db_path).stat()
+        Path(settings.db_path).stat()
     except OSError:
         return
     # 不能只看 mtime: WAL 库常被后续写入顶到"今天"(比如刚手工跑过 cover-audit),
@@ -4578,10 +4577,16 @@ def _warn_stale_home() -> None:
     age_days = (time.time() - _latest_task_ts()) / 86400.0
     if age_days < 3:
         return
-    print(f"  ! 当前用的是开发目录的库: {settings.db_path} ({st.st_size / 1e6:.0f} MB)")
-    print(f"    最近一条任务已是 {age_days:.0f} 天前 —— 线上数据在安装版目录，不是这里。")
-    print("    要查线上真实登录态/数据，请加 GZH_HOME:")
-    print('      GZH_HOME="%APPDATA%/gzhzdfw-desktop" python main.py mpprobe')
+    if Path(HOME).resolve() == Path(ROOT).resolve():
+        print(f"  ! 仓库库最近一条任务已是 {age_days:.0f} 天前: {settings.db_path}")
+        print("    定时出稿(gzhzdfw-sampling / gzhzdfw-burst)可能没在跑 ——")
+        print("    查 logs/ 与任务计划程序的 LastTaskResult，或手工跑一次:")
+        print("      python main.py cron --once --all-accounts --push")
+    else:
+        print(f"  ! 当前 GZH_HOME={HOME} 的库最近一条任务已是 {age_days:.0f} 天前")
+        print("    2026-11-30 起本机续期/出稿统一在仓库库，那里才是线上数据。")
+        print("    去掉 GZH_HOME 再查:")
+        print("      python main.py mpprobe")
     print()
 
 

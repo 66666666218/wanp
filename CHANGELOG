@@ -1,5 +1,7 @@
 # 变更日志
 
+- [2026-11-30 11:50] FIX: 运行环境反转到仓库库：计划任务入口 `tools/run_task_installed.bat` 不再设 `GZH_HOME=%APPDATA%\gzhzdfw-desktop`，三个定时任务与本机服务（`python -m server.main`）共用仓库库 `data/gzhzdfw.db`；新增 `tools/migrate_from_desktop.py`（默认 dry-run，`--apply` 前自动在线备份）把安装版库的 rewrite_tasks/decisions/trend_watch/trend_samples/outputs 并入仓库库（撞号另存、UNIQUE 冲突跳过、不迁 mp_accounts/mp_proxies/alerts/renew_attempts）；`desktop/main.js` 的 `dataHome()` 支持 `GZH_HOME` 显式覆盖；`main.py::_warn_stale_home()` 改为两口径提示（仓库库陈旧=定时任务没跑 / 别的 GZH_HOME 陈旧=去掉再查）。无接口变更。 (Files: tools/migrate_from_desktop.py, tools/run_task_installed.bat, desktop/main.js, main.py, tests/test_home_guard.py, README.md, doc/运行环境统一-2026-11-10.md, CHANGELOG)
+
 - [2026-11-28 18:21] DOCS: 按用户实测修正群发频率说明：本机每个号每天可群发一次，不再写“订阅号每月 4 次”；系统仍限制同号同本地日只有一条群发。 (Files: README.md, doc/mp后台接口备忘.md, frontend/src/pages/Publish.tsx, frontend/src/pages/Tasks.tsx, config/settings.py, core/db.py, publishers/mp_publish.py, server/routers/publish.py, server/schemas.py, CHANGELOG)
 
 - [2026-11-28 11:05] FEAT: 每日自动合并支持按配置群发（`PUBLISH_MERGE_MODE=mass`，需 `PUBLISH_ALLOW_MASS=1`），同号同本地日只允许一条群发，合并前预检并在建排程时拦截重复；原创声明新增 `orig_declarations` 全库按成稿去重，同一成稿只声明一次，已声明过则跳过并在合并消息中标注。 (Files: config/settings.py, core/db.py, publishers/mp_merge.py, server/merge_scheduler.py, frontend/src/types.ts, frontend/src/pages/Publish.tsx, tests/test_mp_merge.py, README.md, doc/API.md, doc/mp后台接口备忘.md, CHANGELOG)

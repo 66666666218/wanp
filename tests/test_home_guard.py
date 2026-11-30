@@ -1,14 +1,14 @@
-"""防止"在开发目录查线上账号"再次发生。
+"""库陈旧时的提示：指向真正跑着自动任务的那套数据。
 
-★ 2026-11-23 踩坑复盘：
-  安装版的数据在 `%APPDATA%/gzhzdfw-desktop`（见 doc/运行环境统一-2026-11-10.md），
-  仓库 `D:\\code\\gzhzdfw\\data` 从 11-10 起就不再参与自动运行。有人在仓库里敲
-  `python main.py mpprobe`，看到 16 个号全 `200003`，误判成线上全部掉线、
-  差点让号主重新扫码；其实线上 13 个号一直写可用、每天还在正常出稿。
+★ 历史两次反转，这条守卫跟着改：
+  1. 2026-11-23：线上数据在安装版目录 `%APPDATA%/gzhzdfw-desktop`，仓库库长期
+     不更新，在仓库里跑 mpprobe 看到全 200003 会误导人重新扫码；
+  2. 2026-11-30：计划任务去掉了 GZH_HOME，本机续期/出稿统一写仓库库
+     `data/gzhzdfw.db`（迁移脚本 tools/migrate_from_desktop.py 已并入历史）。
 
 这里钉住两件事：
-  1. `settings.HOME` 是安装版目录时，**不能**打这条警告（否则天天误报）；
-  2. 开发目录 + 任务行很旧时，警告必须出现，并把线上路径说清楚。
+  1. 仓库库 + 任务行很旧 → 提示定时任务可能没跑，并给出手工入口；
+  2. 新鲜库、缺库都不打扰。
 """
 from __future__ import annotations
 
@@ -27,38 +27,44 @@ def _make_db(path: Path, created_at: float) -> None:
     c.close()
 
 
-def test_no_warning_when_running_on_installed_home(tmp_path, monkeypatch, capsys):
-    """线上目录跑命令必须保持安静 —— 否则每次执行都多四行噪音。"""
+def test_no_warning_when_home_matches_repo(tmp_path, monkeypatch, capsys):
+    """跑在仓库库、任务行很旧 → 提示的是"定时任务没跑"，不再指向安装版目录。"""
     import config.settings as cs
-    monkeypatch.setattr(cs, "is_installed_home", lambda home: True)
-    monkeypatch.setattr(settings, "db_path", str(tmp_path / "live.db"))
-    _make_db(tmp_path / "live.db", 0.0)
-
-    main._warn_stale_home()
-    assert capsys.readouterr().out == ""
-
-
-def test_warns_when_dev_db_is_stale(tmp_path, monkeypatch, capsys):
-    """开发目录 + 任务停在 5 天前 → 必须提示，并指向安装版目录。"""
-    import config.settings as cs
-    monkeypatch.setattr(cs, "is_installed_home", lambda home: False)
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    monkeypatch.setattr(cs, "HOME", tmp_path)
     db = tmp_path / "stale.db"
     _make_db(db, 1_700_000_000.0)          # 2023 年，肯定超过 3 天
     monkeypatch.setattr(settings, "db_path", str(db))
 
     main._warn_stale_home()
     out = capsys.readouterr().out
-    assert "开发目录" in out
+    assert "定时出稿" in out
+    assert "gzhzdfw-sampling" in out
+    assert "gzhzdfw-desktop" not in out
+
+
+def test_warns_when_custom_home_db_is_stale(tmp_path, monkeypatch, capsys):
+    """用了别的 GZH_HOME 且库很旧 → 提示线上在仓库库，去掉 GZH_HOME 再查。"""
+    import config.settings as cs
+    monkeypatch.setattr(cs, "ROOT", tmp_path / "repo")
+    monkeypatch.setattr(cs, "HOME", tmp_path / "otherhome")
+    db = tmp_path / "stale.db"
+    _make_db(db, 1_700_000_000.0)
+    monkeypatch.setattr(settings, "db_path", str(db))
+
+    main._warn_stale_home()
+    out = capsys.readouterr().out
     assert "GZH_HOME" in out
-    assert "gzhzdfw-desktop" in out
+    assert "仓库库" in out
 
 
 def test_quiet_when_dev_db_is_fresh(tmp_path, monkeypatch, capsys):
-    """在开发目录正常出稿期间不该被打扰。"""
+    """正常出稿期间不该被打扰。"""
     import time as _t
 
     import config.settings as cs
-    monkeypatch.setattr(cs, "is_installed_home", lambda home: False)
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    monkeypatch.setattr(cs, "HOME", tmp_path)
     db = tmp_path / "fresh.db"
     _make_db(db, _t.time())
     monkeypatch.setattr(settings, "db_path", str(db))
@@ -70,7 +76,8 @@ def test_quiet_when_dev_db_is_fresh(tmp_path, monkeypatch, capsys):
 def test_missing_db_never_blocks_the_command(tmp_path, monkeypatch, capsys):
     """库还没建（首次运行）时不能打警告，更不能抛异常。"""
     import config.settings as cs
-    monkeypatch.setattr(cs, "is_installed_home", lambda home: False)
+    monkeypatch.setattr(cs, "ROOT", tmp_path)
+    monkeypatch.setattr(cs, "HOME", tmp_path)
     monkeypatch.setattr(settings, "db_path", str(tmp_path / "nope.db"))
 
     main._warn_stale_home()

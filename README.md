@@ -1110,28 +1110,27 @@ python main.py push 12 --account 1 --test
 > 建草稿报 `200003`；这种号请用 `mplogin --account N` 扫码（需管理员/有图文编辑权限的运营者），
 > 或从该号自己的浏览器登录态重新导出完整 cookie。
 
-### 查线上状态前先确认数据目录（2026-11-23）
+### 查线上状态前先确认数据目录（2026-11-30 已反转）
 
-装过桌面版之后，**线上数据在 `%APPDATA%\gzhzdfw-desktop`，不在仓库 `data\`**。
+**2026-11-30 起，线上数据回到仓库 `data\gzhzdfw.db`**（本机服务 `python -m server.main`
+与三个计划任务共用这一个库）；`%APPDATA%\gzhzdfw-desktop` 只剩历史备份，不再续期、
+不再出稿。以前的「线上在安装版目录」说法已作废。详见 `doc/运行环境统一-2026-11-10.md`
+文末的 2026-11-30 反转记录。
 
 ```bash
-# ❌ 在仓库目录直接跑 —— 读到的是 11-10 起就不再更新的旧库，cookie 早自然过期
-python main.py mpprobe           # 会看到一堆 200003，但线上其实好好的
+# ✅ 现在在仓库目录直接查就是线上
+python main.py mpprobe
+python main.py mprenew-report
+```
 
-# ✅ 查线上：显式指定安装版数据目录
+```bash
+# ❌ 不要再用安装版目录查线上 —— 那套 cookie 自 11-29 起已停更
 GZH_HOME="%APPDATA%/gzhzdfw-desktop" python main.py mpprobe
-GZH_HOME="%APPDATA%/gzhzdfw-desktop" python main.py mprenew-report
 ```
 
-CLI 现在会自动识别这种情况：用仓库目录、且库里最新任务已超过 3 天时，启动先打印
-
-```
-  ! 当前用的是开发目录的库: D:\code\gzhzdfw\data\gzhzdfw.db (75 MB)
-    最近一条任务已是 5 天前 —— 线上数据在安装版目录，不是这里。
-```
-
-在安装版目录下则保持静默。计划任务统一走 `tools/run_task_installed.bat`，它已经设好
-`GZH_HOME`，不需要额外处理。详见 `doc/运行环境统一-2026-11-10.md`。
+CLI 会自动识别两种异常：用仓库库、且库里最新任务已超过 3 天时，提示定时出稿可能没跑；
+设了别的 `GZH_HOME`、且库很旧时，提示去掉 `GZH_HOME` 再查。计划任务统一走
+`tools/run_task_installed.bat`，它现在**不再设** `GZH_HOME`，直接读写仓库库。
 
 ### 数据源体检
 
