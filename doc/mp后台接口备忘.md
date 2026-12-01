@@ -389,8 +389,16 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 通过后建一条新 `pending` 任务（沿用旧任务的标题/来源/`confirm_mass`），
 并把批次 `schedule_id` 改指新任务（旧 `unknown` 行原样保留作为账本）。
 不足三条一律返回 0，不建任何行；自动合并、网页与普通 CLI 建任务都**不会**
-放宽同号同日群发限制。补发前要先核实平台侧当天确实没有发出该稿
-（只读 `get_article_list` 按本地日窗口）；补发后到后台核对发表记录。
+放宽同号同日群发限制。补发前要先核实平台侧当天确实没有发出该稿；补发后到后台核对发表记录。
+
+**只读核对用哪个接口**（2026-12-01 实测）：`mp_stats.get_article_list` 的
+`begin_timestamp/end_timestamp` 按**统计日**返回，今天刚发的稿当天查不到（7 个号当天都是 0 条），
+不能拿它判「没发出去」。改用已发表列表
+`GET /cgi-bin/appmsgpublish?sub=list&sub_action=list_ex&begin=0&count=30&f=json&ajax=1`
+（只读，返回 `publish_page` 里的 `publish_list` → `publish_info` → `appmsgex`，每篇带
+`create_time` 与标题）。按 `create_time` 落到**本地日窗口**再比对标题，避免把 11-18 的同名旧稿
+算成重复。2026-12-01 补发 19–25 后按此口径核对：七个号当天各命中 **1 次**，无重复；
+七篇草稿也都已离开草稿箱（`mp_draft.list_draft_ids` 翻到底 `complete=True`）。
 
 ## 错误码
 | 码 | 含义 | 处理 |

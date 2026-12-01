@@ -938,7 +938,13 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 `python main.py publish --resend <旧任务ID>`（`db.create_resend_schedule`），条件是旧任务为
 同号同稿 `mass` + `unknown` + 已点过提交、该号当天没有任何 `sent` 群发、草稿仍唯一绑定在
 `scheduled` 合并批次上且批次正指向该旧任务。成功时新建一条 `pending` 任务并把批次 `schedule_id`
-改指它，旧 `unknown` 行原样保留。详见 `doc/mp后台接口备忘.md` 的「补发口径」。
+改指它，旧 `unknown` 行原样保留。补发出来的新任务与普通任务一样用
+`POST /publish/schedules/{id}/now` 或 `python main.py publish --now <新ID>` 执行；被编辑器快照
+或逐篇链接校验拦下时同样落 `failed` + `verdict=blocked`、`clicked_at=0`，修好后可再执行。
+2026-12-01 实测：旧 1–6/16（七个号停在群发确认页的 `unknown`）经 `--resend` 补成 19–25，
+逐条 `--now` 后全部 `sent`（六条带 `ret=0` + `msgid`，另 3 条为平台「已发表」页）；
+按已发表列表接口按本地日核对，各命中 1 次、无重复，七篇草稿均已离开草稿箱。
+详见 `doc/mp后台接口备忘.md` 的「补发口径」。
 
 ### POST `/publish/schedules/{id}/cancel` — 取消
 
