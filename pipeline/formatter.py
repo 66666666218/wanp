@@ -213,14 +213,42 @@ def _auto_caption(sections: list[Section], pos: int) -> str:
     for s in reversed(sections[:max(pos, 0)]):
         text = (s.text or "").strip()
         if s.type == "heading" and text:
-            return text[:20]
+            return _head_prefix(text, 20)
         if s.type in ("paragraph", "quote") and text:
-            return text[:16] + ("…" if len(text) > 16 else "")
+            return _head_prefix(text, 16)
         if s.type == "list" and s.items:
             first = (s.items[0] or "").strip()
             if first:
-                return first[:16]
+                return _head_prefix(first, 16)
     return ""
+
+
+_LINK_START = re.compile(r"(?i)(?:[a-z][a-z0-9+.-]*://|(?:https?|ftp|mailto|tel):|\bwww\.)")
+# 与 mp_link_targets 的裸链识别同源：任何像域名的片段都不能被截断成半截地址。
+_HOST_LIKE = re.compile(r"(?i)(?:(?:[\w-]+\.)+(?:xn--[a-z0-9-]+|[a-z]{2,63})"
+                        r"|(?<![a-z0-9])[0-9]+\.[0-9]+(?:\.[0-9]+)+)")
+
+
+def _head_prefix(text: str, limit: int) -> str:
+    """按 `limit` 字取前缀，但**绝不把地址截成半截**。
+
+    2026-12-01 实测（10 号 `100000107`）：模型把「入口链接：https://pan.xunlei.com/…」
+    写进正文，自动图注按 16 字切正好切出 `入口链接：https://pan…` —— 这既不是
+    真链接，又会被发表的裸链审查当成本篇之外的地址而整批拦死。规则：前缀里
+    一出现地址开头（协议头、`www.`、裸域名/IP）就在地址**之前**截止；截完末尾
+    只剩标点或空白就整个不要（宁可空图注，也不留半截地址）。
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    match = _LINK_START.search(cut) or _HOST_LIKE.search(cut)
+    if match:
+        cut = text[:match.start()]
+    cut = cut.rstrip().rstrip("：:，,、；;（(【[「《<").rstrip()
+    # 只剩标点/空白的前缀没有信息量；图注直接留空由渲染层跳过。
+    if not re.search(r"\w", cut):
+        return ""
+    return cut + "\u2026"
 
 
 def _mk_image_slot(index: int, caption: str = ""):

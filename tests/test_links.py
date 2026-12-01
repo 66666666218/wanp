@@ -567,6 +567,24 @@ def test_publish_canonical_body_ignores_pm_render_markers():
     assert canonical_body(quote_model) == canonical_body(quote_rendered)
 
 
+@pytest.mark.parametrize(("rendered", "same"), [
+    # 2026-12-01 实测 16 号 100000136：连续两张图被塞进同一个无属性 span。
+    (f'<span><img data-src="{_IMG}" alt="A" contenteditable="false" class="rich_pages wxw-img">'
+     f'<img data-src="{_IMG}2" alt="B" contenteditable="false" class="rich_pages wxw-img">'
+     '<img class="ProseMirror-separator" alt=""><br class="ProseMirror-trailingBreak"></span>', True),
+    # 壳里混了文字 / 锚链接 / 属性 / 图间文字时**不能**剥壳，仍须视为真实差异。
+    (f'<span>说明<img data-src="{_IMG}" alt="A"><img data-src="{_IMG}2" alt="B"></span>', False),
+    (f'<span><a href="https://other.example.test/"><img data-src="{_IMG}" alt="A"></a>'
+     f'<img data-src="{_IMG}2" alt="B"></span>', False),
+    (f'<span class="x"><img data-src="{_IMG}" alt="A"><img data-src="{_IMG}2" alt="B"></span>', False),
+    (f'<span><img data-src="{_IMG}" alt="A">中间<img data-src="{_IMG}2" alt="B"></span>', False),
+])
+def test_publish_canonical_body_handles_multi_image_spans(rendered: str, same: bool):
+    """只剥「全是图片、无文字、无其它属性」的壳；其余一律保留差异。"""
+    model = f'<p><img data-src="{_IMG}" alt="A"><img data-src="{_IMG}2" alt="B"></p>'
+    assert (canonical_body(model) == canonical_body(f"<p>{rendered}</p>")) is same
+
+
 @pytest.mark.parametrize(("left", "right"), [
     # 占位图带真 src：不是编辑器补的占位，不能当渲染标记吞掉
     (f'<p><img data-src="{_IMG}" alt="图"></p>',

@@ -11,6 +11,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pipeline import facts  # noqa: E402
@@ -117,6 +119,33 @@ def test_auto_inserted_image_uses_nearby_caption():
     caps = [s.caption for s in out2.sections if s.type == "image_slot"]
     assert "一、资料包含什么" in caps
     assert "配图" not in caps
+
+
+@pytest.mark.parametrize(("text", "limit", "expect"), [
+    # 2026-12-01 实测 10 号 100000107：按 16 字切正好切出「入口链接：https://pan…」，
+    # 半截地址既不是真链接，又会被发表的裸链审查当成本篇之外的地址整批拦死。
+    ("入口链接：https://pan.xunlei.com/s/VP49Z9QhN9Et8G0lN4xiWgoyA1?pwd=k8a3",
+     16, "入口链接…"),
+    ("下载地址 post.example.test/share 先保存", 16, "下载地址…"),
+    ("192.0.2.1/share", 16, "192.0.2.1/share"),
+    ("这次的 lovei 测试入口配合截图看效果更好", 16, "这次的 lovei 测试入口配合…"),
+])
+def test_auto_caption_never_cuts_an_address(text: str, limit: int, expect: str):
+    from pipeline.formatter import _head_prefix
+
+    got = _head_prefix(text, limit)
+    assert got == expect
+    # 关键断言：结果里不允许出现半截地址的任何形态
+    for marker in ("://", "www.", "pan.", "post."):
+        if marker in text:
+            assert marker not in got
+
+
+def test_auto_caption_with_only_address_becomes_empty():
+    """只剩协议头的图注直接留空（渲染层会跳过），宁缺不漏。"""
+    from pipeline.formatter import _head_prefix
+
+    assert _head_prefix("https://pan.xunlei.com/s/abc", 16) == ""
 
 
 # ---------------------------------------------------------------- path safety

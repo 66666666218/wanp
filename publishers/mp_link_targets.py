@@ -267,13 +267,23 @@ def _strip_pm_markers(root: etree._Element) -> None:
     for node in list(root.iter()):
         if isinstance(node.tag, str) and node.tag == "span":
             kids = list(node)
-            if (len(kids) == 1 and kids[0].tag == "img"
-                    and not (node.text or "").strip() and not (kids[0].tail or "").strip()
+            # 2026-12-01 实测（16 号 `100000136`）：连续两张图会被塞进**同一个**
+            # 无属性 span（`<span><img/><img/></span>`），模型侧是两张并列 img。
+            # 只剥「子节点全是 img、文字与各 img 的 tail 全为空白、无其它属性」
+            # 的壳；span 里混了文字、锚链接或其它元素时原样保留，仍会被比较拦下。
+            if (kids and all(isinstance(k.tag, str) and k.tag == "img" for k in kids)
+                    and not (node.text or "").strip()
+                    and not any((k.tail or "").strip() for k in kids)
                     and not (set(node.attrib) - {"leaf"})):
-                # 只剥「无属性且只包一张图」的 span。
                 parent = node.getparent()
                 if parent is not None:
-                    parent.replace(node, kids[0])
+                    pos = parent.index(node)
+                    first = kids[0]
+                    first.text = (node.text or "") + (first.text or "")
+                    kids[-1].tail = (kids[-1].tail or "") + (node.tail or "")
+                    parent.remove(node)
+                    for i, kid in enumerate(kids):
+                        parent.insert(pos + i, kid)
     # 2026-11-30 实测：新编辑器把每个块容器的内容再包一层**无属性**的
     # `<section>`（`<li>` 和 `<blockquote>` 都实测出现过；12 个列表项正好多出
     # 228 字节 = 19×12）。只剥「唯一子节点、无属性」的这一层；带属性或混排的
