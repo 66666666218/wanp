@@ -205,6 +205,29 @@ def test_chromium_rejects_implausible_build_number(sample_editor, version: str):
         editor.read_snapshot(page, ACCOUNT, DRAFT)
 
 
+@pytest.mark.parametrize(("shown", "model", "accept"), [
+    # 2026-12-01 实测 6 号 100000685：目录把模型里的普通空格渲染成 &nbsp;。
+    # 只有渲染差异时放行；换成别的字、或空格位置变了仍拦。
+    ("样本标题1&nbsp;附链接【自取】", "样本标题1 附链接【自取】", True),
+    ("样本标题1&nbsp;附录【自取】", "样本标题1 附链接【自取】", False),
+])
+def test_chromium_directory_title_nbsp_is_render_only(
+        sample_editor, shown: str, model: str, accept: bool):
+    page = sample_editor(2)
+    page.evaluate("""([shown, model]) => {
+        document.querySelectorAll('.js_appmsg_title')[1].innerHTML = shown;
+        document.querySelector(".title-editor__input .ProseMirror").textContent = model;
+        models[1].title = model;
+        wx.cgiData.appmsg_data.multi_item[1].title = model;
+    }""", [shown, model])
+    if not accept:
+        with pytest.raises(editor.SnapshotError, match="目录标题与篇目模型不符"):
+            editor.read_snapshot(page, ACCOUNT, DRAFT)
+        return
+    snap = editor.read_snapshot(page, ACCOUNT, DRAFT)
+    assert snap.items[1].title == model, "建稿用模型原文，不采用渲染层标题"
+
+
 def test_chromium_accepts_known_empty_link_shells(sample_editor):
     """真实编辑器把未使用的跳转字段填成已知空壳，不能当「未核实组件」拦掉。"""
     page = sample_editor(2)

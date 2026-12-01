@@ -311,8 +311,12 @@ _READ_JS = r"""
     models.add(model);
     if (!standard(saved) || !standard(model)) return fail('type', i);
     if (extras(saved).length || extras(model).length) return fail('component', i);
+    // 目录标题会把普通空格渲染成 `&nbsp;`（2026-12-01 实测 6 号 100000685），
+    // 这里只把 NBSP 与首尾空白归一化后再逐字比较；不因此改变 model.title。
+    const normTitle = s => String(s ?? '').replace(/\u00a0/g, ' ').trim().replace(/\s+/g, ' ');
     const title = one('.js_appmsg_title', slots[i]);
-    if (!title || title.textContent.trim() !== model.title?.trim()) return fail('title', i);
+    if (!title || !model.title || normTitle(title.textContent) !== normTitle(model.title))
+      return fail('title', i);
     items.push({saved: select(saved, [...fields, ...nav]),
                 model: select(model, [...fields, ...nav, 'source_url_checked'])});
   }

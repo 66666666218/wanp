@@ -202,6 +202,10 @@ form: appmsgid=<id>
   `data-src` 镜像成 `src`、`<li>`/`<blockquote>` 内容再包一层无属性 `<section>`、
   图片标签后的纯空白换行。任何一处不符（占位图带真 src、span 里有文字、未知 class）都原样保留，
   仍会被逐字节比较拦下。原始结构审查（`LinkAudit.body`）先跑，归一化只影响比较结果。
+- **目录标题的 `&nbsp;` 是渲染差异**：目录 `.js_appmsg_title` 会把模型里的普通空格
+  显示成 `&nbsp;`（2026-12-01 实测 6 号 `100000685`：
+  `王者荣耀周年回忆入口&nbsp;附链接【自取】` vs 模型里的普通空格）。比对时把 NBSP 与
+  空白归一化，归一化后仍逐字相等才放行；模型标题和建稿用的标题保持原样。
 - **已知空壳跳转字段放行**：真实编辑器把未使用的字段填成 `more_read_info={"article_list":[]}`、
   `rumor_refutation={"extra_rumor":[]}`、`advert_info={"back_transition":""}` 等；只要求整个结构
   递归为空，出现任何非空内容（尤其地址）仍拦截；未知跳转字段名由前端正则单独拦。
