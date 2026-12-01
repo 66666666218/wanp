@@ -95,6 +95,23 @@ function MergeCard() {
   const running = job?.kind === "merge_today" && (job.state === "running" || job.state === "queued");
   const finished = job?.kind === "merge_today" && job.state === "done";
 
+  const tagUntagged = async () => {
+    const ids = (status?.untagged_accounts || []).map((a) => a.id);
+    if (!ids.length) return;
+    setBusy(true);
+    setErr("");
+    setMsg("");
+    try {
+      await api.mpBulkAccounts(ids, { add_tags: "全自动发表" });
+      setMsg(`已给 ${ids.length} 个号加上「全自动发表」标签`);
+      st.reload();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const run = async (dryRun: boolean) => {
     if (!dryRun) {
       const ok = window.confirm(
@@ -173,7 +190,20 @@ function MergeCard() {
             <Notice kind="warn">
               每日自动合并<b>未开启</b>：合并线程不存在。需要同时满足
               <code>PUBLISH_AUTO_MERGE=1</code> 与 <code>WX_ALLOW_FREEPUBLISH=1</code>。
-              {" "}{status.note}
+              {" "}到「自动流水线」页可一键打开这两项（立即生效、无需重启）。
+            </Notice>
+          )}
+
+          {status.untagged_accounts?.length > 0 && (
+            <Notice kind="warn">
+              有 <b>{status.untagged_accounts.length}</b> 个启用号没打
+              「<b>全自动发表</b>」标签，<b>不会进自动合并</b>：
+              {status.untagged_accounts.map((a) => ` ${a.name}（id=${a.id}）`).join("，")}。
+              <div className="row tight" style={{ marginTop: 8 }}>
+                <button className="btn sm" disabled={busy} onClick={tagUntagged}>
+                  一键给这 {status.untagged_accounts.length} 个号加标
+                </button>
+              </div>
             </Notice>
           )}
 

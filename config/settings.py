@@ -357,6 +357,18 @@ class Settings:
     auto_push_min_flavor: int = field(
         default_factory=lambda: max(0, int(_get("AUTO_PUSH_MIN_FLAVOR", "60"))))
 
+    # ---- 进程内每日出稿(server/generation_scheduler.py) ----
+    # ★ 默认开: 安装版没有 CLI / 计划任务, 客户端必须自己到点出稿, 否则
+    #   「出稿 → 投草稿 → 合并 → 发表」在客户端内不闭环。仓库开发库由
+    #   desktop/main.js 显式设 GENERATION_AUTO=0, 避免动仓库数据。
+    generation_auto: bool = field(
+        default_factory=lambda: _get("GENERATION_AUTO", "1") == "1")
+    # 每天几点开始出稿(本地时间)。与合并 07:30 / 群发 08:00 / 养号 09:00 错开。
+    generation_at: str = field(default_factory=lambda: _get("GENERATION_AT", "06:00"))
+    # 调度线程轮询间隔(秒); 到点判定按 generation_at, 这里只决定多快发现到点。
+    generation_scan_sec: int = field(
+        default_factory=lambda: max(60, int(_get("GENERATION_SCAN_SEC", "300"))))
+
     # ---- 智能决策(agent) ----
     # 每天最多自动推进几篇(防刷屏)
     daily_quota: int = field(default_factory=lambda: int(_get("DAILY_QUOTA", "3")))

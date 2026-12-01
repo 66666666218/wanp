@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from config.settings import settings
 from core.log import setup as log_setup
 from server import cloud_license_scheduler
+from server.generation_scheduler import scheduler as generation_scheduler
 from server.merge_scheduler import scheduler as merge_scheduler
 from server.nurture_publish_scheduler import scheduler as nurture_publish_scheduler
 from server.publish_scheduler import scheduler as publish_scheduler
@@ -40,11 +41,13 @@ from server.routers import (
     backup,
     candidates,
     decisions,
+    generation,
     llm,
     mp,
     nurture,
     publish,
     rewrite,
+    switches,
     system,
     tasks,
     team,
@@ -136,9 +139,12 @@ def create_app() -> FastAPI:
         merge_scheduler.start()
         # 养号稿每日单发：NURTURE_PUBLISH_ENABLED=0 或 WX_ALLOW_FREEPUBLISH=0 时不启动
         nurture_publish_scheduler.start()
+        # 每日出稿：GENERATION_AUTO=0 时不启动（安装版由 Electron 设 1）
+        generation_scheduler.start()
         try:
             yield
         finally:
+            generation_scheduler.stop()
             nurture_publish_scheduler.stop()
             merge_scheduler.stop()
             publish_scheduler.stop()
@@ -195,6 +201,12 @@ def create_app() -> FastAPI:
             or (path.startswith("/api/nurture") and method not in ("GET", "HEAD"))
             or (path.startswith("/api/tasks/")
                 and (path.endswith("/push") or path.endswith("/push-all")))
+            # ★ 出稿会真的调云端 LLM 烧 token（安装版每天 06:00 自动跑），
+            #   POST /api/generation/run 必须和 rewrite 同级别卡密校验。
+            or (path.startswith("/api/generation") and method not in ("GET", "HEAD"))
+            # ★ 打开总闸/合并/群发 = 授权本机到点真的把内容发出去，
+            #   安装版同样要有有效卡密才能改。
+            or (path.startswith("/api/switches") and method not in ("GET", "HEAD"))
             # ★ 定时发表会真的把内容发出去，安装版必须和投放同级别卡密校验
             or path.startswith("/api/publish")
         )
@@ -273,7 +285,7 @@ def create_app() -> FastAPI:
 
     for mod in (system, accounts, candidates, rewrite, decisions, nurture,
                 tasks, jobs_router, mp, license_router, cloud_license_router,
-                team, backup, alerts, llm, publish):
+                team, backup, alerts, llm, publish, generation, switches):
         app.include_router(mod.router, prefix="/api")
 
     _mount_frontend(app)

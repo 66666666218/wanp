@@ -48,6 +48,29 @@ def _scan_sec() -> int:
         return 300
 
 
+def _untagged_accounts() -> list[dict[str, Any]]:
+    """已启用但没打「全自动发表」标签的号 —— 它们**不会**进自动合并/养号流程。
+
+    ★ 新号扫码接入后标签默认是空的：用户以为"接进来就会自动发"，实际被
+      合并/养号的自标签过滤静默跳过。状态里单列出来，前端据此引导一键加标。
+      `publish_auto_tag` 为空（=不过滤）时返回空列表。
+    """
+    tag = str(getattr(settings, "publish_auto_tag", "") or "").strip()
+    if not tag:
+        return []
+    try:
+        from publishers import mp_store
+
+        return [
+            {"id": a.id, "name": a.name or a.label, "tags": a.tags or ""}
+            for a in mp_store.list_enabled()
+            if tag not in (a.tags or "")
+        ]
+    except Exception as e:  # noqa: BLE001 - 老库/未迁移时不让状态接口失败
+        _log(f"  ! 读取账号标签失败: {type(e).__name__}: {e}")
+        return []
+
+
 def _window_days() -> int:
     """候选稿回看天数（`PUBLISH_MERGE_WINDOW_DAYS`，默认 14）。
 
@@ -140,6 +163,7 @@ class MergeScheduler:
         sh, sm = send_at()
         return {
             "enabled": self.enabled(),
+            "untagged_accounts": _untagged_accounts(),
             "auto_merge": bool(getattr(settings, "publish_auto_merge", False)),
             "allow_freepublish": bool(getattr(settings, "wx_allow_freepublish", False)),
             "allow_mass": bool(getattr(settings, "publish_allow_mass", False)),

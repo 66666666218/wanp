@@ -76,6 +76,28 @@ def targets() -> list[Any]:
     return accts
 
 
+def _untagged_accounts() -> list[dict[str, Any]]:
+    """启用但没打自动标签的号 —— 养号单发会跳过它们，状态里要点出来。
+
+    ★ 与 `merge_scheduler._untagged_accounts()` 同口径；`publish_auto_tag`
+      为空（=不过滤）时返回空列表。
+    """
+    tag = str(getattr(settings, "publish_auto_tag", "") or "").strip()
+    if not tag:
+        return []
+    try:
+        from publishers import mp_store
+
+        return [
+            {"id": a.id, "name": a.name or a.label, "tags": a.tags or ""}
+            for a in mp_store.list_enabled()
+            if tag not in (a.tags or "")
+        ]
+    except Exception as e:  # noqa: BLE001 - 状态接口不能因读标签失败而 500
+        _log(f"  ! 读取账号标签失败: {type(e).__name__}: {e}")
+        return []
+
+
 def _notify(title: str, detail: str, *, level: str = "info",
             key: str = "") -> None:
     try:
@@ -167,6 +189,7 @@ class NurturePublishScheduler:
             "auto_tag": str(getattr(settings, "publish_auto_tag", "") or ""),
             "publish_at": f"{hh:02d}:{mm:02d}",
             "scan_sec": _scan_sec(),
+            "untagged_accounts": _untagged_accounts(),
             "thread_alive": bool(self._thread and self._thread.is_alive()),
             "running": self._running,
             "started_at": self._started_at,

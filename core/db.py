@@ -6,6 +6,7 @@ rewrite_tasks: 每篇选题的每个版本一条记录(article_id + variant_no �
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -1936,3 +1937,34 @@ def merge_stats(merge_date: str = "") -> dict:
             out[st] = n
     return out
 
+
+
+# ---------------------------------------------------------------- 每日出稿记录
+# 只存"上次跑完的本地日"，用于进程重启后的当天幂等。
+# ★ 不新建表、不动 user_version：这里只需要一个标量，放在库同目录的
+#   JSON 状态文件里（与 mp_stats 的 `_read_state()` 同一做法）。
+_GEN_STATE_FILE = "generation_state.json"
+
+
+def _gen_state_path() -> Path:
+    return Path(settings.db_path).parent / _GEN_STATE_FILE
+
+
+def generation_last_day() -> str:
+    """上次每日出稿跑完的本地日（`YYYY-MM-DD`）；空 = 从未跑过。"""
+    try:
+        data = json.loads(_gen_state_path().read_text(encoding="utf-8"))
+        return str(data.get("last_day") or "")
+    except Exception:  # noqa: BLE001 - 读不到按没跑过
+        return ""
+
+
+def set_generation_last_day(day: str) -> None:
+    """记录每日出稿已跑完的本地日。写失败不影响出稿（只是重启后会再跑一次）。"""
+    try:
+        p = _gen_state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"last_day": str(day)}, ensure_ascii=False),
+                     encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass

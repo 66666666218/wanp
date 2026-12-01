@@ -53,7 +53,7 @@ function LoginScreen({
           <div className="brand-dot">支</div>
           <div>
             <div className="brand-name">二创工作台</div>
-            <div className="brand-sub">gzhzdfw · 只投草稿，永不群发</div>
+            <div className="brand-sub">gzhzdfw · 默认只投草稿</div>
           </div>
         </div>
 

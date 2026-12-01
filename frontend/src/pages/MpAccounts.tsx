@@ -449,7 +449,7 @@ export default function MpAccounts() {
 
       <Card
         title="账号与续期"
-        sub="只建草稿 · 永不群发"
+        sub="默认只建草稿 · 自动发表到「自动流水线」开"
         extra={
           <div className="row tight">
             <button className="btn ghost sm" onClick={() => setImportOpen(true)}>导入 Cookie</button>

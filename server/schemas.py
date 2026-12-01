@@ -222,6 +222,27 @@ class PublishScheduleIn(BaseModel):
     notify: bool = Field(False, description="发表时在确认窗勾「群发通知」(仅 mode=publish)")
 
 
+# ---------------------------------------------------------------- 自动开关
+class SwitchesIn(BaseModel):
+    """设置页切换自动流水线开关。未出现的键不动。
+
+    ★ 打开 `wx_freepublish` / `publish_mass` 会真的在到点自动发表/群发，
+      必须带 `confirm=True`；关闭不需要。
+    """
+
+    wx_freepublish: bool | None = Field(
+        None, description="总闸 WX_ALLOW_FREEPUBLISH：允许真的点「发表」")
+    publish_mass: bool | None = Field(
+        None, description="群发开关 PUBLISH_ALLOW_MASS：依赖总闸")
+    merge: bool | None = Field(
+        None, description="每日自动合并 PUBLISH_AUTO_MERGE")
+    nurture_publish: bool | None = Field(
+        None, description="养号稿每日单发 NURTURE_PUBLISH_ENABLED")
+    generation: bool | None = Field(
+        None, description="每日出稿 GENERATION_AUTO")
+    confirm: bool = Field(False, description="打开危险开关时必须显式 true")
+
+
 # ---------------------------------------------------------------- 每日合并
 class MergeRunIn(BaseModel):
     """立即把今天各号待合并的草稿合成多图文（异步任务）。"""

@@ -124,12 +124,15 @@ export default function Onboarding() {
         </div>
       </Step>
 
-      <Card title="完成后的日常" sub="本项目只建草稿，永不群发">
+      <Card title="完成后的日常" sub="默认只投草稿；自动发表到此页以外的「自动流水线」开">
         <ul className="sub" style={{ lineHeight: 1.9, paddingLeft: 18 }}>
+          <li><b>新号接入后要给号打「全自动发表」标签</b>，才会进每日合并/养号单发
+            （到「账号续期」页勾选添加，或点下方一键加标）。</li>
           <li>`mpkeepalive` 每 4h 检查，20h 自动 switch；失败自动退避。</li>
           <li>`mpidentity` / 本页可随时体检身份和代理。</li>
           <li>代理失败会标记 failed，不再分配给任何号；换组/重登自动重选。</li>
           <li>换身份（`mprefresh-profile`）后必须重新扫码捕获新指纹。</li>
+          <li>每日节奏：出稿 06:00 → 合并 07:30 → 群发 08:00 → 养号 09:00。</li>
         </ul>
       </Card>
     </div>

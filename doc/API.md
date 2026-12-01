@@ -128,9 +128,13 @@
 | 建定时任务 | POST | `/publish/schedules` | 开关关闭 409；mass 需二把钥匙 + confirm |
 | 取消定时任务 | POST | `/publish/schedules/{id}/cancel` | 仅 pending 可取消 |
 | 立即执行 | POST | `/publish/schedules/{id}/now` | **会真的发出去**，同步返回 verdict |
-| 合并状态 | GET | `/publish/merge/status` | 开关 / 07:30 / 08:00 / 今日统计 |
+| 合并状态 | GET | `/publish/merge/status` | 开关 / 07:30 / 08:00 / 今日统计 / `untagged_accounts` |
 | 合并批次 | GET | `/publish/merge/batches` | `?date=&status=&limit=`，含 `titles` |
 | 立即合并 | POST | `/publish/merge/run` | 异步 job；**会建草稿+删原稿+排定时** |
+| 自动流水线开关 | GET | `/switches` | 五个开关 + 各调度线程真实状态 |
+| 切换自动流水线 | POST | `/switches` | 写 .env + 热生效 + 起停线程；危险项需 `confirm=true` |
+| 出稿调度状态 | GET | `/generation/status` | 开关 / 06:00 / 上次结果 |
+| 立即出稿 | POST | `/generation/run` | 异步 job；`?force=true` 忽略到点与今日已跑 |
 
 ---
 
@@ -1040,11 +1044,104 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
   "scan_sec": 300, "thread_alive": true, "running": false,
   "started_at": 1793230000.0, "last_run": 0.0, "last_finished": 0.0,
   "last_error": "", "last_results": [],
+  "untagged_accounts": [{"id": 2, "name": "号B", "tags": ""}],
   "stats": {"date": "2026-11-26", "accounts": 0, "merged": 0, "failed": 0,
             "unknown": 0, "pending": 0, "scheduled": 0, "items": 0},
   "note": "每日自动合并已开启：…"
 }
 ```
+
+**`untagged_accounts`（2026-12-01 新增）**：启用但没打 `PUBLISH_AUTO_TAG`
+（默认「全自动发表」）的号。合并器会静默跳过它们，前端据此提示并可一键
+`POST /mp/accounts/bulk {add_tags: "全自动发表"}`。`PUBLISH_AUTO_TAG` 为空
+（=不过滤）时该字段恒为 `[]`。`GET /nurture/publish-status` 同口径返回该字段。
+
+### GET `/switches` — 自动流水线开关状态（2026-12-01 新增）
+
+```json
+{
+  "switches": {"wx_freepublish": true, "publish_mass": true, "merge": true,
+               "nurture_publish": true, "generation": true},
+  "threads": {"generation": true, "publish": true, "merge": true, "nurture_publish": true},
+  "auto_tag": "全自动发表",
+  "dangerous": ["wx_freepublish", "publish_mass"],
+  "note": "出稿 06:00 → 合并 07:30 → 群发 08:00 → 养号 09:00（本地时间）。…"
+}
+```
+
+`threads` 是各调度器**线程真实存活状态**，不等于开关：例如 `merge=true` 而
+`wx_freepublish=false` 时 `threads.merge` 为 `false`（线程不存在），前端据此提示
+「先开总闸」。
+
+### POST `/switches` — 切换开关（写 .env + 热生效）
+
+```json
+{"wx_freepublish": true, "publish_mass": true, "merge": false, "confirm": true}
+```
+
+响应：
+
+```json
+{
+  "ok": true, "changed": ["WX_ALLOW_FREEPUBLISH", "PUBLISH_ALLOW_MASS"],
+  "switches": {…同 GET…}, "threads": {…同 GET…},
+  "started": {"wx_freepublish": true, "publish_mass": true},
+  "stopped": {"merge": true},
+  "restart_required": false
+}
+```
+
+规则（`server/routers/switches.py`）：
+
+| 情况 | 结果 |
+| --- | --- |
+| 打开 `wx_freepublish` / `publish_mass` 不带 `confirm=true` | `403` |
+| 单独打开 `publish_mass` 而总闸未开 | `409`（群发依赖总闸） |
+| 关闭任意开关 | 不需要 `confirm` |
+| 一个开关都没给 | `422` |
+| 安装版（`LICENSE_ENFORCE=1`）无有效卡密 | 中间件 `403`（`/api/switches` 在卡密闸门内） |
+
+实现细节：`core.envfile.upsert_env` 写 `GZH_HOME/.env`（已有键原地改，缺失键追加），
+同时同步 `settings.*` 字段使调度器/接口立即读到新值；打开时调各调度器
+`start()`（自带幂等），关闭时 `stop()` 让线程退出。**无需重启服务**。
+五项开关对应关系：
+
+| 字段 | .env 键 | settings |
+| --- | --- | --- |
+| `wx_freepublish` | `WX_ALLOW_FREEPUBLISH` | `wx_allow_freepublish` |
+| `publish_mass` | `PUBLISH_ALLOW_MASS` | `publish_allow_mass` |
+| `merge` | `PUBLISH_AUTO_MERGE` | `publish_auto_merge` |
+| `nurture_publish` | `NURTURE_PUBLISH_ENABLED` | `nurture_publish_enabled` |
+| `generation` | `GENERATION_AUTO` | `generation_auto` |
+
+### GET `/generation/status` — 每日出稿调度器状态（2026-12-01 新增）
+
+```json
+{
+  "enabled": true, "generation_at": "06:00", "push": false,
+  "limit": 3, "variants": 3, "all_accounts": true,
+  "last_day": "2026-12-01",
+  "thread_alive": true, "running": false, "started_at": 1793230000.0,
+  "last_run": 1793233000.0, "last_finished": 1793233600.0, "last_error": "",
+  "last_result": {"day": "2026-12-01", "targets": 9, "tasks": 27, "push": false,
+                  "results": [{"account_id": 6, "tasks": 3, "ok": true}]},
+  "note": "每日出稿已开启：…"
+}
+```
+
+### POST `/generation/run` — 立即出稿（异步）
+
+`?force=true` 忽略「还没到 `GENERATION_AT`」和「今日已跑过」。
+开关关闭 → `409`；已有其它 job 在跑 → `409`。
+
+```json
+{"job_id": "1a2b3c4d5e", "status": {...同上...}}
+```
+
+`force=false` 且未到点时 `400`。
+
+**边界**：`kind=generation` 的 job 不写 `generation_state.json` 以外的任何状态；
+同一天内 `force` 跑多次也只有 `generation_last_day` 被覆盖成当天，不累积计数。
 
 ### GET `/publish/merge/batches` — 批次列表
 

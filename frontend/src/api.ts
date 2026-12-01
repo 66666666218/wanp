@@ -28,6 +28,7 @@ import type {
   MpProxiesResponse,
   MergeBatch,
   MergeStatus,
+  GenerationStatus,
   MpReport,
   NurturePayload,
   NurtureResponse,
@@ -38,6 +39,8 @@ import type {
   Quota,
   RenewSchedulerStatus,
   SourceHealth,
+  SwitchesResult,
+  SwitchesStatus,
   RewritePayload,
   Stats,
   TasksResponse,
@@ -574,6 +577,35 @@ export const api = {
     request<{ job_id: string; account_id: number; dry_run: boolean }>(
       "/publish/merge/run",
       { method: "POST", body: JSON.stringify(body) },
+    ),
+
+  // ---------------------------------------------------------------- 自动流水线开关
+  /** 各开关 + 调度线程真实状态 */
+  getSwitches: () => request<SwitchesStatus>("/switches"),
+
+  /** 切换开关（写 .env 持久化 + 热生效 + 起停线程）。
+   *  打开总闸/群发必须 confirm=true —— 到点会真的发出去。 */
+  setSwitches: (body: {
+    wx_freepublish?: boolean;
+    publish_mass?: boolean;
+    merge?: boolean;
+    nurture_publish?: boolean;
+    generation?: boolean;
+    confirm?: boolean;
+  }) =>
+    request<SwitchesResult>("/switches", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
+  /** 每日出稿调度器状态 */
+  generationStatus: () => request<GenerationStatus>("/generation/status"),
+
+  /** 立即跑一轮出稿（异步）；force=true 忽略到点与今日已跑 */
+  runGeneration: (force = false) =>
+    request<{ job_id: string; status: GenerationStatus }>(
+      `/generation/run?force=${force ? "true" : "false"}`,
+      { method: "POST" },
     ),
 
   /** 下载备份（带 Bearer，不能直接用 <a href>） */

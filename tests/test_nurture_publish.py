@@ -143,6 +143,27 @@ def test_only_tagged_accounts(np_db, monkeypatch):
     assert {r["account_id"] for r in db.list_schedules()} == {1}
 
 
+def test_status_lists_untagged_accounts(np_db, monkeypatch):
+    """启用了但没打「全自动发表」的号必须在状态里点出来（养号单发会跳过它们）。"""
+    from server import nurture_publish_scheduler as nps
+
+    _seed_account(1, tags="全自动发表")
+    _seed_account(2, tags="需扫码")
+    _seed_account(3, tags="", enabled=False)   # 停用的号不算
+
+    st = nps.scheduler.status()
+    assert [a["id"] for a in st["untagged_accounts"]] == [2]
+    assert st["untagged_accounts"][0]["tags"] == "需扫码"
+
+
+def test_status_untagged_empty_when_tag_filter_off(np_db, monkeypatch):
+    from server import nurture_publish_scheduler as nps
+
+    monkeypatch.setattr(settings, "publish_auto_tag", "")
+    _seed_account(1, tags="")
+    assert nps.scheduler.status()["untagged_accounts"] == []
+
+
 def test_blocked_does_not_retry_or_click(np_db, monkeypatch):
     from server import nurture_publish_scheduler as nps
     from server import publish_scheduler as ps

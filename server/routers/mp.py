@@ -645,7 +645,7 @@ def mp_health() -> dict:
                           if (x.get("last") or {}).get("ok") == 0),
         },
         "browser": _browser_health(),
-        "safety": "只建草稿，永不群发/发布",
+        "safety": "默认只建草稿；自动发表需 WX_ALLOW_FREEPUBLISH=1（设置页「自动流水线」）",
     }
 
 

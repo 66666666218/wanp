@@ -12,6 +12,7 @@ import Nurture from "./pages/Nurture";
 import Tasks from "./pages/Tasks";
 import Publish from "./pages/Publish";
 import Settings from "./pages/Settings";
+import Automation from "./pages/Automation";
 import MpAccounts from "./pages/MpAccounts";
 import MpIdentity from "./pages/MpIdentity";
 import MpProxy from "./pages/MpProxy";
@@ -40,6 +41,7 @@ export default function App() {
                 <Route path="/candidates" element={<Candidates />} />
                 <Route path="/tasks" element={<Tasks />} />
                 <Route path="/publish" element={<Publish />} />
+                <Route path="/automation" element={<Automation />} />
                 <Route path="/nurture" element={<Nurture />} />
                 <Route path="/team" element={<Team />} />
                 <Route path="/license" element={<CloudLicense />} />

@@ -854,6 +854,59 @@ export interface PublishStatus {
   note: string;
 }
 
+/* ------------------------------------------------------------ 自动开关 */
+export interface SwitchesStatus {
+  switches: {
+    wx_freepublish: boolean;
+    publish_mass: boolean;
+    merge: boolean;
+    nurture_publish: boolean;
+    generation: boolean;
+  };
+  threads: {
+    generation: boolean;
+    publish: boolean;
+    merge: boolean;
+    nurture_publish: boolean;
+  };
+  auto_tag: string;
+  dangerous: string[];
+  note: string;
+}
+
+export interface SwitchesResult extends SwitchesStatus {
+  ok: boolean;
+  changed: string[];
+  started: Record<string, boolean>;
+  stopped: Record<string, boolean>;
+  restart_required: boolean;
+}
+
+/** 每日出稿调度器（GET /generation/status）。 */
+export interface GenerationStatus {
+  enabled: boolean;
+  generation_at: string;
+  push: boolean;
+  limit: number;
+  variants: number;
+  all_accounts: boolean;
+  last_day: string;
+  thread_alive: boolean;
+  running: boolean;
+  started_at: number;
+  last_run: number;
+  last_finished: number;
+  last_error: string;
+  last_result: {
+    day?: string;
+    targets?: number;
+    tasks?: number;
+    push?: boolean;
+    results?: { account_id: number; tasks: number; ok: boolean; error?: string }[];
+  };
+  note: string;
+}
+
 /* ------------------------------------------------------------ 每日合并 */
 export interface MergeBatch {
   id: number;
@@ -883,8 +936,15 @@ export interface MergeStats {
   items: number;
 }
 
+export interface UntaggedAccount {
+  id: number;
+  name: string;
+  tags: string;
+}
+
 export interface MergeStatus {
   enabled: boolean;
+  untagged_accounts: UntaggedAccount[];
   auto_merge: boolean;
   allow_freepublish: boolean;
   allow_mass: boolean;

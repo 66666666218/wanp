@@ -278,6 +278,29 @@ form: appmsgid=<id>
 - 崩溃遗留的 `running` 一律落 `unknown`（`recover_stale`），**绝不重排**；旧租约不能再标记提交或覆盖结果。
 - 只有未点击且可重试的失败才按 `300s × 已尝试次数` 退避重试；逐篇校验拦截不重试。
 
+### 进程内每日出稿与自动开关（2026-12-01）
+
+安装版没有 CLI、也没有 Windows 计划任务，原先「出稿」只在
+`python main.py cron --once --all-accounts --push` 里发生 —— 客户端必须人工点
+「按方案出稿」，否则下游的合并/发表/养号全部无稿可发。补了两块：
+
+- `server/generation_scheduler.py`：进程内线程，到 `GENERATION_AT`（默认 06:00）
+  每天跑一轮，参数取 `AUTO_LIMIT`/`AUTO_VARIANTS`/`AUTO_PUSH`，账号按
+  `rotation_targets(True, 0)`（全部启用号轮转）。与 CLI cron 用同一把
+  `pipeline.scheduler.acquire_lock()`，抢不到就让路且**不记当日完成**，等 CLI 跑完
+  后再由线程补跑。当天幂等落在库旁 `data/generation_state.json`（不建表、不动
+  `user_version`，与 `mp_stats._read_state()` 同一做法）。
+- `server/routers/switches.py`：`GET/POST /api/switches`，把
+  `WX_ALLOW_FREEPUBLISH` / `PUBLISH_ALLOW_MASS` / `PUBLISH_AUTO_MERGE` /
+  `NURTURE_PUBLISH_ENABLED` / `GENERATION_AUTO` 五项写进 `GZH_HOME/.env`
+  （`core.envfile.upsert_env`），同步 `settings.*` 热生效并起停对应调度线程 ——
+  **改完不需要重启**。打开总闸/群发要 `confirm=true`；群发开关不能脱离总闸单独开。
+- 自动标签引导：`merge_scheduler.status()` 与 `nurture_publish_scheduler.status()`
+  新增 `untagged_accounts`（启用但没打 `PUBLISH_AUTO_TAG` 的号），前端
+  「定时发表 / 每日合并」卡片据此提示并可一键
+  `POST /mp/accounts/bulk {add_tags: "全自动发表"}`。新号扫码接入后标签默认为空，
+  不补标就会**静默**被合并器/养号器跳过（日志只有一句「跳过 N 个非…标签的号」）。
+
 ### 只读探针
 
 ```bash

@@ -227,6 +227,9 @@ function startServer() {
     // 安装版默认开启进程内自动续期；开发模式保持关闭，避免动开发库
     GZH_AUTO_RENEW: process.env.GZH_AUTO_RENEW || (isDev ? "0" : "1"),
     GZH_RENEW_INTERVAL_MIN: process.env.GZH_RENEW_INTERVAL_MIN || "60",
+    // 安装版默认开启进程内每日出稿（06:00 按方案洗稿并投草稿），这样客户端
+    // 不装 Windows 计划任务、不依赖 CLI 也能闭环；开发模式显式关掉，避免动仓库库。
+    GENERATION_AUTO: process.env.GENERATION_AUTO || (isDev ? "0" : "1"),
     // 安装版强制云端卡密 + 走云端 LLM 代理；开发默认关闭，方便本机调试
     LICENSE_ENFORCE: process.env.LICENSE_ENFORCE || (isDev ? "0" : "1"),
     // 出稿引擎: 发行版一律云端代理(收费统一, 用户不持上游 Key)，不再读 .env
@@ -621,7 +624,7 @@ function rebuildTrayMenu() {
       click: () => { quitting = true; app.quit(); },
     },
   ]);
-  tray.setToolTip("公众号二创工作台 · 只投草稿，永不群发");
+  tray.setToolTip("公众号二创工作台 · 默认只投草稿");
   tray.setContextMenu(menu);
 }
 

@@ -684,6 +684,28 @@ def test_send_due_is_future(merge_db, monkeypatch):
     assert mp_merge.send_due_of_today() > time.time()
 
 
+def test_status_lists_untagged_accounts(merge_db, monkeypatch):
+    """自动合并静默跳过没打标的号 —— 状态里必须把清单给前端，否则用户无感。"""
+    from publishers import mp_store
+    from server import merge_scheduler
+
+    monkeypatch.setattr(settings, "publish_auto_tag", "全自动发表")
+    mp_store.save(MPAccount(id=1, name="号A", bizuin="b1", tags="全自动发表"))
+    mp_store.save(MPAccount(id=2, name="号B", bizuin="b2", tags=""))
+    mp_store.save(MPAccount(id=3, name="号C", bizuin="b3", tags="需扫码"))
+    mp_store.save(MPAccount(id=4, name="号D", bizuin="b4", tags="", enabled=False))
+
+    st = merge_scheduler.scheduler.status()
+    assert [a["id"] for a in st["untagged_accounts"]] == [2, 3]
+
+
+def test_status_untagged_empty_when_tag_filter_off(merge_db, monkeypatch):
+    from server import merge_scheduler
+
+    monkeypatch.setattr(settings, "publish_auto_tag", "")
+    assert merge_scheduler.scheduler.status()["untagged_accounts"] == []
+
+
 # ---------------------------------------------------------------- 5. 库层
 def test_migration_v3_keeps_unverified_batches_unbound(merge_db):
     path = Path(settings.db_path)

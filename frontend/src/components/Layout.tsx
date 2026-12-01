@@ -16,6 +16,7 @@ const NAV = [
   { to: "/candidates", label: "选稿洗稿", icon: "pick", title: "从 redian 挑选题" },
   { to: "/tasks", label: "成稿管理", icon: "tasks", title: "成稿 / 投草稿箱" },
   { to: "/publish", label: "定时发表", icon: "decide", title: "到点自动发表 / 群发（默认关闭）" },
+  { to: "/automation", label: "自动流水线", icon: "onboard", title: "出稿 → 合并 → 发表 → 养号 一键开关" },
   { to: "/nurture", label: "养号稿", icon: "nurture", title: "原创养号稿（不带任何链接）" },
   { to: "/onboarding", label: "首次引导", icon: "onboard", title: "从代理到 permit=1" },
   { to: "/team", label: "团队与授权", icon: "team", title: "授权、成员与审计" },
@@ -91,7 +92,7 @@ export default function Layout({ children }: { children: ReactNode }) {
         <div className="sidebar-foot">
           默认<b>只投草稿</b>
           <br />
-          自动发文需在 .env 显式开启
+          自动发表到「自动流水线」开
         </div>
       </aside>
 
