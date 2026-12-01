@@ -1410,11 +1410,16 @@ def _insert_schedule(c: sqlite3.Connection, *, account_id: int, appmsgid: str,
                      due_at: float, task_id: int = 0, article_id: int = 0,
                      html_path: str = "", title: str = "", mode: str = "publish",
                      confirm_mass: bool = False, notify: bool = False,
-                     source_task_ids: str = "", created_by: str = "") -> int:
+                     source_task_ids: str = "", created_by: str = "",
+                     allow_second_mass: bool = False) -> int:
     mode = mode or "publish"
     # 每个号每天只能群发一次（本机实测，以账号实际权限为准）；
     # 同号同本地日已有群发时直接拒绝，避免到点才发现。
-    if mode == "mass" and _mass_on_day(c, int(account_id or 0), float(due_at)):
+    # ★ 唯一的例外是显式补发（`create_resend_schedule`）：原任务结果未知且
+    #   今天确实没发出去，才允许同号同日再建一条。自动合并和普通建任务
+    #   永远走默认值，不会被放宽。
+    if (mode == "mass" and not allow_second_mass
+            and _mass_on_day(c, int(account_id or 0), float(due_at))):
         raise sqlite3.IntegrityError("同号当天已有群发任务")
     now = time.time()
     cur = c.execute(
@@ -1690,6 +1695,66 @@ def claim_original(task_id: int, *, article_id: int = 0, account_id: int = 0,
              merge_date or "", "", time.time()),
         )
         return int(cur.rowcount or 0) == 1
+
+
+def _mass_sent_on_day(c: sqlite3.Connection, account_id: int, ts: float) -> bool:
+    """该号在 ts 所在本地日是否已经有**真的发出去**的群发。"""
+    day = time.strftime("%Y-%m-%d", time.localtime(float(ts)))
+    start = time.mktime(time.strptime(day, "%Y-%m-%d"))
+    return c.execute(
+        "SELECT 1 FROM publish_schedules WHERE account_id=? AND mode='mass' "
+        "AND status='sent' AND due_at>=? AND due_at<? LIMIT 1",
+        (int(account_id or 0), start, start + 86400),
+    ).fetchone() is not None
+
+
+def create_resend_schedule(*, account_id: int, appmsgid: str, due_at: float,
+                           previous_schedule_id: int) -> int:
+    """给「结果未知且已核实今天没发出去」的群发补一条同稿新任务。
+
+    ★ 这是同号同日第二条群发的**唯一**入口。三个条件缺一不可：
+      1. 上一条是同号同稿、状态 `unknown`、已点过提交（否则应走普通重试）；
+      2. 该号今天没有任何 `sent` 的群发（真发出去过就绝不能再发）；
+      3. 该稿仍唯一绑定在一个 `scheduled` 合并批次上，篇数与来源任务一致。
+    成功后把批次的 `schedule_id` 指向新任务 —— 发表时的逐篇审计因此继续
+    按新排程核对合并稿来源，旧任务的 unknown 记录原样保留作为账本。
+
+    任一条件不满足返回 0（不建任何行）。
+    """
+    with session() as c:
+        c.execute("BEGIN IMMEDIATE")
+        prev = get_schedule(previous_schedule_id, conn=c)
+        if (prev is None or int(prev["account_id"] or 0) != int(account_id)
+                or prev["appmsgid"] != str(appmsgid)
+                or prev["mode"] != "mass" or prev["status"] != "unknown"
+                or not float(prev["clicked_at"] or 0)):
+            return 0
+        if _mass_sent_on_day(c, int(account_id), float(due_at)):
+            return 0
+        batches = merge_batches_for_draft(int(account_id), str(appmsgid), conn=c)
+        if len(batches) != 1:
+            return 0
+        batch = batches[0]
+        if (batch["status"] != "scheduled"
+                or int(batch["schedule_id"] or 0) != int(prev["id"])
+                or str(batch["source_task_ids"] or "") != str(prev["source_task_ids"] or "")
+                or not batch["item_binding"]):
+            return 0
+        sid = _insert_schedule(
+            c, account_id=int(account_id), appmsgid=str(appmsgid), due_at=float(due_at),
+            task_id=int(prev["task_id"] or 0), article_id=int(prev["article_id"] or 0),
+            html_path=str(prev["html_path"] or ""), title=str(prev["title"] or ""),
+            mode="mass", confirm_mass=bool(prev["confirm_mass"]),
+            notify=bool(prev["notify"]), source_task_ids=str(prev["source_task_ids"] or ""),
+            created_by="merge_scheduler", allow_second_mass=True,
+        )
+        now = time.time()
+        c.execute(
+            "UPDATE merge_batches SET schedule_id=?, updated_at=? "
+            "WHERE id=? AND schedule_id=? AND status='scheduled'",
+            (int(sid), now, int(batch["id"]), int(prev["id"])),
+        )
+        return int(sid)
 
 
 def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: str,

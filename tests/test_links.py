@@ -603,6 +603,101 @@ def test_publish_canonical_body_keeps_real_differences(left: str, right: str):
     assert canonical_body(left) != canonical_body(right)
 
 
+def test_publish_canonical_body_ignores_style_type_marker_blocks():
+    """2026-12-01 实测 7 号 100000238（wx.version 97475096）：模型末尾的
+    `<p><mp-style-type data-value="0"></mp-style-type></p>` 在编辑器里整段消失，
+    剥掉标记后只剩空壳 `<p>`，两侧必须比较相等。"""
+    model = ('<section><p>正文</p></section>'
+             '<p style="text-align:center"><mp-style-type data-value="0"></mp-style-type></p>')
+    rendered = '<section><p>正文</p></section>'
+    assert canonical_body(model) == canonical_body(rendered)
+    LinkAudit([]).body(model)
+
+
+@pytest.mark.parametrize("content", [
+    # 标记带非数字值：不是已知样式枚举，不能当渲染标记放行
+    '<p><mp-style-type data-value="x"></mp-style-type></p>',
+    # 标记带额外属性：不是已知形态
+    '<p><mp-style-type data-value="0" data-url="https://other.example.test/"></mp-style-type></p>',
+])
+def test_publish_style_type_marker_shape_still_fails_closed(content: str):
+    """只放行「纯数字 data-value、无其它属性」的标记形态；其它一律不放。"""
+    with pytest.raises(LinkError):
+        LinkAudit([]).body(content)
+    # 形态不对的标记也不能被当渲染标记剥掉：必须留下可比较的差异。
+    assert canonical_body(content).count("mp-style-type") >= 1
+
+
+@pytest.mark.parametrize(("content", "must_keep"), [
+    # 标记里藏了文字
+    ('<p><mp-style-type data-value="0">x</mp-style-type></p>', "x"),
+    # 标记和真图混在同一个块：不能整块当空壳丢掉
+    (f'<p><mp-style-type data-value="0"></mp-style-type><img data-src="{_IMG}" alt="图"></p>', _IMG),
+    # 块里有可见文字：剥完标记后不是空块
+    ('<p><mp-style-type data-value="0"></mp-style-type>正文</p>', "正文"),
+])
+def test_publish_style_type_marker_never_hides_block_content(content: str, must_keep: str):
+    """只剥「独占空块」的样式标记；块里还有内容时内容必须仍在，不能被一起吞掉。"""
+    LinkAudit([]).body(content)  # 无外链，审查通过即可
+    bare = canonical_body('<p><mp-style-type data-value="0"></mp-style-type></p>')
+    assert canonical_body(content).replace("mp-style-type", "") != bare
+    assert must_keep in canonical_body(content)
+
+
+def test_publish_style_type_marker_block_with_link_is_audited():
+    """样式标记所在块里的外链照旧审查：白名单外的链接必须拦下。"""
+    with pytest.raises(LinkError, match="跳转地址"):
+        LinkAudit([]).body('<p><mp-style-type data-value="0"></mp-style-type>'
+                           '<a href="https://other.example.test/x">x</a></p>')
+
+
+def test_publish_style_type_marker_only_with_numeric_value():
+    """`data-value` 只认 0–9999 的纯数字，值不参与外链审查（它只是样式枚举）。"""
+    for value in ("0", "1", "42", "9999"):
+        LinkAudit([]).body(f'<p><mp-style-type data-value="{value}"></mp-style-type></p>')
+    for value in ("", "-1", "1.5", " 1", "0x1", "true"):
+        with pytest.raises(LinkError):
+            LinkAudit([]).body(f'<p><mp-style-type data-value="{value}"></mp-style-type></p>')
+
+
+def test_publish_canonical_body_ignores_leaf_text_and_image_spans():
+    """2026-12-01 实测 7 号 100000238（wx.version 97475096）：模型侧文字包在
+    `<span leaf="">…</span>` 里，图片装在同一个壳里；编辑区侧是裸文字/裸图。"""
+    assert canonical_body('<p><span leaf="">甲</span><span leaf="">乙</span></p>') == \
+        canonical_body("<p>甲乙</p>")
+    assert canonical_body("<p>前<span leaf=\"\">中</span>后</p>") == \
+        canonical_body("<p>前中后</p>")
+    assert canonical_body(f'<p><span leaf=""><img data-src="{_IMG}" alt="图"></span></p>') == \
+        canonical_body(f'<p><img data-src="{_IMG}" alt="图"></p>')
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    # leaf 有非空值：不是已知渲染标记，原样保留
+    ('<p><span leaf="1">甲</span></p>', "<p>甲</p>"),
+    # 文字 span 里混了图片：不是纯文字壳，不能摊平
+    (f'<p><span leaf="">甲<img data-src="{_IMG}" alt="图"></span></p>',
+     f'<p>甲<img data-src="{_IMG}" alt="图"></p>'),
+    # 无 leaf 的纯文字 span：编辑器不会摊平，不能在此吞掉
+    ('<p><span>甲</span></p>', "<p>甲</p>"),
+])
+def test_publish_canonical_body_keeps_unconfirmed_leaf_spans(left: str, right: str):
+    assert canonical_body(left) != canonical_body(right)
+
+
+def test_publish_canonical_body_keeps_styled_empty_p_blocks():
+    """未知属性的空块（带 class/id/data-*）不能被当纯样式空段吞掉。"""
+    for attrs in ('class="x"', 'id="y"', 'data-foo="1"', 'style="color:red" dir="rtl"'):
+        assert canonical_body(f'<p {attrs}></p>') != canonical_body("<div></div>")
+
+
+
+def test_publish_leaf_span_attribute_still_audited():
+    """leaf 只认空值；其它值仍按未核实编辑属性拦截。"""
+    LinkAudit([]).body('<p><span leaf="">甲</span></p>')
+    with pytest.raises(LinkError):
+        LinkAudit([]).body('<p><span leaf="1">甲</span></p>')
+
+
 def test_publish_audits_rendered_editor_content():
     """渲染标记不影响审查：我方链接放行，别人的链接仍拦截。"""
     owned = "https://pan.baidu.com/s/DemoAbC?pwd=abcd"

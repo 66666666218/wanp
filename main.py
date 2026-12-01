@@ -958,6 +958,33 @@ def cmd_publish(a: argparse.Namespace) -> int:
             print("  (没有到点的任务)")
         return 0 if res.get("ok") else 1
 
+    if getattr(a, "resend", 0):
+        if not getattr(settings, "wx_allow_freepublish", False):
+            print("  ✗ 自动发表未开启（WX_ALLOW_FREEPUBLISH=0），不能补发。")
+            return 1
+        if not getattr(settings, "publish_allow_mass", False):
+            print("  ✗ 群发未开启（PUBLISH_ALLOW_MASS=0），不能补发。")
+            return 1
+        prev = db.get_schedule(int(a.resend))
+        if prev is None:
+            print(f"  ✗ 任务 {a.resend} 不存在")
+            return 1
+        try:
+            sid = db.create_resend_schedule(
+                account_id=int(prev["account_id"]), appmsgid=str(prev["appmsgid"]),
+                due_at=time.time() + 60, previous_schedule_id=int(a.resend))
+        except Exception as e:  # noqa: BLE001 - 不暴露库内或请求细节
+            print(f"  ✗ 补发登记失败: {type(e).__name__}")
+            return 1
+        if not sid:
+            print(f"  ✗ 任务 {a.resend} 不满足补发条件：必须是同号已点过提交的 "
+                  "unknown 群发、今天没有真正发出的群发、且草稿仍唯一绑定在 "
+                  "scheduled 合并批次上。")
+            return 1
+        print(f"  ✓ 已补建任务 #{sid}（补 {a.resend}），立即执行请: "
+              f"python main.py publish --now {sid}")
+        return 0
+
     if a.now:
         try:
             res = publish_scheduler.run_now(int(a.now))
@@ -1034,7 +1061,7 @@ def cmd_publish(a: argparse.Namespace) -> int:
         return 0
 
     print("用法: main.py publish [--list|--status|--run|--add ...|--now ID|--cancel ID"
-          "|--merge [--dry-run]|--merge-status]")
+          "|--resend ID|--merge [--dry-run]|--merge-status]")
     return 1
 
 
@@ -4282,6 +4309,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--confirm-mass", dest="confirm_mass", action="store_true",
                    help="群发必须显式加这个")
     p.add_argument("--now", type=int, default=0, help="立即执行任务 ID")
+    p.add_argument("--resend", type=int, default=0,
+                   help="补发：给已点过提交但结果未知的群发任务再建一条同稿任务")
     p.add_argument("--cancel", type=int, default=0, help="取消任务 ID")
     p.add_argument("--limit", type=int, default=5, help="--run 时一轮最多几条")
     p.add_argument("--notify", action="store_true",

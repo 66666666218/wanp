@@ -206,6 +206,16 @@ form: appmsgid=<id>
   显示成 `&nbsp;`（2026-12-01 实测 6 号 `100000685`：
   `王者荣耀周年回忆入口&nbsp;附链接【自取】` vs 模型里的普通空格）。比对时把 NBSP 与
   空白归一化，归一化后仍逐字相等才放行；模型标题和建稿用的标题保持原样。
+- **构建号 97475096 的新渲染标记（2026-12-01 实测 7 号 `100000238`）**：
+  ①模型正文把每段文字包进 `<span leaf="">文字</span>`、图片也会用
+  `<span leaf=""><img/></span>` 壳；编辑区侧是裸文字/裸图（`_READ_JS` 读取时只剥掉空
+  `leaf` 属性再摊平纯文字 span）。`_strip_pm_markers()` 做同样的事，并把图片壳的
+  白名单从「无属性」放宽到「除空 `leaf` 外无其它属性」。`leaf` 只认空值，其它值拦。
+  ②模型末尾有一个只含 `<mp-style-type data-value="0"></mp-style-type>` 的空段
+  `<p style="text-align:center">`，编辑器渲染时整段消失。`mp-style-type` 纳入被动标签，
+  `data-value` 只认 1–4 位纯数字；纯样式空段（`<p>` 且只有 `style` 属性、无文字无子节点）
+  在比较侧整块丢弃。带其它属性、非数字值或含内容的块仍会留下差异并被拦下。
+  只读预检：7/9/10/11/12/13/15 号七篇目标稿全部通过 `read_draft_snapshot`。
 - **已知空壳跳转字段放行**：真实编辑器把未使用的字段填成 `more_read_info={"article_list":[]}`、
   `rumor_refutation={"extra_rumor":[]}`、`advert_info={"back_transition":""}` 等；只要求整个结构
   递归为空，出现任何非空内容（尤其地址）仍拦截；未知跳转字段名由前端正则单独拦。
@@ -368,6 +378,19 @@ python tools/probe_merge.py --account 1 --limit 2 --go      # 真建一条 2 篇
 （本机实测；平台规则以账号实际权限为准）。
 `PUBLISH_MERGE_MODE=mass` 时，自动合并排 `mass` + `confirm_mass=1`；建排程时拒绝
 同号同本地日的第二条群发，合并前也会先查当天是否已有群发任务。
+
+**补发口径**（用户指令 2026-12-01：「补发」卡在确认页的群发）：
+`unknown` 的群发**永不自动重试**（`clicked_at>0`）。只有显式 `python main.py publish --resend <旧任务ID>`
+走 `db.create_resend_schedule()` 这条唯一入口，且必须同时满足：
+① 旧任务是同号同稿、`mode='mass'`、`status='unknown'` 且已点过提交；
+② 该号当天**没有任何** `status='sent'` 的群发（真发出去过就绝不再发）；
+③ 该稿仍唯一绑定在一个 `scheduled` 合并批次上，`item_binding` 非空、
+`source_task_ids` 与旧任务一致、批次 `schedule_id` 正指向旧任务。
+通过后建一条新 `pending` 任务（沿用旧任务的标题/来源/`confirm_mass`），
+并把批次 `schedule_id` 改指新任务（旧 `unknown` 行原样保留作为账本）。
+不足三条一律返回 0，不建任何行；自动合并、网页与普通 CLI 建任务都**不会**
+放宽同号同日群发限制。补发前要先核实平台侧当天确实没有发出该稿
+（只读 `get_article_list` 按本地日窗口）；补发后到后台核对发表记录。
 
 ## 错误码
 | 码 | 含义 | 处理 |

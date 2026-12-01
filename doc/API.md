@@ -930,8 +930,15 @@ reset 冻结的 fixed 卡不参与顺延，2026-11-02 防刷周期防线不受�
 
 错误：总开关关 → 409；mass 但 `PUBLISH_ALLOW_MASS=0` → 409；草稿不在箱 → 404；
 同一草稿已有一条在途 → 409（部分唯一索引 `ux_publish_active`）。
+同号同一本地日已有 `mass` 任务 → 409（群发频率限制）。
 
 建任务时检查草稿在箱并记录首篇标题。发表时才从支持的微信编辑器读取实际全稿，不能用建任务时的首篇或 `html_path` 代替。
+
+**补发（2026-12-01）**：本接口**不能**创建同号同日第二条群发。补发只走 CLI
+`python main.py publish --resend <旧任务ID>`（`db.create_resend_schedule`），条件是旧任务为
+同号同稿 `mass` + `unknown` + 已点过提交、该号当天没有任何 `sent` 群发、草稿仍唯一绑定在
+`scheduled` 合并批次上且批次正指向该旧任务。成功时新建一条 `pending` 任务并把批次 `schedule_id`
+改指它，旧 `unknown` 行原样保留。详见 `doc/mp后台接口备忘.md` 的「补发口径」。
 
 ### POST `/publish/schedules/{id}/cancel` — 取消
 

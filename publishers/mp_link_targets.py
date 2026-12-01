@@ -48,6 +48,7 @@ _BLOCK_TAGS = frozenset("""
 _PW_SEPARATORS = _BLOCK_TAGS | {"img"}
 _PASSIVE_TAGS = _BLOCK_TAGS | frozenset("""
     a abbr b br cite code del em i img ins mark s small span strong sub sup u wbr
+    mp-style-type
 """.split())
 _COMMON_ATTRS = frozenset({"id", "class", "style", "lang", "dir", "title", "aria-label", "align"})
 _IMAGE_ATTRS = frozenset("""
@@ -63,6 +64,12 @@ _TAG_ATTRS = {
     "li": frozenset({"value"}),
     "td": frozenset({"colspan", "rowspan"}),
     "th": frozenset({"colspan", "rowspan", "scope"}),
+    # 2026-12-01 实测（`wx.version` 97475096）：新版编辑器的「样式类型」标记，
+    # 只在 `data-value` 里放一个数字枚举（实测为 `0`）。它不是跳转组件；值必须
+    # 是纯数字，出现其它属性或非数字值仍按未核实组件拦截。
+    "mp-style-type": frozenset({"data-value"}),
+    # `leaf=""` 同样是编辑器渲染标记（模型侧有、编辑区侧已剥掉），只认空值。
+    "span": frozenset({"leaf"}),
 }
 _COMPONENT_CLASS = re.compile(r"weapp|mini[-_]?program|appmsg[-_]?link|link[-_]?card", re.I)
 _ACTIVE_STYLE = re.compile(r"\\|@|\b(?:url|expression|attr)\s*\(|behavior\s*:", re.I)
@@ -100,6 +107,33 @@ def _is_pm_marker(node: etree._Element) -> bool:
     if node.tag == "br":
         return bool(cls) and set(cls) <= _PM_MARK_BR_CLASSES and set(node.attrib) <= {"class"}
     return False
+
+
+def _is_style_marker(node: etree._Element) -> bool:
+    """新版编辑器的 `<mp-style-type data-value="数字">` 纯样式标记，不含任何内容。"""
+    return (isinstance(node.tag, str) and node.tag == "mp-style-type" and not len(node)
+            and not (node.text or "").strip()
+            and set(node.attrib) <= {"data-value"}
+            and re.fullmatch(r"[0-9]{1,4}", node.get("data-value") or "") is not None)
+
+
+def _unwrap_style_marker(node: etree._Element) -> None:
+    """剥掉样式标记：宿主块**文本为空且无其它子节点**时连宿主块一起丢。
+
+    2026-12-01 实测（7 号 `100000238`，`wx.version` 97475096）：模型末尾是一个
+    `<p style="text-align:center"><mp-style-type data-value="0"></mp-style-type></p>`，
+    编辑器渲染时整段消失。只丢「剥完确实什么都没剩」的纯样式块；块里还有文字、
+    图片、链接或其它元素时只剥标记，剩下的内容照旧参与比较。
+    """
+    parent = node.getparent()
+    if parent is None:
+        return
+    if (not (parent.text or "").strip() and len(parent) == 1
+            and isinstance(parent.tag, str) and parent.tag in _BLOCK_TAGS
+            and not (node.tail or "").strip()):
+        _drop_placeholder(parent)
+        return
+    _drop_placeholder(node)
 
 
 class LinkError(ValueError):
@@ -237,15 +271,19 @@ def _body_root(content: str, attr_check: Callable[[str, str, str], None] | None 
 
 
 def _drop_placeholder(node: etree._Element) -> None:
-    """把纯占位节点从父节点移除，保留它的 tail 文本。"""
+    """把纯占位节点从父节点移除，保留它的 tail 文本。
+
+    2026-12-01 实测（7 号 `100000238`，`wx.version` 97475096）：模型侧用
+    `<span leaf="">文字</span>` 包住每段文字，编辑区侧是裸文字。剥壳必须像
+    `drop_tree()` 一样把内部文字按原位置重新接回父节点（文字在中间时接在
+    `parent.text`、在子节点之后时接在前一个子节点的 `tail`），否则比对会错位。
+    """
     parent = node.getparent()
     if parent is None:
         return
     idx = parent.index(node)
     tail = node.tail or ""
     parent.remove(node)
-    if not tail:
-        return
     if idx > 0:
         prev = parent[idx - 1]
         prev.tail = (prev.tail or "") + tail
@@ -264,13 +302,48 @@ def _strip_pm_markers(root: etree._Element) -> None:
     for node in list(root.iter()):
         if isinstance(node.tag, str) and node.tag in {"img", "br"} and _is_pm_marker(node):
             _drop_placeholder(node)
+        elif _is_style_marker(node):
+            # 只剥纯数字的样式标记；带其它属性或非数字值原样保留，仍会被比较拦下。
+            _unwrap_style_marker(node)
+    # 2026-12-01 实测（7 号 `100000238`，`wx.version` 97475096；`_READ_JS` 已在读取
+    # 时对编辑区剥掉 `leaf=""`）：模型末尾有一个只含
+    # `<mp-style-type data-value="0">` 的空段 `<p>`，编辑器渲染时把整段丢掉。
+    # 上一步剥掉标记后，只剩一个「无文字、无子节点」的空块。编辑器丢的是整个块，
+    # 所以这里丢「`<p>` + 只有 `style` 属性 + 无文字、无子节点、无其它属性」的
+    # 纯样式空段；带 class/id/data-* 或含属性不认识的空块仍会留下差异。
+    for node in list(root.iter()):
+        if (isinstance(node.tag, str) and node.tag == "p" and not len(node)
+                and not (node.text or "").strip() and set(node.attrib) == {"style"}):
+            _drop_placeholder(node)
     for node in list(root.iter()):
         if isinstance(node.tag, str) and node.tag == "span":
+            # 2026-12-01 实测（7 号 `100000238`，`wx.version` 97475096）：模型侧
+            # 用 `<span leaf="">文字</span>` 包住每段文字，编辑区侧是裸文字
+            # （`_READ_JS` 只剥掉 `leaf` 属性再摊平纯文字 span，见其上注释）。
+            # 这里做同样的事：只认「带空 `leaf` 属性、没有其它属性、没有子元素」
+            # 的纯文字 span（无 `leaf` 的 span 编辑器不会摊平，不能在此吞掉），把
+            # 文字按原位置接回父节点。span 里混了图片、链接或其它元素时原样保留，
+            # 仍会被比较拦下。
+            if (not len(node) and node.get("leaf") == ""
+                    and not (set(node.attrib) - {"leaf"})):
+                parent = node.getparent()
+                if parent is not None:
+                    idx = parent.index(node)
+                    text = (node.text or "") + (node.tail or "")
+                    parent.remove(node)
+                    if idx > 0:
+                        prev = parent[idx - 1]
+                        prev.tail = (prev.tail or "") + text
+                    else:
+                        parent.text = (parent.text or "") + text
+                    continue
             kids = list(node)
-            # 2026-12-01 实测（16 号 `100000136`）：连续两张图会被塞进**同一个**
-            # 无属性 span（`<span><img/><img/></span>`），模型侧是两张并列 img。
-            # 只剥「子节点全是 img、文字与各 img 的 tail 全为空白、无其它属性」
-            # 的壳；span 里混了文字、锚链接或其它元素时原样保留，仍会被比较拦下。
+            # 2026-12-01 实测（16 号 `100000136`，7 号 `100000238`）：连续两张图会被
+            # 塞进**同一个**无属性 span（`<span><img/><img/></span>`），模型侧是两张
+            # 并列 img。7 号还实测到 `<span leaf=""><img/></span>`：图片装在纯文字
+            # 标记壳里。只剥「子节点全是 img、文字与各 img 的 tail 全为空白、除空
+            # `leaf` 外无其它属性」的壳；span 里混了文字、锚链接或其它元素时原样
+            # 保留，仍会被比较拦下。
             if (kids and all(isinstance(k.tag, str) and k.tag == "img" for k in kids)
                     and not (node.text or "").strip()
                     and not any((k.tail or "").strip() for k in kids)
@@ -387,6 +460,12 @@ class LinkAudit:
             except ValueError:
                 pass
             raise LinkError("有未核实的图片资源属性")
+        elif key == "data-value" and tag == "mp-style-type":
+            if re.fullmatch(r"[0-9]{1,4}", value) is None:
+                raise LinkError("有未核实的样式类型标记")
+            return
+        elif key == "leaf" and tag == "span" and value != "":
+            raise LinkError("有未核实的编辑属性")
         elif key == "contenteditable" and value != "false":
             raise LinkError("有未核实的编辑属性")
 

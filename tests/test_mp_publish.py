@@ -266,6 +266,111 @@ def test_same_draft_only_one_active(pub_db):
     assert db.create_schedule(account_id=2, appmsgid="100", due_at=time.time() + 60)
 
 
+def _merge_batch_with_binding(account_id: int, sid: int, *, status: str = "scheduled") -> None:
+    """登记一条与排程一致的合并批次（补发条件需要 item_binding 非空）。"""
+    with db.session() as c:
+        c.execute(
+            "INSERT INTO merge_batches (account_id, merge_date, item_count, "
+            "source_task_ids, source_appmsgids, merged_appmsgid, item_binding, "
+            "schedule_id, status, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0,0)",
+            (account_id, "2026-12-01", 2, "1,2", "101,102", "100",
+             '{"version":1}', sid, status))
+
+
+def test_mass_same_day_still_rejected_for_normal_creation(pub_db):
+    """没有补发入口，同号同日第二条群发依旧被拒（原有保护不回归）。"""
+    first = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                               mode="mass", confirm_mass=True)
+    second = db.create_schedule(account_id=1, appmsgid="200", due_at=time.time() + 60,
+                                mode="mass", confirm_mass=True)
+    assert first and second == 0
+    # publish 模式不受群发频率限制
+    assert db.create_schedule(account_id=1, appmsgid="200", due_at=time.time() + 60)
+
+
+def test_resend_requires_uncertain_clicked_mass(pub_db):
+    """未点过提交、非 mass、非 unknown 的任务都不能补发。"""
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                             mode="mass", confirm_mass=True)
+    _merge_batch_with_binding(1, sid)
+    assert db.create_resend_schedule(account_id=1, appmsgid="100",
+                                     due_at=time.time() + 60,
+                                     previous_schedule_id=sid) == 0
+    # 已点提交但状态不是 unknown（例如 sent）也不能补发
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='sent', clicked_at=? WHERE id=?",
+                  (time.time(), sid))
+    assert db.create_resend_schedule(account_id=1, appmsgid="100",
+                                     due_at=time.time() + 60,
+                                     previous_schedule_id=sid) == 0
+
+
+def test_resend_blocked_when_account_has_real_sent_mass_today(pub_db):
+    """今天真发出去过群发，就绝不再补发。"""
+    sent = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                              mode="mass", confirm_mass=True)
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='sent', sent_at=? WHERE id=?",
+                  (time.time(), sent))
+    prev = db.create_schedule(account_id=1, appmsgid="200", due_at=time.time(),
+                              mode="mass", confirm_mass=True)
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='unknown', clicked_at=? WHERE id=?",
+                  (time.time(), prev))
+    _merge_batch_with_binding(1, prev)
+    assert db.create_resend_schedule(account_id=1, appmsgid="200",
+                                     due_at=time.time() + 60,
+                                     previous_schedule_id=prev) == 0
+
+
+def test_resend_requires_unique_scheduled_batch(pub_db):
+    """没有批次、批次状态不是 scheduled、或批次没绑定该排程都不能补发。"""
+    prev = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                              mode="mass", confirm_mass=True)
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='unknown', clicked_at=? WHERE id=?",
+                  (time.time(), prev))
+    # 完全没有批次
+    assert db.create_resend_schedule(account_id=1, appmsgid="100",
+                                     due_at=time.time() + 60,
+                                     previous_schedule_id=prev) == 0
+    _merge_batch_with_binding(1, prev)
+    with db.session() as c:
+        c.execute("UPDATE merge_batches SET status='sent' WHERE account_id=1")
+    assert db.create_resend_schedule(account_id=1, appmsgid="100",
+                                     due_at=time.time() + 60,
+                                     previous_schedule_id=prev) == 0
+
+
+def test_resend_relinks_batch_and_keeps_old_row(pub_db):
+    """满足全部条件才建新任务；批次改指新排程，旧 unknown 行原样保留。"""
+    prev = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                              mode="mass", confirm_mass=True,
+                              source_task_ids="1,2", task_id=1)
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='unknown', clicked_at=? WHERE id=?",
+                  (time.time(), prev))
+    _merge_batch_with_binding(1, prev)
+    sid = db.create_resend_schedule(account_id=1, appmsgid="100",
+                                    due_at=time.time() + 60,
+                                    previous_schedule_id=prev)
+    assert sid and sid != prev
+    row = db.get_schedule(sid)
+    assert (row["mode"], row["status"], row["confirm_mass"], row["clicked_at"]) == (
+        "mass", "pending", 1, 0.0)
+    assert row["source_task_ids"] == "1,2" and row["title"] == ""
+    old = db.get_schedule(prev)
+    assert old["status"] == "unknown" and float(old["clicked_at"]) > 0
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert int(batch["schedule_id"]) == sid and batch["status"] == "scheduled"
+    # 再补一次就被 ux_publish_active 拦住（新任务仍在途）
+    # 再补一次：批次此刻已改指新排程，与旧排程不再一致，同样被拒
+    assert db.create_resend_schedule(account_id=1, appmsgid="100",
+                                     due_at=time.time() + 120,
+                                     previous_schedule_id=prev) == 0
+
+
 def test_claim_due_is_exclusive(pub_db):
     db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1)
     first = db.claim_due(limit=5)
