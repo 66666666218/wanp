@@ -140,7 +140,7 @@ window.wx.cgiData = {
 | 动作 | 选择器 | 特性 |
 |---|---|---|
 | 发表（进推荐流、不推粉丝、不占额度） | `#js_publish_freely` | 响应留在原页 |
-| 群发（推全部粉丝；频率以账号实际权限为准，本机实测每号每天一次） | `#js_send` | 通过后**整页跳转** `/cgi-bin/masssendpage?t=mass/send&type=10&appmsgid=` |
+| 群发（推全部粉丝；频率以账号实际权限为准，本机实测每号每天一次） | `#js_send button.mass_send` | 点后弹「发表」确认窗（群发通知/定时发表）→「未开启群发通知…继续发表」复核窗 → `POST /cgi-bin/masssend?t=ajax-response&is_release_publish_page=1` **真正提交**；成功后平台才出现「发表成功」/跳群发页 |
 
 `#js_send` 比保存多三道：头像昵称完整性校验（`showProfileCompleteDialog`）→ 法务自检 →
 首次 `setprotocolsign`。任一弹窗出现都不要硬点，记文案后中止。
@@ -256,7 +256,9 @@ form: appmsgid=<id>
 | 已点击，取得发表成功证据 | `sent` | 否 |
 | 已点击，明确错误码 | publish → `failed`；mass → `unknown` | 否 |
 | 已点击，发表后跳到 `appmsgpublish` | `sent` | 否 |
-| 已点击，**群发**跳到 `masssendpage` | `unknown`（最终提交在另一页完成，这边看不见） | **否，转人工** |
+| 已点击，**群发**跳到 `masssendpage` | 不再因跳转直接判 `unknown`：继续在结果窗口内等提交响应（见下条） | — |
+| 已点击，群发拿到 `POST /cgi-bin/masssend?t=ajax-response&is_release_publish_page=1` 的 `ret=0`（带 `msgid`） | `sent` | 否 |
+| 已点击，群发等不到上述提交响应 | `unknown` | **否，转人工** |
 | 已点击，超时 / 断网 / 崩溃 / 看不懂的弹窗 | `unknown` | **否，转人工 + 告警** |
 
 ### 幂等（比准时重要得多）

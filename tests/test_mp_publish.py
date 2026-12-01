@@ -214,6 +214,23 @@ def test_ret_of_parses_shapes():
     assert mp_publish._ret_of("<html>不是 json</html>") is None
 
 
+def test_mass_send_evidence_is_only_the_real_submit_endpoint():
+    """2026-12-01 号10 实测：只有 POST masssend?is_release_publish_page=1 算提交证据。
+
+    预检（for_check）、检查类（check_*/get_*）、结果查询页都不算 —— 它们
+    的 ret=0 曾分别被误判成 sent（号2/号7 教训）。
+    """
+    ok = mp_publish._is_submit_evidence
+    mass = "https://mp.weixin.qq.com/cgi-bin/masssend?t=ajax-response&is_release_publish_page=1"
+    assert ok(mass)
+    assert not ok(mass + "&for_check=1")                       # 预检
+    assert not ok(mp_publish.MP + "/cgi-bin/masssend?action=check_music&is_release_publish_page=1")
+    assert not ok(mp_publish.MP + "/cgi-bin/masssendpage?f=json&preview_appmsgid=1")
+    assert ok(mp_publish.MP + "/cgi-bin/appmsgpublish?sub=submit")   # publish 真提交
+    assert ok(mp_publish.MP + "/cgi-bin/freepublish/submit")
+    assert not ok(mp_publish.MP + "/cgi-bin/masssendpage?t=mass/send&type=10")
+
+
 def test_url_redirect_verdict():
     """跳转 ≠ 已发：群发整页跳到 masssendpage，最终提交结果看不见。"""
     mass_url = "https://mp.weixin.qq.com/cgi-bin/masssendpage?t=mass/send&type=10&appmsgid=100"
@@ -638,9 +655,20 @@ class _FakeEditor:
         self.read_error: SnapshotError | None = None
         self.scan = False
         self.url = ""
+        # 2026-12-01 实测：点发表后「路线指南」引导先盖住确认窗。
+        # guides_after_click=N 表示点提交后还会连续冒出 N 道引导，每关一次递减。
+        self.guides = 0
+        self.confirm_after_guides = False
+        # 确认链（2026-12-01 号10 实测）：点主按钮后要等数秒才渲染。
+        self.confirm_dialogs = 0        # 还剩几道确认窗要点
+        self.confirm_buttons = ()       # 每道窗的白名单按钮文案
+        self.confirm_visible_after = 0  # 前 N 次探测返回"还没出现"
+        self._probes = 0
+        self.responses: list = []       # 最后一道窗点下去后回放的提交响应
+        self._handlers: dict = {}
 
     def on(self, event: str, handler) -> None:
-        pass
+        self._handlers[event] = handler
 
     def load(self, *args) -> tuple[EditorSnapshot, Callable[[], None]]:
         self.events.append("load")
@@ -673,14 +701,36 @@ class _FakeEditor:
 
     def evaluate(self, script: str, *args) -> dict:
         if script == mp_publish._GUIDE_CLOSE_JS:
+            if "click" in self.events and self.guides > 0:
+                self.guides -= 1
+                self.events.append("guide")
+                return {"closed": True, "text": "路线指南"}
             return {"closed": False}
         assert "click" in self.events
         if script == mp_publish._DECLINE_JS:
             return {"clicked": False}
         if script == mp_publish._CLICK_CONFIRM_JS:
+            if self.guides and self.confirm_after_guides:
+                return {"found": True, "clicked": False, "reason": "no-confirm",
+                        "text": "路线指南", "dialogs": ["路线指南"]}
+            self._probes += 1
+            if self._probes <= self.confirm_visible_after:
+                return {"found": False}
+            if self.confirm_dialogs > 0:
+                i = len(self.confirm_buttons) - self.confirm_dialogs
+                self.confirm_dialogs -= 1
+                if self.confirm_dialogs == 0 and self.responses:
+                    # 最后一道窗点下去 = 真提交，把响应回放给抓包回调
+                    for resp in self.responses:
+                        self.events.append("submit")
+                        self._handlers["response"](resp)
+                return {"found": True, "clicked": True, "text": "发表",
+                        "button": self.confirm_buttons[i], "dialogs": ["发表"]}
             return {"found": False}
         if script == mp_publish._SCAN_JS:
             return {"need_scan": self.scan}
+        if script.startswith("() => (document.body"):
+            return ""
         pytest.fail("不应执行其它页面操作")
 
     def wait_for_timeout(self, ms: int) -> None:
@@ -781,6 +831,63 @@ def test_live_read_failure_is_blocked(acct, editor):
     result = mp_publish.publish(acct, "100")
     _expect_blocked(result, editor, "无法确认完整篇数")
     assert result.step == "编辑器快照"
+
+
+def test_click_confirmation_closes_guide_that_appears_after_click(acct, editor):
+    """2026-12-01 实测：点「发表」后「路线指南」引导盖住确认窗。
+
+    以前 `_close_guides()` 只在点击前关一次，引导是点完才渲染的，确认循环
+    每轮都只看到引导（no-confirm），180s 后落 unknown —— 7 个号的群发全卡死。
+    每轮先关引导、再找确认窗后才应正常点掉确认。
+    """
+    _source_task(1, "1:100", SHARE_A)
+    editor.guides = 1
+    editor.confirm_after_guides = True
+    result = mp_publish.publish(acct, "100", task_id=1, screenshots=False)
+    assert result.ok and result.clicked and result.verdict == "sent"
+    assert "guide" in editor.events
+
+
+def test_click_confirmation_does_not_close_publish_dialog_as_guide(acct, editor):
+    """确认窗本身含「发表」二字，绝不能被引导关闭逻辑误关。"""
+    src = mp_publish._GUIDE_CLOSE_JS
+    assert "群发|发表通知" in src      # 黑名单仍在脚本里
+    assert "console" not in src
+
+
+def test_mass_confirms_chain_and_waits_for_slow_dialog(acct, editor, monkeypatch):
+    """2026-12-01 号10 实测链路：确认窗数秒后才渲染 →「继续发表」→ 真提交 sent。
+
+    旧实现：确认循环总共只等 ~3.5s（3 轮 ×1.5s），且认为点完「发表」就结束；
+    实测第二道「继续发表」窗点下去才 POST masssend?is_release_publish_page=1。
+    """
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    _source_task(1, "1:100", SHARE_A)
+    editor.confirm_dialogs = 2
+    editor.confirm_buttons = ("发表", "继续发表")
+    editor.confirm_visible_after = 5       # 模拟数轮探测都看不到窗
+    editor.responses = [SimpleNamespace(
+        status=200,
+        url=mp_publish.MP + "/cgi-bin/masssend?t=ajax-response&is_release_publish_page=1",
+        text=lambda: '{"base_resp":{"ret":0},"msgid":1}')]
+    result = mp_publish.publish(acct, "100", "mass", task_id=1,
+                                confirm_mass=True, screenshots=False,
+                                timeout=20)
+    assert result.ok and result.verdict == "sent", (result.verdict, result.error)
+    assert "submit" in editor.events
+
+
+def test_mass_without_submit_response_stays_unknown(acct, editor, monkeypatch):
+    """确认链走完却拿不到提交响应 —— 仍落 unknown, 绝不臆造 sent。"""
+    monkeypatch.setattr(settings, "publish_allow_mass", True)
+    _source_task(1, "1:100", SHARE_A)
+    editor.confirm_dialogs = 2
+    editor.confirm_buttons = ("发表", "继续发表")
+    editor.confirm_visible_after = 5
+    result = mp_publish.publish(acct, "100", "mass", task_id=1,
+                                confirm_mass=True, screenshots=False, timeout=15)
+    assert result.verdict == "unknown" and not result.retryable
+    assert result.clicked
 
 
 def test_live_merge_authorizes_each_actual_piece_after_audit(acct, editor):

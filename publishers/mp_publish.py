@@ -74,6 +74,7 @@ _OK_TEXT = ("发表成功", "群发成功", "已发表", "发送成功", "已群
 _KNOWN_ERR_RETS = frozenset(mp_draft._RET_TEXT) - {0}
 
 #: 在可见弹窗里找一个白名单按钮并点它（最多点一次）。返回结构化结果。
+#: ★ 必须当"可以点一次"用 —— 确认链里的每一道窗调用一次，由调用方控制节奏。
 _CLICK_CONFIRM_JS = """
 ([confirmWords, blockWords]) => {
   const vis = (el) => {
@@ -85,29 +86,39 @@ _CLICK_CONFIRM_JS = """
   };
   const dlgSel = '.weui-desktop-dialog, .weui-desktop-dialog__wrp, .weui-dialog, ' +
                  '[role="dialog"], .dialog, .modal';
-  let target = null;
   const all = [];
+  const cands = [];
   for (const el of document.querySelectorAll(dlgSel)) {
     if (!vis(el)) continue;
     const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
     if (!txt) continue;
     all.push(txt.slice(0, 300));
-    if (!target) target = el;
+    // 2026-12-01 实测：`.weui-desktop-dialog__wrp` 是外层包裹, 里面才是真正的
+    // `.weui-desktop-dialog`（按钮在里层）。选外层会拿到整棵树的按钮集合,
+    // 而且同一道窗会被记两次 —— 优先内层带按钮的那一个。
+    let inner = false;
+    for (const child of el.querySelectorAll(dlgSel)) {
+      if (child !== el && vis(child)) { inner = true; break; }
+    }
+    if (inner) continue;
+    const btns = [...el.querySelectorAll(
+      'button, a.weui-desktop-btn, .weui-desktop-btn, input[type="button"]'
+    )].filter(vis);
+    const label = (b) => (b.innerText || b.value || '').trim();
+    const hit = btns.find((b) => confirmWords.includes(label(b)))
+             || btns.find((b) => confirmWords.some((w) => label(b).includes(w)));
+    cands.push({el, txt, btns, hit, labels: btns.map(label).slice(0, 10)});
   }
+  const target = cands.find((c) => c.hit) || cands[0];
   if (!target) return {found: false, dialogs: all};
-  const txt = (target.innerText || '').replace(/\\s+/g, ' ').trim();
+  const txt = target.txt;
   const blocked = blockWords.find((w) => txt.includes(w));
   if (blocked) {
     return {found: true, clicked: false, reason: 'blocked:' + blocked,
             text: txt.slice(0, 300), dialogs: all};
   }
-  const btns = [...target.querySelectorAll(
-    'button, a.weui-desktop-btn, .weui-desktop-btn, input[type="button"]'
-  )].filter(vis);
-  const label = (b) => (b.innerText || b.value || '').trim();
-  const labels = btns.map(label).slice(0, 10);
-  const hit = btns.find((b) => confirmWords.includes(label(b)))
-           || btns.find((b) => confirmWords.some((w) => label(b).includes(w)));
+  const labels = target.labels;
+  const hit = target.hit;
   if (!hit) {
     return {found: true, clicked: false, reason: 'no-confirm',
             text: txt.slice(0, 300), buttons: labels, dialogs: all};
@@ -369,6 +380,24 @@ def _is_check_like(url: str) -> bool:
     action = m.group(1)
     return action.startswith("check") or action.startswith("get") \
         or action in ("preview", "preview_appmsgid")
+
+
+def _is_submit_evidence(url: str) -> bool:
+    """**提交端点白名单**（2026-11-27 号7 真发表、2026-12-01 号10 群发两次实锤）：
+
+        publish: POST appmsgpublish / freepublish
+        mass:    POST masssend?t=ajax-response&is_release_publish_page=1 （无 for_check）
+                 响应 {"base_resp":{"ret":0},"msgid":…}
+
+    判 sent 只认这两条；其余任何接口的 ret=0 一概不作数
+    （check_*/masssendpage/update_history…都曾误判过，黑名单列不全）。
+    """
+    u = url or ""
+    if _is_for_check(u) or _is_check_like(u) or _is_result_query(u):
+        return False
+    if "appmsgpublish" in u or "freepublish" in u:
+        return True
+    return "masssend" in u and "is_release_publish_page=1" in u
 
 
 def _verdict_from_url(url: str, *, mode: str = MODE_PUBLISH) -> str | None:
@@ -682,27 +711,78 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     res.hint = (res.hint + "；" if res.hint else "") + (
                         "「群发通知」点了但状态未变成已勾选，本次可能未带通知")
 
-            # 确认窗链（2026-11-27 真机完整摸清）：
-            #   确认窗「发表」→「已开启群发通知…继续发表」→ **微信验证扫码窗**
-            #   → 扫码后才真正提交。前两道用白名单自动点；扫码窗必须人工。
-            # ★ 窗渲染慢（号2 实测 1800ms 时确认窗还没出现）：没找到不立即放弃，
-            #   重试等待，连续 2 次没有弹窗才收工。
-            missing = 0
-            for _round in range(6):
-                cf = pg.evaluate(_CLICK_CONFIRM_JS,
-                                 [list(CONFIRM_WORDS), list(BLOCK_WORDS)])
-                if not cf.get("found"):
-                    missing += 1
-                    if missing >= 2:
+            # 确认链（2026-11-27 / 2026-12-01 真机两次完整摸清）：
+            #   点主按钮 → 「发表」窗（群发通知/定时发表）→
+            #   「未开启群发通知…继续发表」窗 → POST masssend?is_release_publish_page=1
+            #   （真正提交）→ 成功即 `sent`。若平台风控会再插一道微信验证扫码窗。
+            #   白名单按钮逐道点；扫码窗必须人工。
+            # ★ 2026-12-01 实测：确认窗要 6–8 秒才渲染（号10 代理线路 8.2s），
+            #   旧循环总共才等 ~3.5 秒 → 7 个号的群发全部落 `unknown`。
+            # ★ 点发表后「路线指南」功能引导会先盖在确认窗上（`_close_guides()`
+            #   只在点击前关过）—— 每轮先给引导一次关闭机会再找确认窗。
+            #   `_GUIDE_CLOSE_JS` 的文案黑名单保证含「群发/发表通知」的确认窗
+            #   绝不会被误关，扫码窗也不在它的词表里。
+            _DEADLINE_CONFIRM = 20.0        # 单道窗最多等 20s（实测最慢 8.2s）
+            _t_confirm = time.time()
+            _clicked_once: list[str] = []
+            _miss = 0
+            _ctx_lost = 0
+            while time.time() - _t_confirm < _DEADLINE_CONFIRM:
+                try:
+                    gd = pg.evaluate(_GUIDE_CLOSE_JS)
+                except Exception:   # noqa: BLE001 - 引导可能已关闭
+                    gd = {}
+                if gd.get("closed"):
+                    res.dialogs.append("guide:" + str(gd.get("text") or "")[:120])
+                    pg.wait_for_timeout(600)
+                try:
+                    cf = pg.evaluate(_CLICK_CONFIRM_JS,
+                                     [list(CONFIRM_WORDS), list(BLOCK_WORDS)])
+                except Exception:   # noqa: BLE001
+                    # 新版编辑器点「发表」会先自动保存并整页刷新（URL 带
+                    # reprint_confirm=0&timestamp=…），刷新瞬间上下文被销毁。
+                    # 2026-12-01 实测：刷新后确认窗照样会弹 —— 不能在这里当成
+                    # 流程结束（否则又会落 unknown），等页面重新加载再继续。
+                    _ctx_lost += 1
+                    if _ctx_lost >= 3:
+                        res.dialogs.append("confirm:navigated")
                         break
-                    pg.wait_for_timeout(1500)
+                    pg.wait_for_timeout(1200)
                     continue
-                missing = 0
+                _ctx_lost = 0
                 res.dialogs.extend([d for d in (cf.get("dialogs") or [])
                                     if d not in res.dialogs])
+                if not cf.get("found"):
+                    _miss += 1
+                    if _clicked_once and _miss >= 2:
+                        break               # 确认链已走完, 等提交结果
+                    pg.wait_for_timeout(500)
+                    continue
+                _miss = 0
+
+                def _scan_blocked() -> PublishResult:
+                    res.verdict, res.step = "blocked", "扫码验证"
+                    res.error = ("发表需要管理员/运营者微信扫码验证（平台风控），"
+                                 "自动流程到此为止")
+                    qp = ""
+                    if screenshots:
+                        try:
+                            import os as _os
+
+                            _os.makedirs("logs", exist_ok=True)
+                            qp = f"logs/publish_scan_{int(time.time())}.png"
+                            pg.screenshot(path=qp)
+                        except Exception:   # noqa: BLE001
+                            qp = ""
+                    res.hint = ("完整自动发表当前不可行：最后一步必须人工扫码。"
+                                + (f"二维码截图: {qp}（几分钟内有效），"
+                                   "用管理员微信扫即可继续。" if qp else ""))
+                    res.retryable = False
+                    res.requests = caps
+                    return res
+
                 if not cf.get("clicked"):
                     txt = (cf.get("text") or "")
-                    # 先查扫码窗 —— 是它就明确 blocked（别报成"弹窗未确认"）
                     try:
                         scan_early = pg.evaluate(_SCAN_JS)
                     except Exception:   # noqa: BLE001
@@ -710,36 +790,26 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     if scan_early.get("need_scan"):
                         res.dialogs.append("scan:" + json.dumps(
                             scan_early, ensure_ascii=False)[:200])
-                        qr_path = ""
-                        if screenshots:
-                            try:
-                                import os as _os
-
-                                _os.makedirs("logs", exist_ok=True)
-                                qr_path = f"logs/publish_scan_{int(time.time())}.png"
-                                pg.screenshot(path=qr_path)
-                            except Exception:   # noqa: BLE001
-                                qr_path = ""
-                        res.verdict = "blocked"
-                        res.step = "扫码验证"
-                        res.error = ("发表需要管理员/运营者微信扫码验证（平台风控），"
-                                     "自动流程到此为止")
-                        res.hint = ("完整自动发表当前不可行：最后一步必须人工扫码。"
-                                    + (f"二维码截图: {qr_path}（几分钟内有效），"
-                                       "用管理员微信扫即可继续。" if qr_path else ""))
-                        res.retryable = False
-                        res.requests = caps
-                        return res
+                        return _scan_blocked()
                     if "正在发表" in txt or "发布中" in txt or "提交中" in txt:
                         # 提交进行中（号7/10 直连实测：直接进结果判定, 不需要扫码）
                         break
+                    if cf.get("dialogs") and not any(
+                            w in txt for w in ("发表", "群发", "发送")):
+                        pg.wait_for_timeout(500)   # 引导类弹窗，继续等确认窗
+                        continue
                     res.verdict = "failed"
                     res.step = "确认弹窗"
                     res.error = (f"弹窗未自动确认（{cf.get('reason')}）：{txt[:160]}")
                     res.retryable = False    # 已点过主按钮，不再自动重试
                     return res
+                # 同文案 + 同按钮只点一次；确认链下一道窗文案不同, 会继续被点。
+                _key = (cf.get("text") or "")[:60] + "|" + str(cf.get("button"))
+                if _key not in _clicked_once:
+                    _clicked_once.append(_key)
+                    res.dialogs.append("click:" + str(cf.get("button") or "")[:20])
                 res.step = "确认弹窗"
-                pg.wait_for_timeout(2200)
+                pg.wait_for_timeout(600)
 
             # 结果判定：网络响应优先，其次页面 URL / 成功文案。
             # 每轮先查扫码窗 —— 出现「微信验证」就不可能已发表（必须人工扫码）。
@@ -772,13 +842,11 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     res.requests = caps
                     return res
                 for c in caps:
-                    if c.get("kind") != "response" or _is_for_check(c["url"]):
+                    if c.get("kind") != "response":
                         continue
-                    # masssendpage 查询页 ret=0 ≠ 已发表（2026-11-27 误判教训）
-                    if _is_result_query(c.get("url", "")):
-                        continue
-                    # masssend?action=check_*/get_* 是检查类，ret=0 ≠ 已发表
-                    if _is_check_like(c.get("url", "")):
+                    # 提交证据白名单：只认真正的提交端点（黑名单列不全，
+                    # check_music/masssendpage/update_history 都误判过）
+                    if not _is_submit_evidence(c.get("url", "")):
                         continue
                     ret = _ret_of(c.get("body") or "")
                     if ret is None:
@@ -802,15 +870,19 @@ def _run_browser(acct: MPAccount, appmsgid: str, mode: str, *,
                     page_url = pg.url
                 except Exception:       # noqa: BLE001
                     page_url = ""
-                by_url = _verdict_from_url(page_url, mode=mode)
-                if by_url:
-                    res.verdict = by_url
-                    res.raw = page_url[:300]
-                    if by_url == "unknown":
-                        res.retryable = False
-                        res.error = ("已跳转到群发流水线，但最终提交结果不可见"
-                                     "（去公众号后台核对是否已群发）")
-                    break
+                # 群发页（masssendpage）**不是终局**：2026-12-01 号10 实测，
+                # 点「继续发表」后真提交发生在编辑器页（POST masssend?
+                # is_release_publish_page=1），成功后平台才跳到 masssendpage
+                # 「发表成功」。若它先跳了（或跳过去后提交还在飞），继续在
+                # 同一 deadline 内轮询提交响应 —— 不在这里提前落 unknown。
+                if mode != MODE_MASS:
+                    by_url = _verdict_from_url(page_url, mode=mode)
+                    if by_url:
+                        res.verdict = by_url
+                        res.raw = page_url[:300]
+                        break
+                else:
+                    res.raw = res.raw or page_url[:300]
                 try:
                     txt = pg.evaluate("() => (document.body ? document.body.innerText : '')")
                 except Exception:       # noqa: BLE001
