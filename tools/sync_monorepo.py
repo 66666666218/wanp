@@ -83,8 +83,24 @@ def main() -> int:
         if "already up to date" in out.lower() or "already up-to-date" in out.lower():
             print("子目录已是最新，无需同步。")
             return 0
-        sys.stderr.write(out)
-        return 1
+        # 两边都会往 CHANGELOG 顶部插记录 ⇒ 这一处固定冲突，取同步源（本项目）版本。
+        conflicts = _run(["git", "diff", "--name-only", "--diff-filter=U"], MIRROR).stdout.decode().split()
+        if conflicts and all(c == f"{PREFIX}/CHANGELOG" for c in conflicts):
+            print(f"CHANGELOG 冲突（{len(conflicts)} 处），取同步源版本继续合并")
+            _run(["git", "checkout", "--theirs", "--", f"{PREFIX}/CHANGELOG"], MIRROR)
+            _run(["git", "add", f"{PREFIX}/CHANGELOG"], MIRROR)
+            _run(["git", "commit", "-q", "--no-edit"], MIRROR)
+            # subtree 手工收尾时不会自动打 trailer，补上（下次运行的短路判断依赖它）
+            _run(["git", "commit", "--amend", "-q", "-m",
+                  f"chore: 同步 qqqindao {local_head[:10]}\n\n"
+                  f"git-subtree-dir: {PREFIX}\n"
+                  f"git-subtree-mainline: {before}\n"
+                  f"git-subtree-split: {local_head}"], MIRROR)
+        else:
+            sys.stderr.write(out)
+            if conflicts:
+                sys.stderr.write(f"未自动处理的冲突文件：{conflicts}\n")
+            return 1
 
     after = _run(["git", "rev-parse", "HEAD"], MIRROR).stdout.decode().strip()
     changed = _run(["git", "diff", "--stat", before, after], MIRROR).stdout.decode("utf-8", "replace")
