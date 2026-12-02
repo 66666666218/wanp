@@ -575,6 +575,60 @@ def test_merge_preserves_original_edited_after_readback(merge_db, acct, monkeypa
     assert r.errors == ["原草稿 1002 已变化或无法核实，已保留"]
 
 
+def test_merge_cleans_originals_when_schedule_already_sent(merge_db, acct, monkeypatch):
+    """2026-12-02 实测：清理原稿要逐篇回读，群发线程可能在清理途中就领取排程。
+    排程已发出时逐篇绑定仍一致 —— 删原稿只是清理，不能中止或把批次改判失败。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def posted_midway(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        # 第 1 次读是选稿阶段；清理原稿前的逐篇复核（第 2 次）排在排程建好之后，
+        # 在这里模拟群发线程已经把排程点掉。
+        if snap.appmsgid == "1001" and calls == 2:
+            (row,) = db.list_schedules()
+            owner = db.claim_schedule_now(row["id"])
+            assert owner is not None and db.record_schedule_click(owner)
+            assert db.finish_schedule(owner, verdict="sent", clicked=True)
+        return snap
+
+    _, deleted = _fake_draft(monkeypatch, change=posted_midway)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.ok and r.status == "merged" and deleted == ["1001", "1002"]
+    row = db.get_schedule(r.schedule_id)
+    assert row["status"] == "sent"
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    assert batch["status"] == "scheduled" and not batch["error"]
+
+
+def test_merge_aborts_cleanup_and_reports_when_binding_changed_after_send(
+    merge_db, acct, monkeypatch,
+):
+    """排程已发出但原稿归属变了：整批不删，但不能再改判已发出的任务。"""
+    from publishers import mp_merge
+
+    _add_task(task_id=1, account_id=1, appmsgid="1001")
+    _add_task(task_id=2, account_id=1, appmsgid="1002")
+
+    def rebind_after_send(snap: EditorSnapshot, calls: int) -> EditorSnapshot:
+        if snap.appmsgid == "1001" and calls == 2:
+            (row,) = db.list_schedules()
+            owner = db.claim_schedule_now(row["id"])
+            assert owner is not None and db.record_schedule_click(owner)
+            assert db.finish_schedule(owner, verdict="sent", clicked=True)
+            _add_task(task_id=3, account_id=1, appmsgid="1002")
+        return snap
+
+    _, deleted = _fake_draft(monkeypatch, change=rebind_after_send)
+    r = mp_merge.merge_today(acct, limit=8, due_at=time.time() + 3600)
+    assert r.status == "failed" and "已停止清理" in r.message and deleted == []
+    row = db.get_schedule(r.schedule_id)
+    assert row["status"] == "sent"
+    batch = db.get_merge_batch(acct.id, mp_merge.local_today())
+    assert batch["status"] == "scheduled" and "已发出" in batch["error"]
+
+
 def test_merge_preserves_all_originals_when_merged_draft_changes_before_cleanup(
     merge_db, acct, monkeypatch,
 ):

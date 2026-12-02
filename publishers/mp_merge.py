@@ -259,7 +259,9 @@ def _check_cleanup_binding(result: MergeResult, sources: list[DraftSource], bind
             sources=sources, item_binding=binding)
     except Exception:  # noqa: BLE001 - 读不到绑定就不删
         raise SnapshotError("无法核对合并排程和原稿归属") from None
-    if not ready:
+    # pending=排程还没被领取；posted=已点击/已发出。两种都允许删原稿：
+    # 已发出的稿删原稿只是清理，不能因为排程先一步被同步发表线程领取就中止。
+    if ready not in ("pending", "posted"):
         raise SnapshotError("原稿归属或合并排程已变化")
 
 

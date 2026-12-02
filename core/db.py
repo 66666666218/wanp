@@ -1800,17 +1800,30 @@ def create_bound_merge_schedule(*, account_id: int, merge_date: str, appmsgid: s
 
 
 def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
-                        sources: Sequence[DraftSource], item_binding: str) -> bool:
-    """清理原稿前复核整批；绑定已失效时只取消尚未领取且未标记的合并排程。"""
+                        sources: Sequence[DraftSource], item_binding: str) -> str:
+    """清理原稿前复核整批。返回 `pending`（排程还没被领取）、`posted`（已点击/
+    已发出/在途）或 `""`（不可清理，调用方必须整批中止）。
+
+    2026-12-02 实测（手动补跑 7/13/16 号）：`send_due_of_today()` 在发表时间已过
+    时只顺延 5 分钟，清理原稿要逐篇回读（每篇几十秒），群发线程常常在清理过程中
+    就领取了排程。旧条件要求 `status='pending'` 且 `clicked_at=0`，于是排程一被
+    领取就中止清理、把「排程已变化」写进告警 —— 但内容已经真发出去了，逐篇绑定
+    也完全一致，原稿留在草稿箱只是垃圾。改为：排程**尚未被领取**时按原来的方式
+    复核并在绑定失效时取消；排程**已点击或已发出**时只删原稿，不再取消、不改
+    排程状态。绑定对不上时照旧整批中止（没有任何删除）。
+    """
     if not sources or not item_binding:
-        return False
+        return ""
     with session() as c:
         c.execute("BEGIN IMMEDIATE")
         schedule = get_schedule(schedule_id, conn=c)
-        if (schedule is None or schedule["account_id"] != account_id
-                or schedule["appmsgid"] != appmsgid or schedule["created_by"] != "merge_scheduler"
-                or schedule["status"] != "pending" or schedule["clicked_at"]):
-            return False
+        if schedule is None or schedule["account_id"] != account_id \
+                or schedule["appmsgid"] != appmsgid or schedule["created_by"] != "merge_scheduler":
+            return ""
+        posted = (float(schedule["clicked_at"] or 0) > 0
+                  or str(schedule["status"]) in {"sent", "unknown", "running"})
+        if not posted and str(schedule["status"]) != "pending":
+            return ""
         batches = merge_batches_for_draft(account_id, appmsgid, conn=c)
         tasks = ",".join(str(src.task_id) for src in sources)
         drafts = ",".join(src.appmsgid for src in sources)
@@ -1820,7 +1833,16 @@ def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
                 and batches[0]["source_appmsgids"] == drafts
                 and batches[0]["source_task_ids"] == schedule["source_task_ids"] == tasks
                 and _draft_sources_match(c, account_id, sources)):
-            return True
+            return "posted" if posted else "pending"
+        if posted:
+            # 已经发出去了：删原稿只是清理，不能因此把已发出的任务改判失败。
+            reason = "合并稿已发出，但原稿归属已变化，停止清理"
+            now = time.time()
+            c.execute("UPDATE merge_batches SET error=?, updated_at=? "
+                      "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? "
+                      "AND status='scheduled'",
+                      (reason, now, account_id, appmsgid, schedule_id))
+            return ""
         reason = "合并原稿归属或排程绑定已变化，停止清理及自动发表"
         now = time.time()
         c.execute("UPDATE publish_schedules SET status='canceled', last_error=?, updated_at=? WHERE id=?",
@@ -1828,7 +1850,7 @@ def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
         c.execute("UPDATE merge_batches SET status='failed', error=?, updated_at=? "
                   "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? AND status='scheduled'",
                   (reason, now, account_id, appmsgid, schedule_id))
-        return False
+        return ""
 
 
 def list_merge_batches(*, date: str = "", status: str = "",
