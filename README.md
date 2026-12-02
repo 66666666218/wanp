@@ -1,4 +1,28 @@
-# gzhzdfw · 公众号选题二创流水线
+# wanp · 多项目整合仓库
+
+本仓库整合了同一条网盘/内容运营链路上的两个独立项目：
+
+| 子目录 | 项目 | 说明 |
+| --- | --- | --- |
+| `qqqindao/` | **QQ频道运营台**（qqdrive） | 腾讯频道网盘资源采集 → 转存 → 换链 → 发帖的 Agent + 本机 Web 运营台；含 Cython 加固的 PyInstaller 打包链路与在线授权（机器码 / 心跳 / 发帖令牌 / exe 完整性白名单）。Python 3.13。 |
+| 仓库根目录 | **gzhzdfw**（公众号选题二创流水线） | 公众号文章采集 → 洗稿二创 → 网盘换链 → 投放草稿箱；桌面端 Electron + 定时发表。 |
+
+## qqqindao · QQ频道运营台
+
+独立项目，文档与依赖都收在子目录里：
+
+```bash
+cd qqqindao
+python -m venv .venv && .venv/Scripts/pip install -e .    # Windows
+python -m qqdrive.webui                                   # 本机运营台
+python -m qqdrive.cli --daily                             # 每日采集/发帖一轮
+```
+
+- 打包：`qqqindao/tools/build_app.py`（需 `.venv-clean`，Python 3.13 + Cython + PyInstaller）
+- 文档入口：`qqqindao/README.md`、`qqqindao/doc/开发文档.md`、`qqqindao/doc/API.md`
+- 变更日志：`qqqindao/CHANGELOG`
+
+## gzhzdfw · 公众号选题二创流水线
 
 公众号文章采集 → 洗稿二创 → 网盘链接换成你自己的 → 投放**你的公众号草稿箱**
 （默认只建草稿；定时自动发表/群发需显式开启，见下文「定时发表」）。

@@ -35,3 +35,23 @@ logs/**/*.js
 logs/
 shots/
 .env.bak-*
+
+# --- qqqindao 子项目：本机运行数据/凭据（严禁入库）---
+qqqindao/.env
+qqqindao/.env.*
+\!qqqindao/.env.example
+qqqindao/data/
+qqqindao/config/accounts.json
+qqqindao/config/accounts.state.json
+qqqindao/config/qq_accounts.json
+qqqindao/config/qq_accounts.state.json
+qqqindao/logs/
+qqqindao/build/
+qqqindao/dist/
+qqqindao/*.spec
+qqqindao/.venv*/
+qqqindao/src/qqdrive/services/*.c
+qqqindao/src/qqdrive/services/*.cp313-*.pyd
+qqqindao/.workbuddy/*
+\!qqqindao/.workbuddy/memory/
+\!qqqindao/.workbuddy/memory/**
