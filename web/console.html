@@ -1,0 +1,3557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网盘资源矩阵系统 · 控制台</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#fff; --line:#e3e6ea; --txt:#1f2328; --dim:#6b7280;
+    --ok:#1a7f37; --warn:#b45309; --bad:#b42318; --accent:#2563eb; --accent-dim:#eff4ff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+       font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{background:var(--card);border-bottom:1px solid var(--line);padding:12px 20px;
+         display:flex;align-items:center;gap:12px;flex-wrap:wrap;position:sticky;top:0;z-index:5}
+  h1{font-size:16px;margin:0;font-weight:600}
+  .spacer{flex:1}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);display:inline-block}
+  .dot.ok{background:var(--ok)} .dot.bad{background:var(--bad)}
+  /* 版本徽标:值来自 /api/health,永远等于**正在跑的那个进程**,不是写死的 */
+  .ver{font:12px ui-monospace,Consolas,monospace;color:var(--dim);
+       border:1px solid var(--line);border-radius:99px;padding:1px 9px;
+       background:#fafbfc;white-space:nowrap;cursor:help}
+  /* 授权徽标三态:正常灰 / 将到期黄 / 已失效红。颜色是给"要不要现在处理"用的,
+     文字本身仍然写成日期,不能只靠颜色传达(色弱用户看不见) */
+  .ver.lic-warn{color:var(--warn);border-color:var(--warn);background:#fffbeb}
+  .ver.lic-bad{color:var(--bad);border-color:var(--bad);background:#fef3f2}
+  /* 与徽标同尺寸的小胶囊:它跟在授权徽标后面,尺寸不一致会让 header 看着像
+     两个不相关的控件拼在一起 */
+  .ver-btn{font-size:12px;padding:0 9px;border-radius:99px;line-height:1.7;
+           white-space:nowrap}
+  /* 续费模式横幅:用警告黄而不是错误红 —— 这里没有出错,只是"到期了"。
+     红色会让人以为系统坏了,反而去查故障而不是去续费。 */
+  .renew-bar{background:#fffbeb;border-bottom:1px solid #f0d9a8;color:var(--warn);
+             padding:9px 20px;font-size:13px;display:flex;gap:10px;
+             flex-wrap:wrap;align-items:baseline}
+  .renew-bar b{font-weight:600}
+  /* 购买弹窗:控制台没有框架,自己写一层 overlay。z-index 高于 sticky header(5) */
+  .overlay{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;
+           align-items:flex-start;justify-content:center;z-index:50;padding:60px 20px;
+           overflow:auto}
+  .overlay.on{display:flex}
+  .modal{background:var(--card);border-radius:12px;max-width:600px;width:100%;
+         padding:18px 20px;box-shadow:0 18px 50px rgba(0,0,0,.22)}
+  .modal h3{font-size:15px;margin:0 0 4px}
+  .plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+         gap:10px;margin:14px 0 10px}
+  .plan{border:1px solid var(--line);border-radius:10px;padding:12px;cursor:pointer;
+        text-align:center;transition:border-color .15s,background .15s}
+  .plan:hover{border-color:var(--accent);background:var(--accent-dim)}
+  .plan.sel{border-color:var(--accent);background:var(--accent-dim)}
+  .plan .p-name{font-weight:600}
+  .plan .p-money{font-size:20px;font-weight:700;margin:4px 0}
+  .plan .p-sub{font-size:12px;color:var(--dim)}
+  footer{max-width:1200px;margin:0 auto;padding:0 20px 32px;color:var(--dim);
+         font-size:12px;display:flex;gap:10px;flex-wrap:wrap}
+  input,select,button{font:inherit;padding:5px 9px;border:1px solid var(--line);
+       border-radius:6px;background:#fff;color:var(--txt)}
+  textarea{font:12px/1.5 ui-monospace,Consolas,monospace;width:100%;padding:8px;
+       border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--txt);
+       resize:vertical}
+  button.sm{padding:2px 8px;font-size:12px;white-space:nowrap}
+  td .row{gap:4px}
+  /* ★ 表格里的操作按钮/状态标签不许折行:列被挤窄时"立即发布"会变成
+     "立即发/布",标签"已取消"会变成"已取/消" —— 看着像渲染坏了 */
+  td button,th button{white-space:nowrap}
+  button{cursor:pointer;background:var(--accent);border-color:var(--accent);color:#fff}
+  button.ghost{background:#fff;color:var(--txt)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  main{padding:16px 20px 40px;max-width:1200px;margin:0 auto}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .card .k{color:var(--dim);font-size:12px}
+  .card .v{font-size:22px;font-weight:600;margin-top:2px}
+  .card .n{font-size:12px;color:var(--dim);margin-top:2px}
+  section{background:var(--card);border:1px solid var(--line);border-radius:10px;
+          padding:14px 16px;margin-bottom:16px}
+  section.plain{background:none;border:none;padding:0}
+  h2{font-size:14px;margin:0 0 10px;font-weight:600;display:flex;align-items:center;gap:8px}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:500;font-size:12px}
+  tr:last-child td{border-bottom:none}
+  .tag{display:inline-block;padding:1px 7px;border-radius:10px;font-size:12px;
+       white-space:nowrap;background:var(--accent-dim);color:var(--accent)}
+  .tag.ok{background:#e7f5ec;color:var(--ok)} .tag.warn{background:#fdf3e3;color:var(--warn)}
+  .tag.bad{background:#fdecea;color:var(--bad)}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  pre{background:#0f172a0d;border:1px solid var(--line);border-radius:8px;padding:10px;
+      overflow:auto;max-height:260px;margin:10px 0 0;font-size:12px;white-space:pre-wrap}
+  .hint{color:var(--dim);font-size:12px}
+  .empty{color:var(--dim);padding:8px 0}
+  /* 平台总览卡片(2026-10-21):一格一个平台,自己说清"能干什么/缺什么" */
+  .plat h3{margin:0 0 8px;font-size:14px;display:flex;align-items:center;gap:8px}
+  .plat .kv{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:1px 0}
+  .plat .kv b{color:var(--txt);font-weight:600}
+  .plat ul{margin:8px 0 0;padding-left:18px;font-size:12px}
+  .plat ul li{margin:2px 0}
+  .plat ul li.gap{color:var(--warn)}
+  .plat ul li.fine{color:var(--ok)}
+  .plat code{font-size:11px;word-break:break-all;background:var(--accent-dim);
+             padding:1px 4px;border-radius:4px;color:var(--accent)}
+  /* 操作结果面板(2026-10-22):以前这里是"把接口 JSON 原样贴出来" ——
+     点一下满屏花括号,用户以为坏了。现在是:指标格子 + 人话说明 +
+     折叠起来的原始返回(排查时才展开)。 */
+  .res .head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .res .head h3{margin:0;font-size:13px;font-weight:600}
+  .stats{display:flex;flex-wrap:wrap;gap:8px}
+  .stat{min-width:96px;background:#fafbfc;border:1px solid var(--line);
+        border-radius:8px;padding:6px 10px}
+  .stat .k{font-size:11px;color:var(--dim)}
+  .stat .v{font-size:19px;font-weight:600;line-height:1.3}
+  .stat .v.ok{color:var(--ok)} .stat .v.warn{color:var(--warn)} .stat .v.bad{color:var(--bad)}
+  .note{margin-top:8px;font-size:12px;color:var(--dim)}
+  .note.warn{color:var(--warn)} .note.bad{color:var(--bad)} .note.ok{color:var(--ok)}
+  details.raw{margin-top:10px}
+  details.raw summary{cursor:pointer;font-size:12px;color:var(--dim)}
+  details.raw pre{max-height:200px}
+  /* 养号/发帖风险提醒(2026-12-01):动态风险醒目,静态红线可折叠 */
+  .risk-live{border-left:3px solid var(--ok);background:#fafbfc;border-radius:6px;
+             padding:8px 12px;margin:0 0 8px}
+  .risk-live.warn{border-left-color:var(--warn);background:#fffbeb}
+  .risk-live.bad{border-left-color:var(--bad);background:#fef3f2}
+  .risk-live .rl-hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px}
+  .risk-live .rl-hd b{font-size:13px}
+  .risk-live .rl-msg{font-size:12px;color:var(--txt);line-height:1.5}
+  .risk-rules{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:8px}
+  .risk-rule{background:#fafbfc;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+  .risk-rule b{font-size:12px} .risk-rule p{margin:3px 0 0;font-size:12px;color:var(--dim);line-height:1.5}
+  .risk-rules details summary{cursor:pointer;font-size:12px;color:var(--dim);margin-bottom:8px}
+
+  /* ================= 顶部跳转条(2026-10-31)=================
+     页面已经很长了(总览→平台→账号→出口→网盘→任务),以前找一块只能滚。
+     这里给一排锚点,滚到哪节对应高亮。 */
+  /* ★ 2026-11-20:nav 从 16px 间距/9px 内边距收窄 —— header 累计元素已到
+     15 个(标题+版本+授权+购买+连接+12 个跳转+口令+刷新+立即刷新),
+     1440px 下原来会把「立即刷新」挤到第二行,看着像布局坏了。 */
+  .jump{display:flex;gap:1px;flex-wrap:wrap}
+  .jump a{font-size:12px;color:var(--dim);text-decoration:none;padding:3px 7px;
+          border-radius:6px}
+  .jump a:hover{background:var(--accent-dim);color:var(--accent)}
+  main section{scroll-margin-top:72px}
+
+  /* ================= 账号卡片(2026-10-31)=================
+     用户工单:"每个账号一个板块,都可以单独的进行设置操作"。
+     以前账号是一张大表,一行十个格子,操作只有"停用/解绑"两个按钮 ——
+     想改一个号的领域/人格/出口,得离开这一行去别处找。
+     现在:一个号一张卡片,卡片内自带「设置」抽屉,改什么都在这个号身上。 */
+  .acc-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+  /* 平台通路条(2026-11-19):每平台还能剩几个"能接活"的号。
+     `单点` = 这个号一挂,这个平台当天就归零 —— 比"账号总数"有用得多,
+     因为库里躺着一堆 banned 号,总数永远看着很健康。 */
+  .lanes{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 10px}
+  .lane{display:flex;gap:6px;align-items:center;padding:4px 9px;
+        border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px}
+  .lane.solo{border-color:#f0d9a8;background:#fffdf7}
+  .lane.gone{border-color:#f3c2bc;background:#fff8f7}
+  .chips{display:flex;gap:6px;flex-wrap:wrap}
+  .chip{padding:3px 10px;border-radius:999px;border:1px solid var(--line);
+        background:#fff;color:var(--dim);font-size:12px;cursor:pointer}
+  .chip em{font-style:normal;font-weight:600;margin-left:2px;opacity:.75}
+  .chip.on{background:var(--accent-dim);border-color:#c3d6ff;color:var(--accent);font-weight:600}
+  .acc-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(336px,1fr));
+            gap:14px;align-items:start}
+  .acc-grid > .empty{grid-column:1/-1}
+  .acc{background:var(--card);border:1px solid var(--line);border-radius:12px;
+       display:flex;flex-direction:column;overflow:hidden;border-left:3px solid var(--line)}
+  .acc:hover{box-shadow:0 2px 12px #0f172a14}
+  .acc.ok{border-left-color:var(--ok)} .acc.warn{border-left-color:var(--warn)}
+  .acc.alarm{border-left-color:var(--bad)}
+  .acc.off{background:#fbfbfc} .acc.off .acc-name{color:var(--dim)}
+  .acc-hd{display:flex;align-items:center;gap:8px;padding:10px 12px;
+          border-bottom:1px solid var(--line)}
+  .pbadge{font-size:11px;padding:1px 7px;border-radius:6px;font-weight:600;white-space:nowrap}
+  .pbadge.tieba{background:#eaf2ff;color:#1d4ed8}
+  .pbadge.zhihu{background:#e8f1ff;color:#0b63c5}
+  .pbadge.weibo{background:#fdecee;color:#c0202f}
+  .pbadge.pk-baidu{background:#eaf2ff;color:#1d4ed8}
+  .pbadge.pk-quark{background:#f0efff;color:#5b46d6}
+  .pbadge.pk-xunlei{background:#e9f7ff;color:#0b7ea8}
+  .acc-name{font-weight:600;font-size:14px;max-width:158px;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap}
+  .acc-id{font-size:11px;color:var(--dim)}
+  .acc-bd{padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+  .acc-meta{font-size:12px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap}
+  .acc-meta b{color:var(--txt);font-weight:600}
+  .acc-stats{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+  .acc-stats div{background:#fafbfc;border:1px solid var(--line);border-radius:8px;padding:5px 7px}
+  .acc-stats span{display:block;font-size:11px;color:var(--dim)}
+  .acc-stats b{font-size:15px;font-weight:600;line-height:1.3;display:block;
+               overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .acc-ip{font-size:12px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .acc-ip code{font-size:11px;background:var(--accent-dim);color:var(--accent);
+               padding:1px 5px;border-radius:4px;word-break:break-all}
+  .acc-quota{font-size:12.5px}
+  .acc-facts{font-size:11.5px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap}
+  .acc-acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center;
+            padding:0 12px 12px;margin-top:auto}
+  .acc-badge{font-size:11px;color:var(--dim)}
+  .acc-msg{font-size:12px;padding:0 12px}
+  .acc-msg:not(:empty){padding-bottom:10px}
+  .acc-msg .note{margin-top:0}
+  /* 开关(启用/停用) */
+  .sw{position:relative;display:inline-flex;align-items:center;cursor:pointer;flex:none}
+  .sw input{position:absolute;opacity:0;width:0;height:0}
+  .sw i{width:34px;height:18px;border-radius:99px;background:#d6dae0;display:block;
+        transition:background .15s;position:relative}
+  .sw i::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;
+               border-radius:50%;background:#fff;transition:transform .15s}
+  .sw input:checked + i{background:var(--ok)}
+  .sw input:checked + i::after{transform:translateX(16px)}
+  .sw input:focus-visible + i{outline:2px solid var(--accent);outline-offset:2px}
+  /* 卡片内设置抽屉 */
+  .acc-panel{border-top:1px dashed var(--line);padding:12px;background:#fcfcfd;
+             display:flex;flex-direction:column;gap:8px}
+  .acc-panel .sec{font-size:12px;font-weight:600;color:var(--txt);margin-top:4px}
+  .frm{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .fld{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--dim);
+       min-width:0}
+  .fld input,.fld select{width:100%;font-size:13px;color:var(--txt)}
+  .fld.wide{grid-column:1/-1}
+  .fld input:disabled{background:#f3f4f6;color:var(--dim)}
+  .tip{font-size:11.5px;color:var(--dim);line-height:1.5}
+  .acc-prof:not(:empty){background:#fff;border:1px solid var(--line);border-radius:8px;
+                        padding:8px 10px;font-size:12px}
+  .acc-prof .kv{display:flex;justify-content:space-between;gap:10px;padding:1px 0}
+  .acc-prof .kv span{color:var(--dim)}
+</style>
+</head>
+<body>
+<header>
+  <h1>网盘资源矩阵系统</h1>
+  <span class="ver" id="ver" title="加载中…">v…</span>
+  <!-- 授权徽标:值来自 /api/license。到期前 7 天变黄、已过期变红、点开是购买弹窗 -->
+  <span class="ver" id="lic" title="授权状态加载中…" style="cursor:pointer">授权 …</span>
+  <!-- 购买入口紧贴授权徽标:它属于"授权"这件事,不该混在右边的刷新按钮堆里
+       (放最右会因 header 一行放不下而换行,悬在内容上方像渲染坏了) -->
+  <button class="ghost ver-btn" id="buy" title="购买或续费授权">购买 / 续费</button>
+  <span><span class="dot" id="dot"></span> <span class="hint" id="conn">连接中…</span></span>
+  <nav class="jump">
+    <a href="#sec-overview">总览</a>
+    <a href="#sec-plats">平台</a>
+    <a href="#sec-accounts">账号</a>
+    <a href="#sec-proxies">出口</a>
+    <a href="#sec-pan">网盘</a>
+    <a href="#sec-jobs">作业</a>
+    <a href="#sec-tasks">任务</a>
+    <a href="#sec-materials">素材</a>
+    <a href="#sec-supply">供给</a>
+    <a href="#sec-decisions">决策</a>
+    <a href="#sec-panlib">库</a>
+    <a href="#sec-settings">风控</a>
+  </nav>
+  <span class="spacer"></span>
+  <label class="hint">口令 <input id="pwd" type="password" size="14" placeholder="未设则留空"></label>
+  <label class="hint">刷新
+    <select id="auto"><option value="0">关</option><option value="30">30s</option>
+      <option value="60">60s</option><option value="300">5min</option></select>
+  </label>
+  <button class="ghost" id="reload">立即刷新</button>
+</header>
+
+<!-- 续费模式横幅:只有 /api/health 回 mode=renewal 时才出现,平时不占位。
+     文案要写清"业务已停"而不是"授权异常"—— 前者说明该做什么,后者只会让人慌。 -->
+<div class="renew-bar" id="renew-bar" style="display:none">
+  <b>授权已失效,业务已停止</b>
+  <span>发布 / 采集 / 养号全部不运行。完成续费并激活后,重启服务即可恢复。</span>
+</div>
+
+<main>
+  <!-- 续费模式下唯一可见的一块:其他 section 会被 showRenewal 隐藏 -->
+  <section id="renew-only" class="plain" style="display:none">
+    <div class="card" style="padding:18px 20px">
+      <h2>当前只有「授权」和「购买」在运行</h2>
+      <p class="hint" id="renew-note" style="margin:0 0 12px"></p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button id="renew-buy">查看套餐 / 续费</button>
+        <button class="ghost" id="renew-reload">我已激活,重新检测</button>
+      </div>
+      <p class="hint" style="margin:12px 0 0">
+        激活成功后服务需要重启才能恢复发布能力(卡密只在启动时校验)。
+        如果刚续过费仍显示本页,先点「重新检测」;还不行就重启服务。
+      </p>
+    </div>
+  </section>
+
+  <section id="sec-overview" class="plain">
+    <div class="grid" id="cards" style="margin-bottom:0"></div>
+  </section>
+
+  <section id="sec-risknotice">
+    <h2>养号与发帖风险 <span class="hint" id="risknotice-hint">（现在的风险 + 不能碰的红线，一眼看清为什么限）</span></h2>
+    <div id="risknotice"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-plats">
+    <h2>平台总览 <span class="hint">（三个平台各自：已接什么 / 现成有什么 / 还缺什么）</span></h2>
+    <div class="grid" id="plats" style="grid-template-columns:repeat(auto-fill,minmax(240px,1fr))"></div>
+  </section>
+
+  <section id="sec-tracks">
+    <h2>赛道矩阵 <span class="hint" id="track-note">（每个号固定一个赛道：采集/素材/干货/养号搜索词全部跟着赛道走。自己建赛道 → 把号分派过去 → 采集就按该赛道的采集词找料；手动「采集一轮」也走同一套词）</span></h2>
+    <div id="tracks"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-quick">
+    <h2>快捷操作 <span class="hint">（点一下触发，结果就在下面这块）</span></h2>
+    <div class="row">
+      <select id="hv-platform" title="采哪个平台">
+        <option value="tieba">贴吧（匿名可采）</option>
+        <option value="zhihu">知乎</option>
+        <option value="weibo">微博</option>
+      </select>
+      <select id="hv-account" title="知乎/微博必须带登录态：用哪个号的凭据+指纹+出口采"></select>
+      <button data-act="harvest">采集一轮</button>
+      <button data-act="bridge">转存换链 ×5</button>
+      <button data-act="rewrite">生成物料</button>
+      <button data-act="warm">跑一轮养号</button>
+      <button data-act="plan">Agent 出计划</button>
+      <button data-act="schedule">排期落任务</button>
+      <button data-act="survival">巡检存活</button>
+      <button class="ghost" data-act="dashboard">只看总览</button>
+    </div>
+    <div id="out"><div class="empty">点上面的按钮跑一轮，这里会用人话说清发生了什么。</div></div>
+  </section>
+
+  <section id="sec-proxies">
+    <h2>出口 IP 池 <span class="hint" id="proxy-note">（一号一 IP：N 个号要 N 条独立出口，共用一条会连坐）</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <input id="px-url" size="40" placeholder="http://user:pass@主机:端口">
+      <select id="px-acc"><option value="">先入池（不绑定）</option></select>
+      <button id="px-add">添加 IP</button>
+    </div>
+    <details class="raw" style="margin-bottom:8px">
+      <summary>批量添加（一行一个地址）</summary>
+      <textarea id="px-batch" rows="4"
+        placeholder="http://user:pass@1.2.3.4:8080&#10;http://user:pass@5.6.7.8:8080&#10;# 井号开头是注释行"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="ghost" id="px-batch-go">批量添加</button>
+        <span class="hint">只收 http/https；socks5 需要 pysocks，当前环境没装，会逐行说明</span>
+      </div>
+    </details>
+    <div class="row" style="margin-bottom:8px">
+      <button class="ghost" id="px-auto">给裸号自动配 IP</button>
+      <span class="hint">启用但没绑 IP 的号，按编号顺序一条一条配上空闲出口；测不通的不配</span>
+    </div>
+    <div id="px-out" style="margin-bottom:8px"></div>
+    <div id="proxies"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-accounts">
+    <h2>账号矩阵 <span class="hint" id="acc-note"></span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <select id="ac-platform">
+        <option value="tieba">贴吧</option><option value="zhihu">知乎</option>
+        <option value="weibo">微博</option>
+      </select>
+      <input id="ac-label" size="12" placeholder="备注名（如 tb1）">
+      <input id="ac-domain" size="14" placeholder="领域（如 考研资料）">
+      <select id="ac-proxy"><option value="">不绑 IP（本机出口）</option></select>
+      <button id="ac-add">登记空号</button>
+      <button id="ac-capture" title="登记 + 扫码抓凭据 + 封印 UA/出口，一步到位">扫码登记（推荐）</button>
+    </div>
+    <details class="raw" style="margin-bottom:8px">
+      <summary>批量登记（一行一个：平台,备注[,领域[,IP]]）</summary>
+      <textarea id="ac-batch" rows="4"
+        placeholder="tieba,tb1,考研资料,http://user:pass@1.2.3.4:8080&#10;zhihu,zh1,影视资源"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="ghost" id="ac-batch-go">批量登记</button>
+        <span class="hint">平台只能是 tieba / zhihu / weibo；IP 可留空（先不绑，之后在出口池里绑）</span>
+      </div>
+    </details>
+    <div id="ac-out" style="margin-bottom:8px"></div>
+
+    <div id="lanes" class="lanes"><div class="empty">加载中…</div></div>
+    <div class="acc-tools">
+      <div class="chips" id="acc-plats">
+        <button class="chip on" data-plat="">全部 <em>0</em></button>
+        <button class="chip" data-plat="tieba">贴吧 <em>0</em></button>
+        <button class="chip" data-plat="zhihu">知乎 <em>0</em></button>
+        <button class="chip" data-plat="weibo">微博 <em>0</em></button>
+      </div>
+      <input id="acc-kw" size="16" placeholder="搜备注 / 领域 / 编号">
+      <span class="spacer"></span>
+      <button class="ghost sm" id="acc-open-all">全部展开设置</button>
+      <button class="ghost sm" id="acc-close-all">全部收起</button>
+    </div>
+    <div id="accounts" class="acc-grid"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-jobs">
+    <h2>作业心跳 <span class="hint">（停滞 = 该来没来）</span></h2>
+    <div id="jobs"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-alerts">
+    <h2>告警 <span class="hint">（只看未恢复的）</span></h2>
+    <div id="alerts"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-pan">
+    <h2>网盘账号池 <span class="hint" id="pan-note">（百度/夸克各可挂多个号：盘满了自动换下一个）</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <select id="pa-kind">
+        <option value="">自动识别</option>
+        <option value="baidu">百度网盘</option>
+        <option value="quark">夸克网盘</option>
+        <option value="xunlei">迅雷（JSON 凭据）</option>
+      </select>
+      <input id="pa-label" size="18" placeholder="备注（如 百度一号）">
+      <input id="pa-cookie" size="46" placeholder="完整 Cookie：BDUSS=…; STOKEN=…">
+      <button id="pa-add">添加账号</button>
+      <button id="pa-capture" title="弹出浏览器窗口，登录后自动抓凭据、验活并进池">扫码添加（推荐）</button>
+    </div>
+    <details class="raw" style="margin-bottom:8px">
+      <summary>批量添加（一行一个：盘型,备注,cookie）</summary>
+      <textarea id="pa-batch" rows="4"
+        placeholder="baidu,百度一号,BDUSS=…; STOKEN=…&#10;quark,夸克一号,__puus=…; __pus=…&#10;# 盘型可省：按 cookie 里的键自动识别（BDUSS→百度，__puus→夸克）"></textarea>
+      <div class="row" style="margin-top:6px">
+        <button class="ghost" id="pa-batch-go">批量添加</button>
+        <span class="hint">cookie 加密落库；页面上只显示键名，值一个字符都不出</span>
+      </div>
+    </details>
+    <div id="pa-out" style="margin-bottom:8px"></div>
+    <div id="panaccts" class="acc-grid"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-panhealth">
+    <h2>网盘自检 <span class="hint">（每天 09:20 翻一遍"看着在跑其实空转"；点右侧按钮可立即跑）</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="ghost" data-act="panhealth">立即自检</button>
+      <span class="hint" id="panhealth-sum"></span>
+    </div>
+    <div id="panhealth"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-tasks">
+    <h2>发帖任务</h2>
+    <div id="tasks"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-materials">
+    <h2>素材池 <span class="hint">（每个号按赛道用料；用在哪儿、用了几次都在这）</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <select id="mat-state">
+        <option value="">全部状态</option>
+        <option value="pending" selected>待发（pending）</option>
+        <option value="used">已用（used）</option>
+        <option value="dead">已弃（dead）</option>
+      </select>
+      <button class="ghost sm" id="mat-refresh">刷新</button>
+      <button class="ghost sm" id="mat-import">导入自有素材</button>
+      <button class="ghost sm" id="mat-redu">业务库取材</button>
+      <button class="ghost sm" id="mat-risk">违规体检</button>
+      <button class="ghost sm" id="mat-judge">AI 评分</button>
+      <span class="hint">正文只显示长度，全文不进看板（几千字会把表格撑爆）</span>
+    </div>
+    <div id="mat-risk-box" style="display:none"></div>
+    <div id="materials"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-supply">
+    <h2>供给水位
+      <span class="hint">（每个赛道还剩几天；补料器的触发线是库存 &lt;3 条，到那时只剩 2 天）</span>
+    </h2>
+    <div id="supply"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-decisions">
+    <h2>决策记录 <span class="hint">（Agent 每次为什么这么排；LLM 建议只入库不执行）</span></h2>
+    <div id="decisions"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-panlib">
+    <h2>资源库索引 <span class="hint" id="panlib-note">（三盘互通的底座：不建索引就判不了"我有没有"，每条链都会老实转一遍）</span></h2>
+    <div class="row" style="margin-bottom:8px">
+      <button class="ghost" data-act="panindex">重建索引</button>
+      <button class="ghost" id="supply-go">供给体检</button>
+      <button class="ghost" id="supply-check">探活 12 条</button>
+      <input id="peek-url" size="46" placeholder="粘贴一条分享链，只看不转存：里面装了什么 + 我有没有">
+      <button class="ghost" id="peek-go">只看不转存</button>
+    </div>
+    <div id="supply-out" style="margin-bottom:8px"></div>
+    <div id="peek-out" style="margin-bottom:8px"></div>
+    <div id="panlib"><div class="empty">加载中…</div></div>
+  </section>
+
+  <section id="sec-settings">
+    <h2>风控与自主度 <span class="hint">（只读：这些参数任何档位都不允许 Agent 改）</span></h2>
+    <div id="risk"><div class="empty">加载中…</div></div>
+    <div id="agentset" style="margin-top:8px"><div class="empty">加载中…</div></div>
+    <h2 style="margin-top:16px">服务运维</h2>
+    <div class="row">
+      <button id="svc-restart" class="ghost"
+        title="受控重启：先保存响应，再停旧进程；看门狗下次巡检（1-5 分钟）自动拉起">重启服务</button>
+      <span class="tip" id="svc-restart-tip">改完 .env（如微博 App Key）或续费后点这里；服务由看门狗在 1-5 分钟内自动拉起，页面会自动刷新。</span>
+    </div>
+    <div id="svc-restart-out"></div>
+  </section>
+
+  <section id="sec-posts">
+    <h2>已发帖子 <span class="hint">（最新 20 条）</span></h2>
+    <div id="posts"><div class="empty">加载中…</div></div>
+  </section>
+</main>
+
+<footer>
+  <span id="foot-ver">版本 —</span>
+  <span>·</span>
+  <span>贴吧 / 知乎 / 微博 三家</span>
+  <span>·</span>
+  <span>只发文字不配图 · 全平台无链 · CTA 分平台</span>
+</footer>
+
+<!-- 购买 / 续费弹窗。价格不写在这里:渲染时才从 /api/buy/plans 取,
+     改价只改授权服务器一处,页面永远不会拿旧价去下单。 -->
+<div class="overlay" id="buy-layer">
+  <div class="modal">
+    <h3>购买 / 续费</h3>
+    <div class="hint" id="buy-tip">正在取套餐…</div>
+    <div class="plans" id="buy-plans"></div>
+    <div id="buy-state" class="hint"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+      <button class="ghost" id="buy-close">关闭</button>
+      <button id="buy-go" disabled>去支付</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="imp-layer">
+  <div class="modal">
+    <h3>导入自有素材</h3>
+    <div class="hint">
+      贴一个 JSON 数组，每条 <code>{title, body, domain?, platform?, persona?}</code>；
+      <code>platform</code> 空 = 通用。入库前会过四道闸（长度/高危词/引流手法/相似度），
+      先点「先体检」看哪条会被拒、为什么。
+    </div>
+    <textarea id="imp-text" rows="10" spellcheck="false"
+      style="width:100%;margin-top:10px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px"
+      placeholder='[{"title":"二战考研复盘","body":"……正文 800 字以上……","domain":"考研资料","platform":"zhihu","persona":"随性"}]'></textarea>
+    <div id="imp-state" class="hint"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+      <button class="ghost" id="imp-close">关闭</button>
+      <button class="ghost" id="imp-check">先体检</button>
+      <button id="imp-go">导入</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="edit-layer">
+  <div class="modal" style="max-width:760px">
+    <h3>编辑物料 <span id="edit-id" class="hint"></span></h3>
+    <div class="hint">改完保存前会过排版 / 高危词 / 引流 / 违规分级四道闸；
+      不改查重（手动改稿本来就是微调）。保存后质量分和 AI 分会作废，需重新评。</div>
+    <input id="edit-title" placeholder="标题" style="width:100%;margin-top:10px">
+    <textarea id="edit-body" rows="14" spellcheck="false"
+      style="width:100%;margin-top:8px;font-size:13px"></textarea>
+    <div id="edit-state" class="hint"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+      <button class="ghost" id="edit-close">取消</button>
+      <button id="edit-save">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="redu-layer">
+  <div class="modal">
+    <h3>业务库取材</h3>
+    <div class="hint">
+      从 redu 库挑「资料交付型」的选题，按平台文体重写成帖，过四道闸后入池。
+      只取标题当选题 —— 那边的正文是公众号引流页，去掉话术后平均只剩 21% 的字。
+    </div>
+    <div id="redu-state" class="hint" style="margin-top:8px"></div>
+    <div id="redu-list" style="margin-top:10px;max-height:280px;overflow:auto"></div>
+    <div id="redu-out" class="hint" style="margin-top:10px"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+      <button class="ghost" id="redu-close">关闭</button>
+      <button class="ghost" id="redu-preview">刷新候选</button>
+      <button id="redu-go">生成并入库</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let token = localStorage.getItem("wb_token") || "";
+let timer = null;
+
+// ★ 免密登录:启动器用 ?pwd=xxx 把口令带进来,这里接管后立刻从地址栏抹掉。
+//   客户从此不需要知道口令长什么样 —— 双击启动就自动进来。
+//   只认本机回环地址,防止别人构造外链把口令塞进地址栏钓鱼。
+try {
+  const _u = new URL(location.href);
+  const _q = _u.searchParams.get("pwd");
+  const _local = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname);
+  if (_q && _local) {
+    token = _q.trim();
+    try { localStorage.setItem("wb_token", token); } catch (e) {}
+    _u.searchParams.delete("pwd");
+    history.replaceState(null, "", _u.pathname + (_u.search || "") + (_u.hash || ""));
+  }
+} catch (e) {}
+
+function api(path, opts = {}) {
+  const sep = path.includes("?") ? "&" : "?";
+  const url = path + (token ? sep + "token=" + encodeURIComponent(token) : "");
+  return fetch(url, Object.assign({
+    headers: {"Content-Type": "application/json"}
+  }, opts)).then(async (r) => {
+    if (r.status === 401) {
+      setConn(false, "口令不对（401）");
+      // ★ 只说"未授权"等于把客户扔在原地。直接告诉他口令在哪、改完做什么。
+      throw new Error(
+        "未授权：控制台口令不对。口令在程序目录的 .env 文件里，" +
+        "WEB_PASSWORD= 后面那串（不含等号）。改完要重启程序才生效："
+        + "关掉黑色窗口，重新双击「启动」；重启后浏览器会自动进来，不用再填。");
+    }
+    if (!r.ok) {
+      // ★ 只报 "HTTP 409" 等于没说：这些接口的 400/409 都带着**能指导人改**的
+      //   原因（"这个出口已绑在账号 #3 上"），必须把它捞出来给用户看。
+      // ★ 2026-12-02：以前这里只试 `r.json()`。FastAPI 的 500 回的是**纯文本**
+      //   "Internal Server Error"，`r.json()` 一抛就被当成"没有 detail"，
+      //   界面上只剩 "HTTP 500" —— 客户机现场就是这样，等于什么信息都没给。
+      //   改成先取文本再试 JSON：非 JSON 也要把原文截一段带出来。
+      let raw = "";
+      try { raw = await r.text(); } catch (e) { /* 体读不到就只报状态码 */ }
+      let detail = "";
+      if (raw) {
+        try {
+          const j = JSON.parse(raw);
+          detail = (j && (j.detail || j.message)) || "";
+          if (Array.isArray(detail)) detail = detail.map(x => x.msg || x).join("; ");
+        } catch (e) {
+          const t = raw.trim().replace(/\s+/g, " ");
+          // 反代/网关的整页 HTML 塞进提示里没法读，只认短文本
+          if (t && t.length <= 160 && !t.startsWith("<")) detail = t;
+        }
+      }
+      throw new Error(detail ? String(detail) + "（HTTP " + r.status + "）"
+                             : "HTTP " + r.status);
+    }
+    return r.json();
+  });
+}
+
+function setConn(ok, text) {
+  $("#dot").className = "dot " + (ok ? "ok" : "bad");
+  $("#conn").textContent = text;
+}
+
+// ★ 版本从 /api/health 取,不在页面里写死。理由:控制台是单文件、常开着不刷新,
+//   写死的版本号会在服务升级后一直显示旧值 —— 那时候人会拿旧版本的截图去对
+//   新版本的行为。取不到就保持 "v…",不弹错(版本只是装饰,不该打断操作)。
+async function setVer(pre) {
+  try {
+    const h = pre || await api("/api/health");
+    const v = "v" + (h.version || "?");
+    const el = $("#ver");
+    el.textContent = v;
+    el.title = `版本 ${h.version}${h.build ? "（" + h.build + "）" : ""}`
+      + (h.stage ? "\n" + h.stage : "");
+    const f = $("#foot-ver");
+    if (f) f.textContent = `版本 ${v}${h.build ? " · " + h.build : ""}`;
+  } catch (e) { /* 版本只是装饰,拿不到不打扰用户 */ }
+}
+
+function esc(v) {
+  return (v === null || v === undefined) ? "" : String(v)
+    .replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+}
+
+function fmtTime(s) { return s ? String(s).replace("T", " ").slice(0, 19) : "—"; }
+
+function card(k, v, note, cls) {
+  return `<div class="card"><div class="k">${esc(k)}</div>
+    <div class="v" ${cls ? `style="color:var(--${cls})"` : ""}>${esc(v)}</div>
+    <div class="n">${esc(note || "")}</div></div>`;
+}
+
+function renderCards(d) {
+  const c = d.counts || {}, a = d.accounts || {}, m = d.matrix || {};
+  const probs = (d.isolation_problems || []).length;
+  $("#cards").innerHTML = [
+    card("账号（可用/等待/需人/受限）",
+         `${a.usable || 0}/${a.wait || 0}/${a.human || 0}/${a.shadowed || 0}`,
+         `共 ${m.accounts || 0} 个 · 代理 ${m.proxies_ready || 0}/${m.proxies || 0} 已预热`,
+         (a.usable || 0) > 0 ? "ok" : "warn"),
+    card("已采集源帖", c.source_posts || 0, "采集作业每 2h 一轮"),
+    card("盘链（已转存）", `${c.pan_links || 0}（${c.pan_done || 0}）`,
+         "转存换链 = 变现环节", (c.pan_done || 0) > 0 ? "ok" : "warn"),
+    card("待用物料", c.materials_pending || 0, "仿写产出"),
+    card("待发任务", c.tasks_pending || 0, "发帖任务队列"),
+    card("已发布（存活）", `${c.published || 0}（${c.alive || 0}）`,
+         "巡检每 20min 一次"),
+    card("隔离问题", probs, probs ? "一号一 IP / 一号一 UA" : "合规", probs ? "bad" : "ok"),
+    card("决策臂（前 10）", (d.bandit || []).length, "Thompson Sampling")
+  ].join("");
+}
+
+// ★ 平台总览(2026-10-21):三个平台**都渲染**,不因"账号数为 0"就藏起来 ——
+//   恰恰是 0 号才是要让人看见的信息(贴吧有 221 条素材却没号、微博连素材
+//   都是 0,这在全局计数里完全看不出来)。
+function renderPlatforms(d) {
+  const rows = (d && d.items) || [];
+  if (!rows.length) { $("#plats").innerHTML = '<div class="empty">没有平台数据。</div>'; return; }
+  $("#plats").innerHTML = rows.map(p => {
+    const c = p.caps || {};
+    const canPost = !!(c.publish && c.comment);
+    // 主状态:能发 + 有可用号 + 分数过线 = 绿;差号 = 黄;代码没接 = 红
+    let main, cls;
+    if (!canPost) { main = "发布通道未接"; cls = "bad"; }
+    else if (!p.accounts_usable) { main = "缺账号"; cls = "warn"; }
+    else { main = `可发帖（最高 ${p.best_warm_level} 分）`; cls = "ok"; }
+    const caps = [
+      canPost ? "发帖/回帖" : "发帖未接",
+      c.metrics ? "数据回流" : "无回流",
+      c.browser ? "浏览器通道" : "纯协议",
+      c.anon_collect ? "匿名可采" : "需登录采集",
+    ].map(t => `<span class="tag">${esc(t)}</span>`).join(" ");
+    const gaps = (p.gaps || []).map(g =>
+      `<li class="${/正常/.test(g) ? "fine" : "gap"}">${esc(g)}</li>`).join("");
+    const cmd = p.accounts ? "" :
+      `<li>登记：<code>${esc(p.capture_cmd || "")}</code></li>`;
+    return `<div class="card plat">
+      <h3>${esc(p.name || p.platform)}
+        <span class="tag ${cls}">${esc(main)}</span></h3>
+      <div class="row" style="margin-bottom:6px">${caps}</div>
+      <div class="kv"><span>账号（可用）</span><b>${p.accounts}（${p.accounts_usable}）</b></div>
+      <div class="kv"><span>已采集源帖</span><b>${p.source_posts}</b></div>
+      <div class="kv"><span>目标位</span><b>${p.targets}</b></div>
+      <div class="kv"><span>近 24h 养号动作</span><b>${p.warm_actions_24h}</b></div>
+      <div class="kv"><span>最高养号分</span><b>${p.best_warm_level}</b></div>
+      <ul>${gaps}${cmd}</ul>
+    </div>`;
+  }).join("");
+}
+
+// --------------------------------------------- 平台通路(2026-11-19 补)
+// ★ 回答一个最要紧的问题:**这个平台还剩几个号能发?**
+//   库里 6 个号、看着挺健康,但其中 3 个是 banned、2 个停用 —— 真正能接活的
+//   只有 3 个,而且是**三个平台各 1 个**:任何一个被封,那个平台当天就归零。
+//   "账号总数"这个指标永远看不出这件事,所以单独立一条。
+// ★ 判据来自后端 `strategist.usable_accounts`(与排期同一份),前端**不重算** ——
+//   自己推一遍"能不能发"迟早和后端分叉,而那种不一致最难查(两边都像对的)。
+function renderLanes(d) {
+  const el = document.getElementById("lanes");
+  if (!el) return;
+  const solo = new Set(d.single_point_platforms || []);
+  const gone = new Set(d.dead_platforms || []);
+  const head = `<span class="hint">整机走 <b>${esc(d.transport_cn || d.transport || "?")}</b></span>`;
+  const cells = (d.items || []).map((it) => {
+    const name = PLAT_CN[it.platform] || it.platform;
+    const isGone = gone.has(it.platform);
+    const isSolo = solo.has(it.platform);
+    const cls = isGone ? "gone" : (isSolo ? "solo" : "");
+    const badge = isGone
+      ? '<span class="tag bad">发不出去</span>'
+      : (isSolo ? '<span class="tag warn">单点</span>' : '<span class="tag ok">多号</span>');
+    const why = it.blocked
+      ? `<span class="hint" title="${esc(it.blocked)}">${esc(it.blocked)}</span>`
+      : `<span class="hint">可发 ${it.usable} 个</span>`;
+    return `<div class="lane ${cls}">
+      <span class="pbadge ${esc(it.platform)}">${esc(name)}</span>${badge}${why}</div>`;
+  }).join("");
+  el.innerHTML = head + cells;
+}
+
+// --------------------------------------------- 出口池 / 账号矩阵(2026-10-25 补)
+// ★ 为什么加这两块:矩阵的硬上限是 **IP 数**不是号数(matrix.py「一号一世界」),
+//   但以前 IP 只能靠 `tools/login_capture.py --proxy` 顺带写进库 —— 控制台上
+//   既看不到池子、也没法补。号加得比 IP 快,池子就裸奔;而"裸奔"在页面上
+//   是**看不见的**(每个号看起来都正常,只是全挤在本机出口上,一封全封)。
+
+function renderAccounts(rows) {
+  LAST.accs = Array.isArray(rows) ? rows : [];
+  fillAccSelect();
+  fillHvAccounts();
+  const box = $("#accounts");
+  if (!box) return;
+  const all = LAST.accs;
+  if (!all.length) {
+    $("#acc-note").textContent = "0 个";
+    syncAccChips([]);
+    box.innerHTML = '<div class="empty">还没有账号。用上面的「登记账号」建一个，'
+      + '建完再用 <code>python tools/login_capture.py</code> 扫码登录抓 cookie。</div>';
+    return;
+  }
+  const on = all.filter(a => a.enabled).length;
+  const bare = all.filter(a => a.enabled && !a.proxy_url).length;
+  const bad = all.filter(a => a.state !== "healthy" && a.state !== "unknown").length;
+  $("#acc-note").textContent = `共 ${all.length} 个 · 启用 ${on}`
+    + (bad ? ` · ${bad} 个状态异常` : "")
+    + (bare > 1 ? ` · ${bare} 个未绑 IP（共用本机出口，会连坐）` : "");
+  syncAccChips(all);
+
+  const ko = (ACCUI.kw || "").trim().toLowerCase();
+  let list = all;
+  if (ACCUI.plat) list = list.filter(a => a.platform === ACCUI.plat);
+  if (ko) {
+    list = list.filter(a => (`${a.nickname || ""} ${a.label} ${a.domain} #${a.id}`).toLowerCase().includes(ko));
+  }
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">没有符合筛选条件的账号。'
+      + '<button class="ghost sm" id="acc-reset">清掉筛选</button></div>';
+    const rb = $("#acc-reset");
+    if (rb) {
+      rb.addEventListener("click", () => {
+        ACCUI.plat = ""; ACCUI.kw = "";
+        const kw = $("#acc-kw");
+        if (kw) kw.value = "";
+        renderAccounts(LAST.accs);
+      });
+    }
+    return;
+  }
+  box.innerHTML = list.map(accCard).join("");
+}
+
+// ------------------------------- 账号卡片(2026-10-31 改版:一个号一个板块)
+// ★ 用户工单:"每个账号一个板块,都可以单独的进行设置操作"。
+//   旧版是一张大表:一个号占一行、十一列,真正能改的只有「停用/解绑」两个
+//   按钮 —— 想改某个号的领域、人格、出口、目标位,得跑到别的区块去找,
+//   而且表格里"这个号到底多久没动了"根本看不出来。
+//   现在:一个号一张卡,卡片自带「设置这个号」抽屉,所有配置都落在这个号身上。
+const PLAT_CN = {tieba: "贴吧", zhihu: "知乎", weibo: "微博"};
+//: 凭据 kind 按平台固定(适配器读的就是这一个,填错等于没填)
+const PLAT_CRED = {tieba: ["bduss", "BDUSS"], zhihu: ["cookie", "Cookie"],
+                   weibo: ["sub", "SUB"]};
+const STATE_CN = {healthy: "健康", unknown: "未验证", guest: "游客态",
+                  expired: "登录过期", need_verify: "要过验证",
+                  rate_limited: "被限流", restricted: "被限制",
+                  // ★ 平台「停用」是账号级判决,系统救不回来 —— 文案必须点明
+                  //   要人工申诉,否则看着像又一个等冷却的临时状态。
+                  banned: "已被平台停用(需申诉)"};
+
+//: 发布权限档(2026-11-19)。★ `auto` 不是一种档位,是"没设过,按通道能力推"——
+//: 所以卡片上显示的是 `right_effective`(现在真会怎么发),抽屉里选的是原始值。
+const RIGHT_CN = {auto: "自动", full: "可发布", draft: "仅草稿", none: "不可发布"};
+const RIGHT_TIP = {
+  auto: "按当前通道能力自动判断",
+  full: "直接发表,全自动",
+  draft: "API 只建草稿,需要人去平台后台点「发表」",
+  none: "平台不允许这个号发布(未实名/被限制)—— 门禁直接拦,不烧号"};
+
+//: 页面状态(展开了哪几张卡 / 谁改了还没保存 / 上一次操作结果 / 搜什么)。
+//: 自动刷新是整块重绘的,没有这层的话每 60 秒就会把正在填的输入框、
+//: 刚展开的抽屉一起抹掉 —— 那种"刚打完字就没了"比不刷新更糟。
+const ACCUI = {open: new Set(), draft: {}, msg: {}, targets: {},
+               plat: "", kw: "", panMsg: {}, panDraft: {}};
+
+function ago(s) {
+  if (!s) return "—";
+  let t = String(s).trim().replace(" ", "T");
+  if (!/Z$|[+-]\d\d:?\d\d$/.test(t)) t += "Z";      // 库里是 UTC 的天真时间
+  const ms = Date.parse(t);
+  if (Number.isNaN(ms)) return fmtTime(s);
+  const m = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (m < 1) return "刚刚";
+  if (m < 60) return m + " 分钟前";
+  const h = Math.round(m / 60);
+  if (h < 24) return h + " 小时前";
+  return Math.round(h / 24) + " 天前";
+}
+
+//: 这个号当前绑的是哪条出口(**按号反查出口池**,号侧只存脱敏 URL,
+//: 拿 URL 回填会把带口令的原地址丢掉,换绑必须用 proxy_id)
+function proxyIdOf(accId) {
+  const hit = (LAST.proxies || []).find(
+    p => (p.bound_accounts || []).some(b => b.id === accId));
+  return hit ? hit.id : null;
+}
+
+function setAccMsg(id, text, cls) {
+  ACCUI.msg[id] = text ? `<div class="note ${cls || ""}">${esc(text)}</div>` : "";
+  const el = document.getElementById("acc-msg-" + id);
+  if (el) el.innerHTML = ACCUI.msg[id];
+}
+
+// 扫码登录:服务端开有头浏览器,这里轮询进度直到出结果。
+// ★ 不把凭据往前端送:接口只回脱敏预览和状态。
+async function pollCapture(jobId, id) {
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const s = await api(`/api/capture/status/${jobId}`);
+      let msg = s.text || "";
+      const tail = (s.log || "").trim().split("\n").filter(Boolean)
+        .slice(-2).join(" / ");
+      if (tail) msg += " ｜ " + tail.replace(/\s+/g, " ").slice(0, 160);
+      setAccMsg(id, msg, s.state === "ok" ? "ok"
+        : (s.state === "fail" ? "bad" : "warn"));
+      if (s.state === "ok") { await loadAll(); return; }
+      if (s.state === "fail") return;
+    } catch (e) {
+      setAccMsg(id, "进度查询失败：" + String(e.message || e), "warn");
+      return;
+    }
+  }
+  setAccMsg(id, "等了 10 分钟还没结果。请到服务所在电脑看浏览器窗口是否还在。", "warn");
+}
+
+function syncAccChips(all) {
+  const wrap = $("#acc-plats");
+  if (!wrap) return;
+  wrap.querySelectorAll("button[data-plat]").forEach(b => {
+    const p = b.dataset.plat || "";
+    const n = p ? all.filter(a => a.platform === p).length : all.length;
+    const em = b.querySelector("em");
+    if (em) em.textContent = n;
+    b.classList.toggle("on", p === (ACCUI.plat || ""));
+  });
+}
+
+//: 卡片内的设置抽屉:这个号的备注/领域/人格、出口、目标位、凭据,全在这里改
+function accPanel(a, val, pid) {
+  const id = a.id;
+  const cr = PLAT_CRED[a.platform] || ["cookie", "Cookie"];
+  const cur = (LAST.proxies || []).find(p => p.id === pid);
+  let opts = '<option value="">不绑（走本机出口）</option>';
+  if (cur) {
+    opts += `<option value="${cur.id}" selected>#${cur.id} ${esc(cur.url)}（当前）</option>`;
+  }
+  (LAST.proxies || []).forEach(p => {
+    if (cur && p.id === cur.id) return;
+    if ((p.bound_platforms || []).includes(a.platform)) return;   // 一 IP 每平台一号
+    opts += `<option value="${p.id}">#${p.id} ${esc(p.url)}`
+      + `${p.healthy ? "" : "（测不通）"}</option>`;
+  });
+  const noPool = !(LAST.proxies || []).length;
+  // ★ 抽屉里选的是**原始值**(人设过的),卡片上显示的是**生效值**。
+  //   两个都显示是故意的:只显示生效值,人看不出自己设过没有。
+  const rv = val("publish_right", a.publish_right || "auto");
+  const rOpts = ["auto", "full", "draft", "none"].map(k =>
+    `<option value="${k}"${rv === k ? " selected" : ""}>${RIGHT_CN[k] || k}`
+    + `${k === "auto" ? "（按通道自动）" : ""}</option>`).join("");
+  return `<div class="acc-panel" data-panel="${id}">
+    <div class="sec">基本信息</div>
+    <div class="frm">
+      <label class="fld">备注名
+        <input data-f="label" data-id="${id}" value="${esc(val("label", a.label))}"
+               placeholder="如 tb1"></label>
+      <label class="fld">领域
+        <input data-f="domain" data-id="${id}" value="${esc(val("domain", a.domain))}"
+               placeholder="如 考研资料"></label>
+      <label class="fld wide">人格（可写多个，逗号分隔；发布时随机挑一个）
+        <input data-f="personas" data-id="${id}" value="${esc(val("personas", a.personas))}"
+               placeholder="正常路人,学生党"></label>
+    </div>
+    <div class="row">
+      <button class="sm" data-acc-act="save" data-id="${id}">保存基本信息</button>
+      <span class="tip">停用不删号：养号分与历史数据都留着。</span>
+    </div>
+
+    <div class="sec">出口 IP（一号一出口，同平台不许共用）</div>
+    <label class="fld">这个号走哪条出口
+      <select data-f="proxy" data-id="${id}">${opts}</select></label>
+    <div class="row">
+      <button class="sm" data-acc-act="proxy-save" data-id="${id}">保存出口</button>
+      <span class="tip">${noPool
+        ? "出口池是空的：先去上面「出口 IP 池」加一条，再回来绑。"
+        : "换出口会重新进入 48 小时预热（预热期内只养号、不发帖）。"}</span>
+    </div>
+
+    <div class="sec">发布权限（这个号「允许怎么发」，不是平台的判决）</div>
+    <label class="fld">档位
+      <select data-f="publish_right" data-id="${id}">${rOpts}</select></label>
+    <div class="row">
+      <button class="sm" data-acc-act="right-save" data-id="${id}">保存权限档</button>
+      <span class="tip">未实名 = 不可发布（选了也不会被排期，免得拿真号去撞墙）；
+        已实名未认证 = 仅草稿（API 建草稿，人去点发表）。</span>
+    </div>
+
+    <div class="sec">目标位（吧 / 话题 / 问题）</div>
+    <label class="fld">逗号分隔，最多 20 个；留空 = 由养号从公域自动补
+      <input data-f="targets" data-id="${id}"
+             value="${esc(val("targets", ACCUI.targets[id] || ""))}"
+             placeholder="考研吧,考研资料吧"></label>
+    <div class="row">
+      <button class="sm" data-acc-act="targets-save" data-id="${id}">保存目标位</button>
+      <button class="ghost sm" data-acc-act="profile" data-id="${id}">看画像</button>
+    </div>
+    <div class="acc-prof" id="acc-prof-${id}"></div>
+
+    <div class="sec">登录凭据（点卡片上的「扫码登录」自动抓，手填只用于替换失效凭据）</div>
+    <div class="frm">
+      <label class="fld">类型<input value="${esc(cr[1])}" disabled></label>
+      <label class="fld">值（加密落库，页面不回显）
+        <input type="password" data-f="cred" data-id="${id}"
+               placeholder="粘贴 ${esc(cr[1])}" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <button class="ghost sm" data-acc-act="cred-save" data-id="${id}">保存凭据</button>
+      <span class="tip">这里手填只用于替换失效的旧凭据；新号请用卡片上的「扫码登录」。</span>
+    </div>
+    ${a.platform === "weibo" ? `
+    <div class="sec">开放接口授权（只在整机切到开放接口通道时需要）</div>
+    <div class="frm">
+      <label class="fld">回调地址里的 code
+        <input type="text" data-f="oauthcode" data-id="${id}"
+               placeholder="授权后地址栏 code= 后面那一串" autocomplete="off"></label>
+    </div>
+    <div class="row">
+      <button class="sm" data-acc-act="oauth-save" data-id="${id}">粘贴 code 落库</button>
+      <span class="tip">code 一次性、5 分钟有效；换取 token 后自动核验归属。</span>
+    </div>` : ""}
+  </div>`;
+}
+
+function accCard(a) {
+  const id = a.id;
+  const d = ACCUI.draft[id] || {};
+  const val = (k, fb) => (d[k] !== undefined ? d[k]
+    : (fb === null || fb === undefined ? "" : fb));
+  const side = !a.enabled ? "off"
+    : (a.state === "healthy" ? "ok" : (a.state === "unknown" ? "warn" : "alarm"));
+  const stCls = a.state === "healthy" ? "ok" : (a.state === "unknown" ? "" : "bad");
+  const open = ACCUI.open.has(id);
+  const pid = proxyIdOf(id);
+  const ip = a.proxy_url
+    ? `<span class="tag ${a.proxy_healthy === false ? "bad"
+        : (a.proxy_warmed_up ? "ok" : "warn")}">${esc(a.proxy_url)}`
+      + `${a.proxy_healthy === false ? " · 测不通"
+        : (a.proxy_warmed_up ? "" : " · 预热中")}</span>`
+    : '<span class="tag bad">本机出口</span>';
+  const warm = !a.proxy_url ? ""
+    : (a.proxy_warmed_up ? '<span class="hint">预热已完成</span>'
+      : (a.warmup_until ? `<span class="hint">预热至 ${esc(fmtTime(a.warmup_until))}</span>` : ""));
+  const facts = [
+    a.last_warm_at ? `上次养号 ${ago(a.last_warm_at)}` : "还没养过号",
+    a.last_post_at ? `上次发帖 ${ago(a.last_post_at)}` : "还没发过帖",
+    (a.in_cooldown && a.cooldown_until) ? `冷却到 ${fmtTime(a.cooldown_until)}` : ""
+  ].filter(Boolean);
+  const cap = (a.daily_cap === undefined || a.daily_cap === null) ? "—" : a.daily_cap;
+  const cons = (a.consistency === null || a.consistency === undefined)
+    ? "—" : Number(a.consistency).toFixed(2);
+  // ★ 优先显示平台真实昵称(用户认的是 App 里那个名字),label 作为小字备注
+  const nick = (a.nickname || "").trim();
+  const mainName = nick || a.label || "未命名";
+  // ★ 发布权限档(2026-11-19):显示**生效值**。`none` 是红标 ——
+  //   它意味着"这个号现在一帖都发不出去",而这不是故障、是资质,
+  //   藏在抽屉里等于让人天天问"为什么不发帖"。
+  const right = a.right_effective || "full";
+  const rightCls = right === "full" ? "" : (right === "none" ? "bad" : "warn");
+  return `<article class="acc ${side}" data-id="${id}">
+    <div class="acc-hd">
+      <span class="pbadge ${esc(a.platform)}">${esc(PLAT_CN[a.platform] || a.platform)}</span>
+      <b class="acc-name" title="${esc(mainName)}">${esc(mainName)}</b>
+      ${nick && a.label && nick !== a.label ? `<span class="acc-id">${esc(a.label)}</span>` : ""}
+      <span class="acc-id">#${id}</span>
+      <span class="spacer"></span>
+      ${a.needs_auth
+        ? `<span class="tag bad" title="开放接口授权已失效/未授权：这个号现在发不出去，点下面「去重新授权」">需重新授权</span>`
+        : ""}
+      <span class="tag ${rightCls}" title="发布权限档：${esc(RIGHT_TIP[right] || "")}">
+        ${esc(RIGHT_CN[right] || right)}</span>
+      <span class="tag ${stCls}">${esc(STATE_CN[a.state] || a.state || "未知")}</span>
+      <label class="sw" title="${a.enabled ? "点击停用这个号" : "点击启用这个号"}">
+        <input type="checkbox" data-acc-act="toggle" data-id="${id}"
+               ${a.enabled ? "checked" : ""}><i></i>
+      </label>
+    </div>
+    <div class="acc-bd">
+      <div class="acc-meta">
+        <span>领域 <b>${esc(a.domain || "未设")}</b></span>
+        <span>人格 <b>${esc(a.personas || "未设")}</b></span>
+        ${a.platform_uid ? `<span>UID <b>${esc(a.platform_uid)}</b></span>` : ""}
+      </div>
+      <div class="acc-stats">
+        <div><span>养号分</span><b>${a.warm_level === undefined ? "—" : a.warm_level}</b></div>
+        <div><span>分层</span><b title="养号分决定的分层">${esc(a.tier || "—")}</b></div>
+        <div><span>日配额</span><b>${esc(cap)}</b></div>
+        <div><span>一致性</span><b>${esc(cons)}</b></div>
+      </div>
+      <div class="acc-ip">${ip}${warm}</div>
+      <div class="acc-facts">${facts.map(f => `<span>${esc(f)}</span>`).join("")}</div>
+    </div>
+    <div class="acc-acts">
+      <button class="ghost sm" data-acc-act="panel" data-id="${id}">${open ? "收起设置" : "设置这个号"}</button>
+      ${a.proxy_url
+        ? `<button class="ghost sm" data-acc-act="unbind" data-id="${id}">解绑 IP</button>`
+        : `<button class="ghost sm" data-acc-act="panel" data-id="${id}"
+             data-focus="proxy">绑定 IP</button>`}
+      <button class="ghost sm" data-acc-act="capture" data-id="${id}"
+        title="在本机弹出浏览器窗口，登录/扫码后自动抓凭据、封印 UA 与出口">扫码登录</button>
+      <button class="ghost sm" data-acc-act="relogin" data-id="${id}">已重新登录</button>
+      ${a.needs_auth
+        ? `<button class="sm" data-acc-act="reauth" data-id="${id}"
+             title="打开平台授权页：用这个号登录并授权，然后把回调里的 code 落库">去重新授权</button>`
+        : ""}
+      ${a.state !== "healthy"
+        ? `<button class="ghost sm" data-acc-act="reinstated" data-id="${id}"
+             title="人工申诉/解封通过后点这里：状态回到 unknown，由下一轮真实动作洗白">已申诉解封</button>`
+        : ""}
+      <span class="spacer"></span>
+      <span class="acc-badge">${a.can_post ? "可发帖"
+        : (a.in_cooldown ? "冷却中，暂不发" : "暂不可发帖")}</span>
+    </div>
+    <div class="acc-msg" id="acc-msg-${id}">${ACCUI.msg[id] || ""}</div>
+    ${open ? accPanel(a, val, pid) : ""}
+  </article>`;
+}
+
+
+// ★ `LAST` 与两个下拉填充函数放在 renderAccounts **之后**:
+//   smoke 第 34 组钉着"renderPlatforms 到 renderAccounts 之间不许出现 .filter("
+//   (那是在防"平台总览按账号数过滤")。把带 filter 的填充函数塞进那段窗口
+//   会让那条判据误报 —— 该挪的是代码,不是放宽断言。
+let LAST = { accs: [], proxies: [] };
+// 最近一次 /api/pipeline/plan 的返回 —— 确认落任务时要拿这份原始 plans
+// 回传(接口要 material_id/score/theta 等字段,不能只传 id)
+let LAST_PLAN = null;
+
+function fillAccSelect() {
+  const sel = $("#px-acc");
+  if (!sel) return;
+  sel.innerHTML = '<option value="">先入池（不绑定）</option>'
+    + (LAST.accs || []).map(a =>
+      `<option value="${a.id}">#${a.id} ${esc(a.platform)}/${esc((a.nickname || "").trim() || a.label)}`
+      + `${a.proxy_url ? "（已有 IP，会改绑）" : ""}</option>`).join("");
+}
+
+function fillProxySelect() {
+  const sel = $("#ac-proxy");
+  if (!sel) return;
+  // ★ "空闲"按平台算:别的平台占着的出口,本平台照样能用(一 IP 每平台一号)
+  const plat = ($("#ac-platform") || {}).value || "";
+  const free = (LAST.proxies || []).filter(
+    p => !(p.bound_platforms || []).includes(plat));
+  sel.innerHTML = '<option value="">不绑 IP（本机出口）</option>'
+    + free.map(p => `<option value="${p.id}">#${p.id} ${esc(p.url)}`
+      + (p.bound_count ? `（${esc((p.bound_platforms || []).join("/"))} 在用，本平台可共用）` : ""))
+      .join("");
+}
+
+function renderProxies(d) {
+  const rows = (d && d.items) || [];
+  LAST.proxies = rows;
+  fillProxySelect();
+  fillAccSelect();
+  const accs = (LAST.accs || []).filter(a => a.enabled);
+  // ★ 出口够不够按**平台**算:最多的那个平台需要多少条(跨平台可共用)
+  const byPlat = {};
+  accs.forEach(a => byPlat[a.platform] = (byPlat[a.platform] || 0) + 1);
+  const need = Math.max(0, ...Object.values(byPlat));
+  const gap = need - rows.length;
+  $("#proxy-note").textContent = rows.length
+    ? `共 ${rows.length} 条 · 已绑 ${d.bound || 0} · 空闲 ${d.free || 0}`
+      + ` · 预热完成 ${d.ready || 0} · 启用账号 ${accs.length} 个`
+      + (gap > 0 ? ` · 出口还差 ${gap} 条（最多的平台需要 ${need} 条）` : "")
+    : "（一 IP 每平台一号：同一平台的号各用一条独立出口，跨平台可共用一条）";
+  if (!rows.length) {
+    $("#proxies").innerHTML = '<div class="empty">还没有出口。填一条 '
+      + '<code>http://用户:口令@主机:端口</code> 点「添加 IP」；'
+      + '不确定能不能用，就点行里的「测通」。</div>';
+    return;
+  }
+  $("#proxies").innerHTML = `<table><thead><tr>
+    <th>#</th><th>地址</th><th>绑定账号</th><th>预热</th><th>健康</th><th>操作</th>
+    </tr></thead><tbody>` + rows.map(p => {
+      const bounds = p.bound_accounts || [];
+      const warm = !bounds.length ? '<span class="hint">—</span>'
+        : (p.warmed_up ? '<span class="tag ok">已完成</span>'
+                       : `<span class="tag warn">剩 ${p.warmup_left_h} 小时</span>`);
+      const hl = p.healthy ? '<span class="tag ok">正常</span>'
+        : `<span class="tag bad">失败 ${p.fail_count} 次</span>`;
+      // ★ 同一条出口可被多个平台各绑一个号,逐个展示(预热逐号看)
+      const bind = bounds.length
+        ? bounds.map(b => `<span class="tag">#${b.id} ${esc(b.platform)}/${esc(b.label || "")}`
+            + (b.warmed_up ? "" : "·预热中") + `</span>`).join(" ")
+        : '<span class="hint">空闲</span>';
+      return `<tr><td>${p.id}</td><td>${esc(p.url)}</td><td>${bind}</td>
+        <td>${warm}</td><td>${hl}</td>
+        <td><div class="row">
+          <button class="ghost sm" data-px-act="check" data-id="${p.id}">测通</button>
+          ${bounds.length ? `<button class="ghost sm" data-px-act="unbind"
+            data-id="${p.id}">解绑</button>` : ""}
+          <button class="ghost sm" data-px-act="del" data-id="${p.id}">删除</button>
+        </div></td></tr>`;
+    }).join("") + "</tbody></table>";
+}
+
+function pxOut(html) { $("#px-out").innerHTML = html; }
+function acOut(html) { $("#ac-out").innerHTML = html; }
+function paOut(html) { $("#pa-out").innerHTML = html; }
+
+// --------------------------------------------- 网盘账号池(2026-10-25 补)
+// ★ 为什么加这块:百度 SVIP 过期后整账号被锁(百度拒绝一切转存),旧实现只有
+//   .env 里一份 cookie ⇒ **整条转存链停摆**(750 条盘链全 quota_hold、可用 0),
+//   而"再挂一个号就能接着搬"以前只能改 .env 重启。这里就是那件事的入口。
+// ★ 只显示 cookie 的**键名**(BDUSS=***),值一个字符都不出 —— 它与账号 cookie
+//   是同级的凭据(接口侧也做了同样的事,页面这层只是不给人看而已)。
+function renderPanAccounts(d) {
+  const rows = (d && d.items) || [];
+  const s = (d && d.summary) || {};
+  const b = s.baidu || {}, q = s.quark || {};
+  const pend = (d && d.pending) || {};
+  const seg = [];
+  const one = (name, x, p) => {
+    if (!x || (!x.total && !x.env_fallback)) return;
+    seg.push(`${name}：池里 ${x.inline_pool || 0} 个`
+      + (x.env_fallback ? "＋.env 兜底" : "")
+      + (x.blocked ? `（${x.blocked} 个被锁）` : "")
+      + (p ? `，待转存 ${p} 条` : ""));
+  };
+  one("百度", b, pend.baidu);
+  one("夸克", q, pend.quark);
+  const on = rows.filter(r => r.enabled).length;
+  const locked = rows.filter(r => r.enabled && r.blocked).length;
+  $("#pan-note").textContent = rows.length
+    ? `共 ${rows.length} 个 · 启用 ${on}` + (locked ? ` · ${locked} 个被锁` : "")
+      + (seg.length ? " · " + seg.join(" · ") : "")
+    : "（百度/夸克各可挂多个号：盘满了自动换下一个）";
+  if (!rows.length) {
+    $("#panaccts").innerHTML = '<div class="empty">'
+      + esc((d && d.note) || "还没有网盘账号。")
+      + '<br>最简单：选好盘型、填个备注，点上面「扫码添加（推荐）」——'
+      + '弹出的浏览器里登录后自动抓凭据、验活、进池，不用碰 cookie。'
+      + '<br>手抠 cookie 只用于特殊场景：浏览器登录 pan.baidu.com → F12 → '
+      + 'Network 里任一请求的 Cookie → 整串复制粘到上面。'
+      + '<br>百度要 BDUSS + STOKEN 齐全，夸克要 __puus，迅雷只能扫码。</div>';
+    return;
+  }
+  const KIND_CN = {baidu: ["百度", "pk-baidu"], quark: ["夸克", "pk-quark"],
+                   xunlei: ["迅雷", "pk-xunlei"]};
+  // ★ 卡片式(2026-10-31):与平台账号同一个交互 —— 一个号一个板块,
+  //   测容量/改名/启停/删除都在自己那张卡上,不再共用一段表格。
+  $("#panaccts").innerHTML = rows.map(r => {
+    const kn = KIND_CN[r.kind] || [r.kind, ""];
+    const st = !r.enabled ? '<span class="tag">已停用</span>'
+      : (r.blocked
+          ? `<span class="tag bad" title="${esc(r.blocked_reason)}">被锁</span>`
+          : '<span class="tag ok">可用</span>');
+    const quota = r.quota_total_h
+      ? `<b>${esc(r.quota_left_h)}</b> 可写
+         <span class="hint">（已用 ${r.used_pct}% / 共 ${esc(r.quota_total_h)}）</span>`
+      : '<span class="hint">—（还没测过容量）</span>';
+    const draftLabel = (ACCUI.panDraft[r.id] !== undefined)
+      ? ACCUI.panDraft[r.id] : (r.label || "");
+    return `<article class="acc ${r.enabled ? (r.blocked ? "alarm" : "ok") : "off"}"
+                     data-pa-id="${r.id}">
+      <div class="acc-hd">
+        <span class="pbadge ${kn[1]}">${esc(kn[0])}</span>
+        <b class="acc-name">${esc(r.label || "未命名")}</b>
+        <span class="acc-id">#${r.id}</span>
+        <span class="spacer"></span>${st}
+        <label class="sw" title="${r.enabled ? "点击停用这个网盘号" : "点击启用这个网盘号"}">
+          <input type="checkbox" data-pa-act="toggle" data-id="${r.id}"
+                 ${r.enabled ? "checked" : ""}><i></i>
+        </label>
+      </div>
+      <div class="acc-bd">
+        <div class="acc-ip"><span class="hint">凭据</span><code>${esc(r.masked)}</code></div>
+        <div class="acc-quota">${quota}</div>
+        <div class="acc-facts">
+          <span>搬成 ${r.done_count}</span><span>失败 ${r.fail_count}</span>
+          ${r.checked_at ? `<span>测于 ${esc(fmtTime(r.checked_at))}</span>` : ""}
+        </div>
+        <label class="fld">备注名
+          <input data-pa-f="label" data-id="${r.id}" value="${esc(draftLabel)}"
+                 placeholder="如 百度一号"></label>
+      </div>
+      <div class="acc-acts">
+        <button class="ghost sm" data-pa-act="check" data-id="${r.id}">测容量</button>
+        <button class="sm" data-pa-act="rename" data-id="${r.id}">保存备注</button>
+        <button class="ghost sm" data-pa-act="del" data-id="${r.id}">删除</button>
+      </div>
+      <div class="acc-msg" id="pa-msg-${r.id}">${ACCUI.panMsg[r.id] || ""}</div>
+    </article>`;
+  }).join("");
+}
+
+function setPaMsg(id, text, cls) {
+  ACCUI.panMsg[id] = text ? `<div class="note ${cls || ""}">${esc(text)}</div>` : "";
+  const el = document.getElementById("pa-msg-" + id);
+  if (el) el.innerHTML = ACCUI.panMsg[id];
+}
+
+// 网盘扫码添加:和账号扫码同一套 job 状态,进度直接写页面输出区。
+async function pollPanCapture(jobId) {
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const s = await api(`/api/capture/status/${jobId}`);
+      let msg = s.text || "";
+      const tail = (s.log || "").trim().split("\n").filter(Boolean)
+        .slice(-2).join(" / ");
+      if (tail) msg += " ｜ " + tail.replace(/\s+/g, " ").slice(0, 160);
+      paOut(noteBox(msg, s.state === "ok" ? "ok"
+        : (s.state === "fail" ? "bad" : "warn")));
+      if (s.state === "ok") { await loadAll(); return; }
+      if (s.state === "fail") return;
+    } catch (e) {
+      paOut(noteBox("进度查询失败：" + String(e.message || e), "warn"));
+      return;
+    }
+  }
+  paOut(noteBox("等了 10 分钟还没结果。请到服务所在电脑看浏览器窗口是否还在。", "warn"));
+}
+
+$("#pa-capture").addEventListener("click", async () => {
+  const btn = $("#pa-capture");
+  btn.disabled = true;
+  paOut(noteBox("已启动扫码：请选盘型后看弹出的浏览器窗口登录/扫码…", "warn"));
+  try {
+    const r = await api("/api/capture/pan", {method: "POST",
+      body: JSON.stringify({kind: $("#pa-kind").value || "baidu",
+                            label: $("#pa-label").value.trim(), timeout: 300})});
+    await pollPanCapture(r.job_id);
+  } catch (e) {
+    paOut(noteBox("扫码没启动：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#pa-add").addEventListener("click", async () => {
+  const cookie = $("#pa-cookie").value.trim();
+  const kind = $("#pa-kind").value;
+  const label = $("#pa-label").value.trim();
+  if (!cookie) { paOut(noteBox("先粘完整 Cookie 再点添加 —— 只有 BDUSS 不够，要整串。", "warn")); return; }
+  const btn = $("#pa-add");
+  btn.disabled = true;
+  paOut(noteBox("正在加密入库…"));
+  try {
+    const r = await api("/api/pan/accounts",
+      {method: "POST", body: JSON.stringify({kind, label, cookie})});
+    let html = `<div class="stats">${statBox("账号", "#" + r.id, "ok")}`
+      + `${statBox("盘型", ({baidu:"百度", quark:"夸克", xunlei:"迅雷"})[r.kind] || r.kind)}`
+      + `${statBox("键", r.n_keys + " 项")}</div>`;
+    html += noteBox(r.existed
+      ? (r.note || "这份 cookie 早就在池里了。")
+      : "已加密入库。现在点这一行的「测容量」看它还能写多少 —— "
+        + "转存时会自动挑「装得下」的那个号。", r.existed ? "warn" : "ok");
+    paOut(html);
+    $("#pa-cookie").value = "";
+    await loadAll();
+  } catch (e) {
+    paOut(noteBox("没加进去：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#pa-batch-go").addEventListener("click", async () => {
+  const text = $("#pa-batch").value;
+  if (!text.trim()) { paOut(noteBox("批量框是空的。", "warn")); return; }
+  const btn = $("#pa-batch-go");
+  btn.disabled = true;
+  paOut(noteBox("正在逐行添加…"));
+  try {
+    const r = await api("/api/pan/accounts/batch",
+                        {method: "POST", body: JSON.stringify({text})});
+    let html = `<div class="stats">${statBox("新增", r.n_added, r.n_added ? "ok" : "")}`
+      + `${statBox("已在池中", r.n_existed)}`
+      + `${statBox("没通过", r.n_bad, r.n_bad ? "bad" : "")}</div>`;
+    if (r.n_bad) {
+      html += noteBox(`这 ${r.n_bad} 行没进池，逐行原因：`, "bad")
+        + gridTable(["那一行", "为什么"],
+                    (r.bad || []).map(x => [x.line, x.why]));
+    }
+    if (r.n_added) {
+      html += noteBox("进池了。点行里的「测容量」确认还能写多少 —— "
+        + "没测也能用，转存时会先查一次再挑号。");
+    }
+    paOut(html);
+    await loadAll();
+  } catch (e) {
+    paOut(noteBox("批量添加没成：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#panaccts").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-pa-act]");
+  if (!b) return;
+  const id = Number(b.dataset.id), act = b.dataset.paAct;
+  b.disabled = true;
+  try {
+    if (act === "check") {
+      setPaMsg(id, "正在问平台：这个号还能写多少…（几秒）");
+      const r = await api(`/api/pan/accounts/${id}/check`, {method: "POST"});
+      if (!r.ok) {
+        setPaMsg(id, `测不出容量：${r.reason || "未知原因"}`
+          + (r.blocked ? "（这个号现在写不进去，转存会自动跳过它）" : ""), "bad");
+      } else if (r.kind === "quark") {
+        setPaMsg(id, r.note || "登录态有效（夸克没有配额接口，空间要转存时才知道）。", "ok");
+      } else {
+        setPaMsg(id, `还剩 ${r.left_h} · 已用 `
+          + `${r.used_pct === null ? "—" : r.used_pct + "%"} · 共 ${r.total_h}`
+          + (r.blocked ? ` —— 这个号现在写不进去：${r.reason}`
+                       : " —— 可以写，转存会优先用它（装不下才换下一个）。"),
+          r.blocked ? "bad" : "ok");
+      }
+      await loadAll();
+    } else if (act === "rename") {
+      const inp = document.querySelector(`[data-pa-id="${id}"] input[data-pa-f="label"]`);
+      const label = inp ? inp.value.trim() : "";
+      await api(`/api/pan/accounts/${id}`,
+                {method: "PATCH", body: JSON.stringify({label})});
+      delete ACCUI.panDraft[id];
+      setPaMsg(id, label ? `备注名已改成「${label}」。` : "备注名已清空。", "ok");
+      await loadAll();
+    } else if (act === "del") {
+      if (!confirm(`删除网盘账号 #${id}？如果这是这家盘最后一个号，`
+        + `待转存的链会整轮跳过（不是失败，是"没有号可写"）。`)) return;
+      const r = await api(`/api/pan/accounts/${id}`, {method: "DELETE"});
+      delete ACCUI.panMsg[id];
+      delete ACCUI.panDraft[id];
+      paOut(noteBox(`已删除网盘号 #${r.id || id}（${r.kind}）。`
+        + (r.warning ? r.warning : `还剩 ${r.remaining} 个 ${r.kind} 号可用。`),
+        r.warning ? "warn" : ""));
+      await loadAll();
+    }
+  } catch (err) {
+    setPaMsg(id, "这次没成：" + String(err.message || err), "bad");
+  } finally { b.disabled = false; }
+});
+
+// 网盘号的启停开关 / 备注草稿
+$("#panaccts").addEventListener("change", async (e) => {
+  const cb = e.target.closest('input[data-pa-act="toggle"]');
+  if (!cb) return;
+  const id = Number(cb.dataset.id), to = cb.checked;
+  cb.disabled = true;
+  try {
+    await api(`/api/pan/accounts/${id}`,
+              {method: "PATCH", body: JSON.stringify({enabled: to})});
+    setPaMsg(id, to ? "已启用：转存会考虑它。"
+      : "已停用：不再参与挑号，配额快照与历史保留。", to ? "ok" : "warn");
+    await loadAll();
+  } catch (err) {
+    cb.checked = !to;
+    setPaMsg(id, "没改成：" + String(err.message || err), "bad");
+    cb.disabled = false;
+  }
+});
+$("#panaccts").addEventListener("input", (e) => {
+  const el = e.target.closest("input[data-pa-f]");
+  if (!el) return;
+  ACCUI.panDraft[Number(el.dataset.id)] = el.value;
+});
+
+
+$("#px-add").addEventListener("click", async () => {
+  const url = $("#px-url").value.trim();
+  if (!url) { pxOut(noteBox("先填地址再点添加：http://用户:口令@主机:端口", "warn")); return; }
+  const acc = $("#px-acc").value;
+  const body = {url: url};
+  if (acc) body.account_id = Number(acc);
+  const btn = $("#px-add");
+  btn.disabled = true;
+  pxOut(noteBox("正在添加…"));
+  try {
+    const r = await api("/api/proxies", {method: "POST", body: JSON.stringify(body)});
+    pxOut(r.existed
+      ? noteBox(`这条出口已经在池子里了（#${r.id}），没有重复写入。`, "warn")
+      : `<div class="stats">${statBox("已入池", "#" + r.id, "ok")}`
+        + `${statBox("绑定账号", r.account_id ? "#" + r.account_id : "无")}</div>`
+        + noteBox(r.account_id
+            ? "已绑定，并进入 48 小时预热期（预热期内只养号、不发帖）。"
+            : "已入池。去表格行里绑账号，或登记账号时直接选一条空闲 IP。"));
+    $("#px-url").value = "";
+    await loadAll();
+  } catch (e) {
+    pxOut(noteBox("没加进去：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#px-batch-go").addEventListener("click", async () => {
+  const text = $("#px-batch").value;
+  if (!text.trim()) { pxOut(noteBox("批量框是空的。", "warn")); return; }
+  const btn = $("#px-batch-go");
+  btn.disabled = true;
+  pxOut(noteBox("正在逐行添加…"));
+  try {
+    const r = await api("/api/proxies/batch",
+                        {method: "POST", body: JSON.stringify({text: text})});
+    let html = `<div class="stats">${statBox("新增", r.n_added, r.n_added ? "ok" : "")}`
+      + `${statBox("已在池中", r.n_existed)}`
+      + `${statBox("没通过", r.n_bad, r.n_bad ? "bad" : "")}</div>`;
+    if (r.n_bad) {
+      html += noteBox(`这 ${r.n_bad} 条没进池，逐行原因：`, "bad")
+        + gridTable(["那一行", "为什么"], (r.bad || []).map(b => [b.line, b.why]));
+    }
+    if (r.n_added || r.n_existed) {
+      html += noteBox("进池的出口都是「空闲」状态 —— 去表格行里绑账号才会生效。");
+    }
+    pxOut(html);
+    await loadAll();
+  } catch (e) {
+    pxOut(noteBox("批量添加没成：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#px-auto").addEventListener("click", async () => {
+  const btn = $("#px-auto");
+  btn.disabled = true;
+  pxOut(noteBox("正在按编号顺序给裸号配出口…"));
+  try {
+    const r = await api("/api/proxies/auto-assign",
+                        {method: "POST", body: JSON.stringify({})});
+    let html = `<div class="stats">${statBox("配上", r.n_assigned || 0, r.n_assigned ? "ok" : "")}`
+      + `${statBox("还是裸号", (r.left_accounts || []).length,
+                  (r.left_accounts || []).length ? "bad" : "")}`
+      + `${statBox("跳过的废 IP", r.skipped_broken || 0, r.skipped_broken ? "warn" : "")}
+        </div>`;
+    if (r.n_assigned) {
+      html += gridTable(["号", "配到的出口"],
+        (r.assigned || []).map(x => [`#${x.account_id} ${x.platform}/${x.label}`,
+                                     `#${x.proxy_id} ${x.url}`]))
+        + noteBox("配上的都进入 48 小时预热期（预热期内只养号、不发帖）。"
+          + "这个号以后的所有请求都走这条出口。", "ok");
+    } else if (!r.bare) {
+      html += noteBox("没有裸号：所有启用的号都已经绑了出口，不用配。", "ok");
+    } else if (!r.healthy_free) {
+      html += noteBox(`有 ${r.bare} 个裸号在等，但池子里没有「空闲且测通」的出口`
+        + `（空闲 ${r.free} 条，其中 ${r.skipped_broken} 条测不通）。`
+        + "先加 IP，或把测不通的修好再点一次。", "warn");
+    }
+    if (r.skipped_broken) {
+      html += noteBox(`这 ${r.skipped_broken} 条出口测过且不通，没往号上配`
+        + "（配上去等于让号白等 48 小时预热，之后还是发不出帖）：", "warn")
+        + gridTable(["测不通的出口"], (r.skipped_broken_urls || []).map(u => [u]));
+    }
+    if ((r.left_accounts || []).length) {
+      html += noteBox("这些号还是裸号（走本机出口，多个号共用会连坐）：", "bad")
+        + gridTable(["号"], r.left_accounts.map(
+            x => [`#${x.account_id} ${x.platform}/${x.label}`]))
+        + noteBox(`原因是空闲的好出口不够（还剩 ${r.left_free} 条）。`
+          + "补 IP 后再点一次就行 —— 已经配好的号不会被重配，也不会重置预热。");
+    }
+    pxOut(html);
+    await loadAll();
+  } catch (e) {
+    pxOut(noteBox("没配上：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+// 平台一换,可选出口就得重算(别的平台占着的出口,本平台照样能用)
+$("#ac-platform").addEventListener("change", fillProxySelect);
+
+// 新号一步到位:不用先建空号再去找卡片按钮,避免客户不会接那两步。
+async function pollNewCapture(jobId) {
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const s = await api(`/api/capture/status/${jobId}`);
+      let msg = s.text || "";
+      const tail = (s.log || "").trim().split("\n").filter(Boolean)
+        .slice(-2).join(" / ");
+      if (tail) msg += " ｜ " + tail.replace(/\s+/g, " ").slice(0, 160);
+      acOut(noteBox(msg, s.state === "ok" ? "ok"
+        : (s.state === "fail" ? "bad" : "warn")));
+      if (s.state === "ok") {
+        $("#ac-label").value = "";
+        $("#ac-domain").value = "";
+        await loadAll();
+        return;
+      }
+      if (s.state === "fail") return;
+    } catch (e) {
+      acOut(noteBox("进度查询失败：" + String(e.message || e), "warn"));
+      return;
+    }
+  }
+  acOut(noteBox("等了 10 分钟还没结果。请到服务所在电脑看浏览器窗口是否还在。", "warn"));
+}
+
+$("#ac-capture").addEventListener("click", async () => {
+  const btn = $("#ac-capture");
+  btn.disabled = true;
+  acOut(noteBox("已启动：请填好平台/备注/赛道，然后看弹出的浏览器窗口登录/扫码…", "warn"));
+  try {
+    const r = await api("/api/capture/new-account", {method: "POST",
+      body: JSON.stringify({platform: $("#ac-platform").value,
+                            label: $("#ac-label").value.trim(),
+                            domain: $("#ac-domain").value.trim(),
+                            proxy_id: Number($("#ac-proxy").value) || 0,
+                            timeout: 300})});
+    await pollNewCapture(r.job_id);
+  } catch (e) {
+    acOut(noteBox("扫码没启动：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#ac-add").addEventListener("click", async () => {
+  const platform = $("#ac-platform").value;
+  const label = $("#ac-label").value.trim();
+  const domain = $("#ac-domain").value.trim();
+  const pxId = $("#ac-proxy").value;
+  if (!label) { acOut(noteBox("备注名不能空 —— 矩阵里靠它认号。", "warn")); return; }
+  const btn = $("#ac-add");
+  btn.disabled = true;
+  acOut(noteBox("正在登记…"));
+  try {
+    const r = await api("/api/accounts",
+      {method: "POST", body: JSON.stringify({platform, label, domain})});
+    let html = `<div class="stats">${statBox("已登记", "#" + r.id, "ok")}</div>`;
+    if (pxId) {
+      try {
+        await api(`/api/proxies/${pxId}/bind`,
+                  {method: "POST", body: JSON.stringify({account_id: r.id})});
+        html += noteBox(`已绑定出口 #${pxId}，进入 48 小时预热期。`, "ok");
+      } catch (e) {
+        html += noteBox(`账号 #${r.id} 建好了，但 IP 没绑上：${String(e.message || e)}`
+          + " —— 去出口池里解绑/换一条再绑。", "bad");
+      }
+    } else {
+      html += noteBox("没绑 IP：这个号走本机出口。启用账号超过 1 个就必须一号一 IP，"
+        + "否则一封全封。", "warn");
+    }
+    html += noteBox("这只是空号。要让它真能发：点这个号卡片上的「扫码登录」"
+      + "（页面里完成，不用命令行）。");
+    acOut(html);
+    $("#ac-label").value = "";
+    await loadAll();
+  } catch (e) {
+    acOut(noteBox("没登记上：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#ac-batch-go").addEventListener("click", async () => {
+  const text = $("#ac-batch").value;
+  if (!text.trim()) { acOut(noteBox("批量框是空的。", "warn")); return; }
+  const btn = $("#ac-batch-go");
+  btn.disabled = true;
+  acOut(noteBox("正在逐行登记…"));
+  try {
+    const r = await api("/api/accounts/batch",
+                        {method: "POST", body: JSON.stringify({text: text})});
+    let html = `<div class="stats">${statBox("已登记", r.n_created, r.n_created ? "ok" : "")}`
+      + `${statBox("没通过", r.n_bad, r.n_bad ? "bad" : "")}</div>`;
+    if (r.n_created) {
+      html += noteBox("建好的是「空号」：编号 "
+        + (r.created || []).map(c => "#" + c.id).join("、")
+        + " —— 还要到每个号卡片上点「扫码登录」才会活。"
+        + " 批量建空号建议只在确实没有浏览器窗口时用，正常加号直接点上面「扫码登记」。");
+    }
+    if (r.n_bad) {
+      html += noteBox(`这 ${r.n_bad} 行没登记，逐行原因：`, "bad")
+        + gridTable(["那一行", "为什么"], (r.bad || []).map(b => [b.line, b.why]));
+    }
+    acOut(html);
+    await loadAll();
+  } catch (e) {
+    acOut(noteBox("批量登记没成：" + String(e.message || e), "bad"));
+  } finally { btn.disabled = false; }
+});
+
+$("#proxies").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-px-act]");
+  if (!b) return;
+  const id = Number(b.dataset.id), act = b.dataset.pxAct;
+  b.disabled = true;
+  try {
+    if (act === "check") {
+      pxOut(noteBox("正在经这条代理量出口 IP…（几秒）"));
+      const r = await api(`/api/proxies/${id}/check`, {method: "POST"});
+      pxOut(r.ok
+        ? `<div class="stats">${statBox("出口 IP", r.ip, "ok")}</div>`
+          + noteBox("这条代理能用：上面是它给你的出口地址。绑号后记得 48h 预热。")
+        : `<div class="stats">${statBox("连续失败", r.fail_count, "bad")}</div>`
+          + noteBox(`不通：${r.reason}。常见原因：口令错 / 端口不对 / 上游挂了 / 需白名单。`,
+                    "bad"));
+      await loadAll();
+    } else if (act === "unbind") {
+      const r = await api(`/api/proxies/${id}/unbind`, {method: "POST"});
+      pxOut(noteBox(r.was_bound
+        ? `已解绑。账号 #${r.account_id} 现在走本机出口 —— 记得给它换一条。`
+        : "这条本来就没绑号。", r.was_bound ? "warn" : ""));
+      await loadAll();
+    } else if (act === "del") {
+      if (!confirm(`删除出口 #${id}？绑着账号的会拒绝删除（要先解绑）。`)) return;
+      await api(`/api/proxies/${id}`, {method: "DELETE"});
+      pxOut(noteBox(`出口 #${id} 已删除。`));
+      await loadAll();
+    }
+  } catch (err) {
+    pxOut(noteBox("这次没成：" + String(err.message || err), "bad"));
+  } finally { b.disabled = false; }
+});
+
+// --------------------------------------------- 账号卡片上的操作(2026-10-31)
+// ★ 每个动作都只作用在**被点的那一个号**上,结果也只写回那张卡的
+//   `.acc-msg` —— 以前所有账号共用一个 #ac-out,改 3 号却提示在 5 号旁边,
+//   谁也说不清刚才那下落到了谁身上。
+$("#accounts").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-acc-act]");
+  if (!b) return;
+  const id = Number(b.dataset.id), act = b.dataset.accAct;
+  const acc = (LAST.accs || []).find(a => a.id === id);
+  if (!acc) return;
+
+  // 展开/收起抽屉:纯前端,不打接口
+  if (act === "panel") {
+    if (ACCUI.open.has(id)) ACCUI.open.delete(id);
+    else ACCUI.open.add(id);
+    renderAccounts(LAST.accs);
+    if (ACCUI.open.has(id) && b.dataset.focus === "proxy") {
+      const sel = document.querySelector(
+        `.acc-panel[data-panel="${id}"] select[data-f="proxy"]`);
+      if (sel) sel.focus();
+    }
+    return;
+  }
+
+  b.disabled = true;
+  try {
+    if (act === "save") {
+      const d = ACCUI.draft[id] || {};
+      const body = {};
+      if (d.label !== undefined && d.label.trim() && d.label.trim() !== acc.label) {
+        body.label = d.label.trim();
+      }
+      if (d.domain !== undefined && d.domain !== (acc.domain || "")) body.domain = d.domain;
+      if (d.personas !== undefined && d.personas.trim()
+          && d.personas.trim() !== (acc.personas || "")) body.personas = d.personas.trim();
+      if (!Object.keys(body).length) {
+        setAccMsg(id, "没有改动（备注名不能为空）。", "warn");
+        return;
+      }
+      const r = await api(`/api/accounts/${id}`,
+                          {method: "PATCH", body: JSON.stringify(body)});
+      delete ACCUI.draft[id];
+      setAccMsg(id, `已保存：${(r.changed || []).join("、") || "无变化"}。`, "ok");
+      await loadAll();
+    } else if (act === "proxy-save") {
+      const sel = document.querySelector(
+        `.acc-panel[data-panel="${id}"] select[data-f="proxy"]`);
+      const pid = sel ? sel.value : "";
+      if (!pid) {
+        const r = await api(`/api/accounts/${id}/proxy`,
+                            {method: "POST", body: JSON.stringify({url: ""})});
+        setAccMsg(id, `已解绑出口（解开 ${r.unbound} 条）—— 这个号现在走本机出口，`
+          + "多号共用会连坐。", "warn");
+      } else {
+        const r = await api(`/api/proxies/${pid}/bind`,
+                            {method: "POST", body: JSON.stringify({account_id: id})});
+        setAccMsg(id, `已绑出口 #${pid}`
+          + (r.warmup_until ? `，预热到 ${fmtTime(r.warmup_until)}` : "")
+          + "：预热期内只养号、不发帖。", "ok");
+      }
+      await loadAll();
+    } else if (act === "unbind") {
+      const r = await api(`/api/accounts/${id}/proxy`,
+                          {method: "POST", body: JSON.stringify({url: ""})});
+      setAccMsg(id, `已解绑（解开 ${r.unbound} 条）—— 现在走本机出口，`
+        + "多个号共用会连坐。", "warn");
+      await loadAll();
+    } else if (act === "targets-save") {
+      const inp = document.querySelector(
+        `.acc-panel[data-panel="${id}"] input[data-f="targets"]`);
+      const list = (inp ? inp.value : "").split(/[,，\s]+/)
+        .map(s => s.trim()).filter(Boolean).slice(0, 20);
+      const r = await api(`/api/accounts/${id}/targets`,
+                          {method: "POST", body: JSON.stringify(list)});
+      ACCUI.targets[id] = list.join(",");
+      if (ACCUI.draft[id]) delete ACCUI.draft[id].targets;
+      setAccMsg(id, list.length
+        ? `目标位已存 ${r.count} 个。`
+        : "目标位清空了 —— 养号时会从公域自动补（少于 5 个就补）。",
+        list.length ? "ok" : "warn");
+    } else if (act === "capture") {
+      const r = await api(`/api/capture/account/${id}`,
+        {method: "POST", body: JSON.stringify({timeout: 300})});
+      setAccMsg(id, r.text + " 页面正在自动等结果（最多 5 分钟）…", "warn");
+      pollCapture(r.job_id, id);   // 不 await:按钮要立刻恢复,进度走轮询
+    } else if (act === "relogin") {
+      const r = await api(`/api/accounts/${id}/relogin`, {method: "POST"});
+      setAccMsg(id, "已记下「这个号刚重新登录过」："
+        + `状态回到 ${STATE_CN[r.state] || r.state}，可以重新排队了。`, "ok");
+      await loadAll();
+    } else if (act === "right-save") {
+      // ★ 权限档是**意愿/资质**,不是平台反馈 —— 所以允许人直接改。
+      //   改完必须重拉:卡片上显示的是生效值,而生效值要按当前通道算。
+      const sel = document.querySelector(
+        `.acc-panel[data-panel="${id}"] select[data-f="publish_right"]`);
+      const v = sel ? sel.value : "auto";
+      await api(`/api/accounts/${id}`,
+                {method: "PATCH", body: JSON.stringify({publish_right: v})});
+      if (ACCUI.draft[id]) delete ACCUI.draft[id].publish_right;
+      setAccMsg(id, `发布权限档 → 「${RIGHT_CN[v] || v}」` + (
+        v === "none" ? "：这个号不会再被排期。未实名的号发不出去，排给它只是烧额度。"
+        : v === "draft" ? "：只建草稿，需要你到平台后台点「发表」（要整机走开放接口）。"
+        : v === "full" ? "：直接发表（前提是这个号在平台上真的能发）。"
+        : "：按当前通道能力自动判断。"), v === "none" ? "warn" : "ok");
+      await loadAll();
+    } else if (act === "reauth") {
+      // ★ 授权 URL 由后端拼:`app_key` 在 .env 里,前端拿不到也不该拿。
+      //   拼错的授权页只会回 21322,人会以为号坏了。
+      const d = await api("/api/channels");
+      const row = (d.items || []).find(x => x.platform === acc.platform) || {};
+      if (!row.auth_url) {
+        setAccMsg(id, acc.platform === "weibo"
+          ? "还没配微博应用的 App Key（.env 的 WEIBO_OPEN_APP_KEY）—— 配好再点这个按钮。"
+          : "这个平台没有开放接口通道，不存在「重新授权」这条路。", "warn");
+        return;
+      }
+      window.open(row.auth_url, "_blank", "noopener");
+      const panel = document.querySelector(`.acc-panel[data-panel="${id}"]`);
+      if (panel && !ACCUI.open.has(id)) {
+        const btn = document.querySelector(
+          `[data-acc-act="panel"][data-id="${id}"]`);
+        if (btn) btn.click();
+      }
+      const codeBox = panel && panel.querySelector(
+        `input[data-f="oauthcode"][data-id="${id}"]`);
+      if (codeBox) setTimeout(() => codeBox.focus(), 120);
+      setAccMsg(id, "已打开授权页：用这个号登录并点授权 → 从回调地址复制 code= 后面那串"
+        + " → 填到下面「回调地址里的 code」→ 点「粘贴 code 落库」，全程不用命令行。", "ok");
+    } else if (act === "oauth-save") {
+      const panel = document.querySelector(`.acc-panel[data-panel="${id}"]`);
+      const box = panel && panel.querySelector(
+        `input[data-f="oauthcode"][data-id="${id}"]`);
+      const code = box ? box.value.trim() : "";
+      if (!code) {
+        setAccMsg(id, "先填 code：授权后浏览器跳回的地址栏里 code= 后面那一串。", "warn");
+        return;
+      }
+      try {
+        const r = await api(`/api/accounts/${id}/oauth`,
+          {method: "POST", body: JSON.stringify({code})});
+        if (box) box.value = "";
+        let msg = `授权成功：token 已加密落库，有效期约 ${r.days} 天。`;
+        if (r.warn) msg += " 提醒：" + r.warn;
+        setAccMsg(id, msg, r.warn ? "warn" : "ok");
+        await loadAll();
+      } catch (err) {
+        setAccMsg(id, "回填失败：" + String(err.message || err), "bad");
+      }
+    } else if (act === "profile") {
+      const r = await api(`/api/accounts/${id}/profile`);
+      let pool = [];
+      try { pool = JSON.parse(r.target_pool || "[]") || []; } catch (err) { pool = []; }
+      let tags = [];
+      try { tags = JSON.parse(r.tags || "[]") || []; } catch (err) { tags = []; }
+      ACCUI.targets[id] = pool.join(",");
+      const inp = document.querySelector(
+        `.acc-panel[data-panel="${id}"] input[data-f="targets"]`);
+      const dirty = ACCUI.draft[id] && ACCUI.draft[id].targets !== undefined;
+      if (inp && !dirty) inp.value = ACCUI.targets[id];
+      const el = document.getElementById("acc-prof-" + id);
+      if (el) {
+        el.innerHTML = [
+          ["领域", r.domain || "—"], ["人格", r.personas || "—"],
+          ["作息", ({day: "白天活跃", early: "早起型", night: "夜猫子"})[r.chronotype]
+                   || r.chronotype || "—"],
+          ["一致性", r.consistency_score === null || r.consistency_score === undefined
+                     ? "—" : Number(r.consistency_score).toFixed(2)],
+          ["标签", tags.length ? tags.join("、") : "—"],
+          ["目标位", pool.length ? `${pool.length} 个` : "0 个（养号自动补）"],
+        ].map(p => `<div class="kv"><span>${esc(p[0])}</span><b>${esc(p[1])}</b></div>`)
+         .join("");
+      }
+    } else if (act === "cred-save") {
+      const inp = document.querySelector(
+        `.acc-panel[data-panel="${id}"] input[data-f="cred"]`);
+      const v = inp ? inp.value.trim() : "";
+      if (!v) { setAccMsg(id, "凭据是空的，没保存。", "warn"); return; }
+      const cr = PLAT_CRED[acc.platform] || ["cookie", "Cookie"];
+      const r = await api(`/api/accounts/${id}/credential`,
+                          {method: "POST", body: JSON.stringify({kind: cr[0], value: v})});
+      if (inp) inp.value = "";
+      setAccMsg(id, `凭据已加密入库（${cr[1]}）。登录现场 IP：${r.ip || "—"}。`, "ok");
+      await loadAll();
+    } else if (act === "reinstated") {
+      // ★ 不直接置 healthy:解封初期常有观察期,一次"我以为好了"就满速发帖
+      //   等于把钱押回同一张牌桌(2026-11-09 知乎停用复盘)。这里只落到 unknown,
+      //   由下一轮真实动作洗白。
+      if (!confirm(`确认「#${id} ${acc.label || ""}」已经申诉/解封通过？\n\n`
+        + "点完状态会回到「未知」，需要一轮养号里有个动作成功才会变回健康。")) return;
+      const r = await api(`/api/accounts/${id}/reinstated`, {method: "POST"});
+      setAccMsg(id, `已记下解封：状态 → ${STATE_CN[r.state] || r.state}。`
+        + "接下来靠真实动作洗白，别急着满速发。", "warn");
+      await loadAll();
+    }
+  } catch (err) {
+    setAccMsg(id, "这次没成：" + String(err.message || err), "bad");
+  } finally { b.disabled = false; }
+});
+
+// 启用/停用开关
+$("#accounts").addEventListener("change", async (e) => {
+  const cb = e.target.closest('input[data-acc-act="toggle"]');
+  if (!cb) return;
+  const id = Number(cb.dataset.id), to = cb.checked;
+  cb.disabled = true;
+  try {
+    await api(`/api/accounts/${id}`,
+              {method: "PATCH", body: JSON.stringify({enabled: to})});
+    setAccMsg(id, to ? "已启用：重新参与养号与发帖。"
+      : "已停用：不再参与养号与发帖，历史数据与养号分保留。", to ? "ok" : "warn");
+    await loadAll();
+  } catch (err) {
+    cb.checked = !to;
+    setAccMsg(id, "没改成：" + String(err.message || err), "bad");
+    cb.disabled = false;
+  }
+});
+
+// 输入即存草稿(自动刷新重绘后,人正在填的内容不会丢)
+$("#accounts").addEventListener("input", (e) => {
+  const el = e.target.closest("[data-f]");
+  if (!el) return;
+  const id = Number(el.dataset.id), f = el.dataset.f;
+  if (f === "cred") return;                        // 凭据不进草稿,免得回显
+  (ACCUI.draft[id] = ACCUI.draft[id] || {})[f] = el.value;
+});
+
+// 平台筛选 / 搜索 / 全部展开
+$("#acc-plats").addEventListener("click", (e) => {
+  const c = e.target.closest("button[data-plat]");
+  if (!c) return;
+  ACCUI.plat = c.dataset.plat || "";
+  renderAccounts(LAST.accs);
+});
+$("#acc-kw").addEventListener("input", (e) => {
+  ACCUI.kw = e.target.value;
+  renderAccounts(LAST.accs);
+});
+$("#acc-open-all").addEventListener("click", () => {
+  (LAST.accs || []).forEach(a => ACCUI.open.add(a.id));
+  renderAccounts(LAST.accs);
+});
+$("#acc-close-all").addEventListener("click", () => {
+  ACCUI.open.clear();
+  renderAccounts(LAST.accs);
+});
+
+
+function renderJobs(d) {
+  const rows = d.items || [];
+  $("#jobs").innerHTML = `<table><thead><tr><th>作业</th><th>周期(分)</th>
+    <th>上次运行</th><th>状态</th></tr></thead><tbody>` + rows.map(j =>
+      `<tr><td>${esc(j.job)}</td><td>${j.expect_min}</td><td>${fmtTime(j.last_run_at)}</td>
+       <td>${j.stalled ? '<span class="tag bad">停滞 ' + j.gap_min + ' 分</span>'
+                       : '<span class="tag ok">正常</span>'}</td></tr>`).join("")
+    + "</tbody></table>"
+    // ★ 2026-10-24 夜审第 5 轮:这里原来是 `(d.stalled_count ? "" : "")` ——
+    //   两个分支都是空串的死表达式(读了键、结果丢弃,"半假接线"族)。
+    //   停滞数是这个面板唯一的总览信号,给它一句人话:有停滞就说有几个,
+    //   没有就闭嘴(每行的标签已经说了"正常")。
+    + (d.stalled_count
+        ? noteBox(`${d.stalled_count} 个作业停滞（该来没来）—— 调度可能卡住了，去「告警」看一眼。`, "warn")
+        : "");
+}
+
+// 养号与发帖风险提醒(2026-12-01):动态风险默认展开,静态红线折叠收起。
+// ★ 判据全在后端复用告警/供给/风控的同一套函数,这里只负责翻译成人话,
+//   不许在前端另算一遍日限或水位 —— 两处尺度漂移比不显示更糟。
+function renderRiskNotice(d) {
+  const box = $("#risknotice");
+  if (!d || !d.redlines) { box.innerHTML = '<div class="empty">风险提醒加载失败。</div>'; return; }
+  const live = d.live || [];
+  const hint = $("#risknotice-hint");
+  if (hint) hint.textContent = live.length
+    ? `（当前 ${d.active_count} 项待处理，下面是不能碰的红线）`
+    : "（当前没有待处理风险，下面是不能碰的红线）";
+
+  let html = "";
+  if (live.length) {
+    html += live.map(x => {
+      const cls = x.level === "critical" ? "bad" : (x.level === "warning" ? "warn" : "");
+      const tag = x.level === "critical" ? "严重" : (x.level === "warning" ? "注意" : "提示");
+      return `<div class="risk-live ${cls}">
+        <div class="rl-hd"><b>${esc(x.label)}</b>
+          <span class="tag ${cls}">${tag}</span>
+          <span class="hint">${x.count} 项</span></div>
+        <div class="rl-msg">${esc(x.message)}</div></div>`;
+    }).join("");
+  } else {
+    html += '<div class="risk-live"><div class="rl-msg">'
+      + '当前没有待处理的风险告警。养号与发帖按下面的红线跑即可。</div></div>';
+  }
+  if (d.supply_note) html += `<div class="note warn">${esc(d.supply_note)}</div>`;
+
+  const rules = (arr) => (arr || []).map(r =>
+    `<div class="risk-rule"><b>${esc(r.title)}</b><p>${esc(r.detail)}</p></div>`).join("");
+  html += `<details style="margin-top:10px"><summary class="hint" style="cursor:pointer">
+    ＋ 展开：养号 / 发帖红线（写死的安全线，任何档位都不要试图突破）</summary>
+    <div class="risk-rules" style="margin-top:10px">
+      <div><b class="hint">养号</b><div class="risk-rules" style="margin-top:6px">${rules((d.redlines || {}).warm)}</div></div>
+      <div><b class="hint">发帖</b><div class="risk-rules" style="margin-top:6px">${rules((d.redlines || {}).post)}</div></div>
+    </div></details>`;
+  box.innerHTML = html;
+}
+
+function renderAlerts(d) {
+  const rows = d.items || [];
+  if (!rows.length) { $("#alerts").innerHTML = '<div class="empty">没有未恢复的告警。</div>'; return; }
+  $("#alerts").innerHTML = `<table><thead><tr><th>级别</th><th>类型</th><th>对象</th>
+    <th>消息</th><th>次数</th><th>最近</th></tr></thead><tbody>` + rows.map(a =>
+      `<tr><td><span class="tag ${a.level === "critical" ? "bad" : "warn"}">${esc(a.level)}</span></td>
+       <td>${esc(a.kind)}</td><td>${esc(a.key)}</td><td>${esc(a.message)}</td>
+       <td>${a.count}</td><td>${fmtTime(a.last_at)}</td></tr>`).join("") + "</tbody></table>";
+}
+
+// 任务:列表 + **单条手动发布**(2026-11-19 补)
+// ★ 以前这里是纯只读表 —— 定时任务失败后页面上没有任何"重发"入口,只能
+//   等下一轮排期,人在看板上看到 failed 却动不了。发布端点一直是通的
+//   (`POST /api/pipeline/publish/{id}`),纯前端漏接。
+const TASK_ST_CN = {pending: "待发", scheduled: "已排期", running: "发送中",
+                    done: "已发", failed: "失败", cancelled: "已取消"};
+function renderTasks(d) {
+  const rows = d.items || [];
+  if (!rows.length) { $("#tasks").innerHTML = '<div class="empty">还没有发帖任务。</div>'; return; }
+  $("#tasks").innerHTML = `<table><thead><tr><th>#</th><th>账号</th><th>物料</th>
+    <th>状态</th><th>计划时间</th><th>失败原因</th><th>操作</th></tr></thead><tbody>`
+    + rows.map(t => {
+      const st = t.status || "";
+      // 已发的不能再发(会重复);发送中的不让点(会并发);其余都可手动推一次
+      const canGo = st !== "done" && st !== "running" && st !== "cancelled";
+      return `<tr><td>${t.id}</td><td>${t.account_id}</td><td>${t.material_id}</td>
+       <td><span class="tag ${st === "done" ? "ok" : (st === "failed" ? "bad" : "")}">${esc(TASK_ST_CN[st] || st)}</span></td>
+       <td>${fmtTime(t.scheduled_at)}</td><td>${esc(t.fail_reason || "")}</td>
+       <td>${canGo
+         ? `<button class="sm" data-task-act="publish" data-id="${t.id}">立即发布</button>`
+         : `<span class="hint">—</span>`}</td></tr>`;
+    }).join("") + "</tbody></table>";
+}
+
+// 任务的按钮走事件委托:面板每 30s 重绘,绑在按钮上会随重绘丢监听
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest && e.target.closest("button[data-task-act]");
+  if (!btn) return;
+  const id = btn.dataset.id;
+  if (!confirm(`立即执行任务 #${id}？\n\n会真实发出去（同样过门禁），不是演练。`)) return;
+  btn.disabled = true;
+  const old = btn.textContent;
+  btn.textContent = "发送中…";
+  try {
+    const r = await api(`/api/pipeline/publish/${id}`, {method: "POST"});
+    setOut(`手动发布 #${id}`,
+      (r.ok ? noteBox("已发出:" + String(r.url || ""), "ok")
+            : noteBox("没发成:" + String(r.error || r.status || "见原始返回"), "bad"))
+      + resGeneric(r), r);
+  } catch (err) {
+    setOut(`手动发布 #${id}`, noteBox("请求失败:" + String(err.message || err), "bad"));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+    await loadAll();
+  }
+});
+
+function fmtViews(p, m) {
+  // views=0 对微博(旧数据)/知乎是"平台不公开或未采"，不是"没人看" ——
+  // 直接显示 0 会误导回流判据。贴吧的 0 是真 0。
+  if (!m) return "—";
+  if (!m.views && p.platform !== "tieba") return '<span class="tag warn" title="平台不公开或旧数据未采">不公开</span>';
+  return Number(m.views).toLocaleString("zh-CN");
+}
+
+function fmtKind(p) {
+  // 回答/文章同占知乎 24h 那 1 条名额，这里只标形态，不暗示额外额度。
+  if (p.platform === "zhihu") {
+    const k = p.kind === "answer" ? "回答" : (p.kind === "article" ? "文章" : "—");
+    return `<span class="tag ${p.kind === "answer" ? "ok" : ""}" title="与文章同占 24h 名额">${k}</span>`;
+  }
+  return "—";
+}
+
+function renderPosts(d) {
+  const rows = d.items || [];
+  if (!rows.length) { $("#posts").innerHTML = '<div class="empty">还没发过帖。</div>'; return; }
+  $("#posts").innerHTML = `<table><thead><tr><th>#</th><th>平台</th><th>形式</th><th>链接</th>
+    <th>存活</th><th>浏览</th><th>回复</th><th>赞</th><th>发布时间</th></tr></thead><tbody>` + rows.map(p => {
+      const m = p.metric;
+      return `<tr><td>${p.id}</td><td>${esc(p.platform)}</td><td>${fmtKind(p)}</td>
+       <td><a href="${esc(p.url)}" target="_blank" rel="noopener">${esc(String(p.url || "").slice(0, 52))}</a></td>
+       <td>${p.alive ? (p.probe_state
+             ? '<span class="tag warn">存活·探测未知(' + esc(p.probe_state) + ')</span>'
+             : '<span class="tag ok">存活</span>')
+                     : '<span class="tag bad">' + esc(p.death_reason || "已死") + '</span>'}</td>
+       <td>${fmtViews(p, m)}</td>
+       <td>${m ? Number(m.replies || 0) : "—"}</td>
+       <td>${m ? Number(m.likes || 0) : "—"}</td>
+       <td>${fmtTime(p.published_at)}</td></tr>`;
+    }).join("") + "</tbody></table>";
+}
+
+function renderPanHealth(d) {
+  const rows = (d && d.checks) || [];
+  $("#panhealth-sum").textContent = d ? d.summary || "" : "";
+  if (!rows.length) { $("#panhealth").innerHTML = '<div class="empty">自检没返回结果。</div>'; return; }
+  $("#panhealth").innerHTML = `<table><thead><tr><th>结果</th><th>检查项</th>
+    <th>说明</th></tr></thead><tbody>` + rows.map(c =>
+      `<tr><td><span class="tag ${c.ok ? "ok" : (c.level === "critical" ? "bad" : "warn")}">${c.ok ? "正常" : esc(c.level)}</span></td>
+       <td>${esc(c.key)}</td><td>${esc(c.message)}</td></tr>`).join("")
+    + "</tbody></table>";
+}
+
+// ---------------------------------------------- 素材池 / 决策 / 资源库 / 设置
+// ★ 这四块 2026-11-19 补:后端接口一直是通的(views.py 的 /materials、
+//   /decisions、pipeline.py 的 /pan/library, system.py 的 /settings/*),
+//   但页面上一个入口都没有 —— "后端有、前端没按钮"等于没做。
+// ★ 状态取值以**库里的真实值**为准(models.py 注释写 `discarded`,但库里
+//   实际用的是 `dead` —— 注释和实现不一致,按实测的来)
+const MAT_ST_CN = {pending: "待发", used: "已用", dead: "已弃", discarded: "已弃"};
+function renderMaterials(d) {
+  const rows = (d && d.items) || [];
+  if (!rows.length) {
+    $("#materials").innerHTML = '<div class="empty">这个筛选下没有素材。'
+      + '先点上面「生成物料」，或换个状态看。</div>';
+    return;
+  }
+  $("#materials").innerHTML = `<table><thead><tr><th>#</th><th>标题</th>
+    <th>赛道</th><th>人格</th><th>状态</th><th>质量</th><th>AI分</th><th>用过</th><th>字数</th><th>带链</th>
+    <th>生成时间</th><th>操作</th></tr></thead><tbody>` + rows.map(m => {
+      // 文案质量分(2026-11-27):hover 看扣在哪,一眼能挑出要重写的稿
+      const q = m.quality || {};
+      const qc = q.level === "good" ? "ok" : (q.level === "poor" ? "bad" : "warn");
+      const qt = (q.issues || []).map(x => `${x.kind} -${x.deduct}`).join("、");
+      return `<tr><td>${m.id}</td><td title="${esc(m.title)}">${esc(m.title)}</td>
+       <td>${esc(m.domain || "—")}</td><td>${esc(m.persona || "—")}</td>
+       <td><span class="tag ${m.state === "pending" ? "ok"
+          : (m.state === "dead" || m.state === "discarded" ? "bad" : "")}">${esc(MAT_ST_CN[m.state] || m.state)}</span></td>
+       <td><span class="tag ${qc}" title="${esc(qt || "无扣分")}">${q.score != null ? q.score : "—"}</span></td>
+       <td><span class="tag ${m.llm_score == null ? "" : (m.llm_score >= 80 ? "ok" : (m.llm_score < 60 ? "bad" : "warn"))}"
+         title="${esc((m.llm_reasons || []).join("、") || (m.llm_score == null ? "还没评过，点上面「AI 评分」" : "无扣分点"))}">${m.llm_score == null ? "未评" : m.llm_score}</span></td>
+       <td>${m.used_count || 0}</td><td>${m.body_len || 0}</td>
+       <td>${m.pan_link_id ? "是" : "—"}</td>
+       <td>${fmtTime(m.created_at)}</td>
+       <td><button class="ghost sm edit-open" data-id="${m.id}">编辑</button></td></tr>`;
+    }).join("") + "</tbody></table>";
+  // 编辑入口(2026-11-27)：列表只回正文长度，点开才按 id 取全文。
+  $("#materials").querySelectorAll(".edit-open").forEach(btn =>
+    btn.addEventListener("click", () => openMaterialEdit(Number(btn.dataset.id))));
+}
+
+// --------------------------------------------- 供给水位(2026-11-19 补)
+// ★ 这一块回答的不是"有多少素材",是"**还剩几天**"。补料器要等库存 <3 条
+//   才动,3 条 ≈ 2 天 —— 到这个数才补,任何一天补料失败就直接断供。而断供
+//   的表现是 publish 作业"正常执行、发布 0 条",日志一片安宁,所以必须提前看见。
+const SUPPLY_CLS = {ok: "ok", tight: "warn", starved: "bad", idle: ""};
+
+function renderSupply(d) {
+  const items = (d && d.items) || [];
+  const note = (d && d.note)
+    ? `<div class="hint" style="margin-bottom:8px">${esc(d.note)}</div>` : "";
+  if (!items.length) {
+    $("#supply").innerHTML = note + '<div class="empty">没有固定赛道的账号 ——'
+      + ' 水位是按「账号赛道 × 近 14 天实际发布」算的，先给账号配赛道。</div>';
+    return;
+  }
+  const w = Number(d.warn_days || 0), c = Number(d.critical_days || 0);
+  const head = `<div style="margin-bottom:8px">整体
+    <span class="tag ${SUPPLY_CLS[d.overall] || ""}">${esc(d.overall_cn || d.overall)}</span>
+    <span class="hint">　偏紧线 ${w} 天 / 断供线 ${c} 天 · 按近 ${d.window_days} 天实际发布算</span></div>`;
+  const body = items.map(i => `<tr>
+      <td>${esc(i.domain)}</td>
+      <td>${esc(PLAT_CN[i.platform] || i.platform)}</td>
+      <td>${i.accounts}</td>
+      <td>${i.stock}</td>
+      <td>${i.published}</td>
+      <td>${i.daily}</td>
+      <td>${i.days_left === null || i.days_left === undefined
+        ? '<span class="hint" title="近 14 天这个组合一条没发，测不出消耗速度 —— 不据此报断供">无消耗</span>'
+        : i.days_left}</td>
+      <td><span class="tag ${SUPPLY_CLS[i.level] || ""}">${esc(i.level_cn || i.level)}</span></td>
+    </tr>`).join("");
+  const unused = (d.unused_domains || []).length
+    ? `<div class="hint" style="margin-top:8px">库里还有料、但<b>没有任何账号要</b>的赛道：
+        ${d.unused_domains.map(esc).join("、")} —— 采了不发等于白采，
+        要么给号加这个赛道，要么停掉对应关键词。</div>` : "";
+  $("#supply").innerHTML = note + head
+    + `<table><thead><tr><th>赛道</th><th>平台</th><th>账号</th>
+       <th>待用素材</th><th>近 ${d.window_days} 天发出</th><th>日均</th>
+       <th>可支撑(天)</th><th>状态</th></tr></thead><tbody>` + body
+    + "</tbody></table>" + unused;
+}
+
+function renderDecisions(d) {
+  const rows = (d && d.items) || [];
+  if (!rows.length) {
+    $("#decisions").innerHTML = '<div class="empty">还没有决策记录 —— '
+      + 'Agent 至少跑过一轮计划才会有。</div>';
+    return;
+  }
+  $("#decisions").innerHTML = `<table><thead><tr><th>时间</th><th>物料</th>
+    <th>账号</th><th>目标位</th><th>时段</th><th>分数</th><th>规则</th>
+    <th>LLM 建议（只入库不执行）</th></tr></thead><tbody>` + rows.map(x => {
+      // suggestion 是自由结构:能读 direction/confidence 就展示,读不出就截断原文
+      let sug = "—";
+      if (x.suggestion) {
+        const s = x.suggestion;
+        sug = (s.direction !== undefined
+          ? String(s.direction) + (s.confidence !== undefined
+              ? `（置信 ${Number(s.confidence).toFixed(2)}）` : "")
+          : (s.raw || JSON.stringify(s))).slice(0, 90);
+      }
+      return `<tr><td>${fmtTime(x.ts)}</td><td>${x.material_id || "—"}</td>
+       <td>${x.account_id || "—"}</td>
+       <td>${x.target_id === null || x.target_id === undefined ? "—" : x.target_id}</td>
+       <td>${x.slot}</td><td>${Number(x.score || 0).toFixed(2)}</td>
+       <td>${x.heuristic ? "规则" : "采样"}</td>
+       <td title="${esc(sug)}">${esc(sug)}</td></tr>`;
+    }).join("") + "</tbody></table>";
+}
+
+function renderPanLibrary(d) {
+  if (!d) { $("#panlib").innerHTML = '<div class="empty">没拿到资源库数据。</div>'; return; }
+  // ★ 真实返回是 per_kind(不是 kinds/by_kind —— 第一次按猜的写,页面空白):
+  //   {"per_kind":{"baidu":{"files":2430,"size":…},"quark":{…}},
+  //    "total_files":5144,"total_size":…,"shares":354,"shared_across_pans":0}
+  const kinds = d.per_kind || d.kinds || d.by_kind || {};
+  const keys = Object.keys(kinds);
+  const PAN_CN = {baidu: "百度网盘", quark: "夸克网盘", xunlei: "迅雷"};
+  const gb = (n) => {
+    const v = Number(n || 0);
+    if (!v) return "—";
+    return v > 1073741824 ? (v / 1073741824).toFixed(2) + " GB"
+                          : (v / 1048576).toFixed(1) + " MB";
+  };
+  let body = `<div class="stats">`
+    + statBox("索引文件", d.total_files || 0)
+    + statBox("总体积", gb(d.total_size))
+    + statBox("我们建过的链", d.shares || 0)
+    + statBox("跨盘重复", d.shared_across_pans || 0,
+              d.shared_across_pans ? "warn" : "ok")
+    + `</div>`;
+  if (keys.length) {
+    body += `<table><thead><tr><th>盘</th><th>索引文件数</th><th>体积</th></tr></thead><tbody>`
+      + keys.map(k => {
+        const v = kinds[k] || {};
+        return `<tr><td>${esc(PAN_CN[k] || k)}</td>
+         <td>${v.files || 0}</td><td>${gb(v.size)}</td></tr>`;
+      }).join("") + `</tbody></table>`;
+  }
+  if (d.shared_sample && d.shared_sample.length) {
+    body += noteBox("跨盘重复样例：" + d.shared_sample.slice(0, 3).join("、"),
+                    "warn");
+  }
+  if (!d.total_files) {
+    body += noteBox("索引是空的 —— 点上面「重建索引」扫一遍。不建索引就判不了"
+      + "「我有没有」，每条链都会老老实实转一遍。", "warn");
+  }
+  $("#panlib").innerHTML = body;
+}
+
+function renderRisk(d) {
+  if (!d) { $("#risk").innerHTML = '<div class="empty">没拿到风控参数。</div>'; return; }
+  const vals = d.values || {};
+  const keys = Object.keys(vals);
+  $("#risk").innerHTML = `<div class="sec">风控参数（冻结，不可改）</div>`
+    + (keys.length
+      ? `<table><thead><tr><th>参数</th><th>当前值</th></tr></thead><tbody>`
+        + keys.map(k => {
+            const v = vals[k];
+            const txt = (v === null || v === undefined) ? "—"
+              : (typeof v === "object" ? JSON.stringify(v) : String(v));
+            return `<tr><td>${esc(k)}</td><td>${esc(txt)}</td></tr>`;
+          }).join("") + `</tbody></table>`
+      : '<div class="empty">没有返回风控字段。</div>');
+}
+
+function renderAgentSettings(d) {
+  if (!d) { $("#agentset").innerHTML = '<div class="empty">没拿到自主度设置。</div>'; return; }
+  const lv = d.levels || {};
+  const cur = d.current || "—";
+  $("#agentset").innerHTML = `<div class="sec">决策自主度（当前 ${esc(cur)}，默认 ${esc(d.default || "—")}）</div>`
+    + `<table><thead><tr><th>档位</th><th>名称</th><th>自动选料/位/时</th>
+       <th>自动定账号</th><th>说明</th></tr></thead><tbody>`
+    + Object.keys(lv).map(k => {
+        const v = lv[k] || {};
+        return `<tr${k === cur ? ' style="font-weight:600"' : ""}>
+         <td>${esc(k)}${k === cur ? " ← 当前" : ""}</td>
+         <td>${esc(v.name || "")}</td>
+         <td>${v.auto_pick ? "是" : "否"}</td>
+         <td>${v.auto_account ? "是" : "否"}</td>
+         <td>${esc(v.desc || "")}</td></tr>`;
+      }).join("") + `</tbody></table>`
+    + noteBox(d.note || "");
+}
+
+// 素材池筛选/刷新
+$("#mat-refresh").addEventListener("click", async () => {
+  const st = $("#mat-state").value;
+  try {
+    renderMaterials(await api("/api/materials?limit=50"
+      + (st ? "&state=" + encodeURIComponent(st) : "")));
+  } catch (e) {
+    $("#materials").innerHTML = '<div class="empty">加载失败：'
+      + esc(String(e.message || e)) + '</div>';
+  }
+});
+$("#mat-state").addEventListener("change", () => $("#mat-refresh").click());
+
+// AI 评分(2026-11-27)：手动批量给未评过的物料打分，结果落库。
+// ★ 评分不参与发布门禁 —— 它是给人看和给选题排序的，拿修辞偏好当
+//   发帖门槛会把素材池饿死。所以这里只是"点一下看看分数"。
+$("#mat-judge").addEventListener("click", async () => {
+  const btn = $("#mat-judge");
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = "评分中…";
+  try {
+    const r = await api("/api/pipeline/materials/judge", {method: "POST"});
+    btn.textContent = "已评 " + r.scored + " 条";
+    $("#mat-refresh").click();
+  } catch (e) {
+    btn.textContent = "评分失败";
+    console.error("AI 评分失败", e);
+  }
+  setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 2200);
+});
+
+// 逐条编辑正文(2026-11-27)。列表不回全文，点「编辑」才按 id 取。
+let editMaterialId = null;
+async function openMaterialEdit(id) {
+  editMaterialId = id;
+  $("#edit-id").textContent = "#" + id;
+  $("#edit-state").textContent = "加载中…";
+  try {
+    const d = await api(`/api/materials/${id}`);
+    if (!d.id) throw new Error("物料不存在");
+    $("#edit-title").value = d.title || "";
+    $("#edit-body").value = d.body || "";
+    $("#edit-state").textContent = "";
+    $("#edit-layer").classList.add("on");
+    $("#edit-body").focus();
+  } catch (e) {
+    $("#edit-state").textContent = "加载失败：" + (e.message || e);
+  }
+}
+$("#edit-close").addEventListener("click", () => $("#edit-layer").classList.remove("on"));
+$("#edit-save").addEventListener("click", async () => {
+  if (!editMaterialId) return;
+  const btn = $("#edit-save"), old = btn.textContent;
+  btn.disabled = true; btn.textContent = "保存中…";
+  $("#edit-state").textContent = "";
+  try {
+    const r = await api(`/api/pipeline/materials/${editMaterialId}/edit`, {
+      method: "POST",
+      body: JSON.stringify({
+        title: $("#edit-title").value, body: $("#edit-body").value
+      })
+    });
+    $("#edit-state").textContent = "已保存，规则质量分 " + r.quality.score
+      + "（AI 分已作废，可重新评）。";
+    $("#mat-refresh").click();
+  } catch (e) {
+    $("#edit-state").textContent = "保存失败：" + (e.message || e);
+  }
+  btn.textContent = old; btn.disabled = false;
+});
+
+// 违规体检（2026-11-23）：后端 /api/materials/risk-audit、/materials/risk-clean。
+// ★ 三级不是"严重度滑动条",是三种**不同处置**:
+//   block=不发（涉考作弊/站外联系方式）、rewrite=改完再发（盗版自认/硬承诺）、
+//   watch=照发但记一笔（网盘句式/标题党）。混成一个分数会让人只盯总分,
+//   而真正该动的只有前两级。
+const RISK_CN = {block: ["禁发", "bad"], rewrite: ["需改写", "warn"], watch: ["提示", ""]};
+function renderRiskAudit(d) {
+  const c = (d && d.counts) || {};
+  const groups = ["block", "rewrite", "watch"];
+  const rows = groups.flatMap(g => (d[g] || []).map(x => ({...x, level: g})));
+  const head = `<div style="margin-bottom:8px">扫了 ${d.total} 条：
+    ${groups.map(g => `<span class="tag ${RISK_CN[g][1]}">${RISK_CN[g][0]} ${c[g] || 0}</span>`).join(" ")}
+    <span class="hint">　禁发级命中即拦发布；需改写级入库时就会被拒</span></div>`;
+  if (!rows.length) {
+    $("#mat-risk-box").innerHTML = head + '<div class="empty">没有命中任何风险规则。</div>';
+    return;
+  }
+  $("#mat-risk-box").innerHTML = head + `<table><thead><tr><th>级别</th><th>#</th>
+    <th>标题</th><th>平台</th><th>状态</th></tr></thead><tbody>` + rows.map(x =>
+      `<tr><td><span class="tag ${RISK_CN[x.level][1]}">${RISK_CN[x.level][0]}</span></td>
+       <td>${x.id}</td><td title="${esc(x.title)}">${esc(x.title)}</td>
+       <td>${esc(x.platform || "—")}</td><td>${esc(MAT_ST_CN[x.state] || x.state || "—")}</td></tr>`
+    ).join("") + `</tbody></table>`
+    + ((c.rewrite || 0) > 0
+        ? `<div class="row" style="margin-top:8px">
+             <button class="ghost sm" id="risk-clean-preview">清洗盗版自认声明（先预览）</button>
+             <span class="hint" id="risk-clean-state"></span></div>`
+        : "");
+  const btn = $("#risk-clean-preview");
+  if (btn) btn.addEventListener("click", () => riskClean(true));
+}
+
+async function riskClean(dry) {
+  $("#risk-clean-state").textContent = dry ? "统计中…" : "清洗中…";
+  try {
+    const r = await api("/api/materials/risk-clean?dry_run=" + dry, {method: "POST"});
+    if (!r.changed) {
+      $("#risk-clean-state").textContent = "没有需要清洗的物料。";
+      return;
+    }
+    if (dry) {
+      $("#risk-clean-state").innerHTML = `将删 ${r.changed} 条里的自认声明（共扫 ${r.scanned} 条）：
+        ${esc(r.items.slice(0, 4).map(x => "#" + x.id + " " + x.dropped[0]).join("；"))}
+        <button class="ghost sm" id="risk-clean-go" style="margin-left:6px">确认清洗</button>`;
+      $("#risk-clean-go").addEventListener("click", () => riskClean(false));
+    } else {
+      $("#risk-clean-state").textContent = `已清洗 ${r.changed} 条。`;
+      $("#mat-risk").click();          // 重新体检,让数字立刻下来
+      $("#mat-refresh").click();
+    }
+  } catch (e) {
+    $("#risk-clean-state").textContent = "失败：" + String(e.message || e);
+  }
+}
+
+$("#mat-risk").addEventListener("click", async () => {
+  const box = $("#mat-risk-box");
+  box.style.display = "block";
+  box.innerHTML = '<div class="empty">体检中…</div>';
+  try {
+    renderRiskAudit(await api("/api/materials/risk-audit"));
+  } catch (e) {
+    box.innerHTML = '<div class="empty">体检失败：' + esc(String(e.message || e)) + '</div>';
+  }
+});
+
+// 导入自有素材（2026-11-23）：后端 /api/pipeline/materials/import。
+// ★ 「先体检」走同一接口的 dry_run，不改库 —— 导入前能看到每条被拒的原因，
+//   比"导完发现少了一半"友好。判定逻辑在后端，前端只负责展示。
+$("#mat-import").addEventListener("click", () => {
+  $("#imp-state").textContent = "四道闸：长度 ≥40 字 / 无高危词 / 无引流手法 / 与近 24h 素材不撞";
+  $("#imp-layer").classList.add("on");
+  $("#imp-text").focus();
+});
+$("#imp-close").addEventListener("click", () => $("#imp-layer").classList.remove("on"));
+
+async function impRun(dry) {
+  let items;
+  try {
+    items = JSON.parse($("#imp-text").value || "[]");
+  } catch (e) {
+    $("#imp-state").textContent = "JSON 解析失败：" + e.message;
+    return;
+  }
+  if (!Array.isArray(items) || !items.length) {
+    $("#imp-state").textContent = "需要一个非空数组，例如 [{…}]";
+    return;
+  }
+  $("#imp-state").textContent = dry ? "体检中…" : "导入中…";
+  try {
+    const r = await api("/api/pipeline/materials/import", {
+      method: "POST", body: JSON.stringify({items, dry_run: dry})
+    });
+    const parts = [`收到 ${r.received}`, dry ? "可入库 " + (r.received - r.rejected.length)
+                                             : `入库 ${r.created}`];
+    if (r.rejected.length) {
+      parts.push("拒 " + r.rejected.length + "：" +
+        r.rejected.map(x => `#${x.index} ${x.reason}`).join("；"));
+    }
+    if (r.warned && r.warned.length) parts.push(`有告警 ${r.warned.length} 条（不拦）`);
+    $("#imp-state").textContent = parts.join(" · ");
+    if (!dry && r.created) $("#mat-refresh").click();
+  } catch (e) {
+    $("#imp-state").textContent = "失败：" + String(e.message || e);
+  }
+}
+$("#imp-check").addEventListener("click", () => impRun(true));
+$("#imp-go").addEventListener("click", () => impRun(false));
+
+// 业务库取材（2026-11-23）：后端 /api/pipeline/redu/{status,preview,generate}。
+// ★ 候选列表要显示 delivery/decoy 两个标记 —— 它们是"这条源能不能用"的
+//   实际判据（交付型 vs 招考公告、整蛊包 vs 真资料），面板上看得见，
+//   才不会有人以为"库里 1.2 万篇都能用"。
+async function reduLoad() {
+  $("#redu-state").textContent = "正在连业务库…";
+  $("#redu-list").innerHTML = "";
+  try {
+    const [s, p] = await Promise.all([
+      api("/api/pipeline/redu/status"),
+      api("/api/pipeline/redu/preview?limit=12")
+    ]);
+    $("#redu-state").textContent = s.ok
+      ? `已连通 · ${s.detail} · 文章 ${s.articles_total} 篇，其中可用 ${s.articles_usable}，命中本赛道 ${s.articles_mine}`
+      : `连不上：${s.detail}`;
+    if (!p.items || !p.items.length) {
+      $("#redu-list").innerHTML = noteBox("没有候选。库里这一批可能都已经用过了。", "warn");
+      return;
+    }
+    const rows = p.items.map(x => {
+      const tag = !x.delivery ? '<span style="color:#b45309">资讯</span>'
+        : x.decoy ? '<span style="color:#b91c1c">整蛊</span>'
+        : '<span style="color:#15803d">可用</span>';
+      return `<tr><td>${tag}</td><td>${x.title}</td>
+        <td style="text-align:right">${x.keep}字</td>
+        <td style="text-align:right">${x.read_num}</td></tr>`;
+    }).join("");
+    $("#redu-list").innerHTML = `<table><thead><tr><th>判定</th><th>标题</th>
+      <th style="text-align:right">可用正文</th><th style="text-align:right">阅读</th>
+      </tr></thead><tbody>${rows}</tbody></table>`;
+  } catch (e) {
+    $("#redu-state").textContent = "失败：" + String(e.message || e);
+  }
+}
+$("#mat-redu").addEventListener("click", () => {
+  $("#redu-out").textContent = "";
+  $("#redu-layer").classList.add("on");
+  reduLoad();
+});
+$("#redu-close").addEventListener("click", () => $("#redu-layer").classList.remove("on"));
+$("#redu-preview").addEventListener("click", reduLoad);
+$("#redu-go").addEventListener("click", async () => {
+  $("#redu-out").textContent = "生成中…每条要一次 LLM，两条大约 10-20 秒";
+  try {
+    const r = await api("/api/pipeline/redu/generate", {
+      method: "POST", body: JSON.stringify({limit: 2, dry_run: false})
+    });
+    if (!r.ok) {
+      $("#redu-out").textContent = "失败：" + (r.reason || "未知");
+      return;
+    }
+    const made = r.created || [];
+    const parts = [`入池 ${made.length} 条`];
+    if (made.length) {
+      parts.push(made.map(m => `[${m.platform}] ${m.title}（${m.len}字）`).join("；"));
+    }
+    if (r.rejected && r.rejected.length) {
+      parts.push("拒 " + r.rejected.length + "：" + r.rejected.map(x => x.reason).join("；"));
+    }
+    const sk = r.skipped || {};
+    const skTxt = Object.entries(sk).filter(([, v]) => v > 0)
+      .map(([k, v]) => `${k}${v}`).join(" ");
+    if (skTxt) parts.push("跳过：" + skTxt);
+    $("#redu-out").textContent = parts.join(" · ");
+    if (made.length) { $("#mat-refresh").click(); reduLoad(); }
+  } catch (e) {
+    $("#redu-out").textContent = "失败：" + String(e.message || e);
+  }
+});
+
+// ---- 资源供给体检(2026-11-23) ----
+// 为什么要这块:发出去的链会自己死(实测抽样死率 83%~100%,死因
+// 「41031 分享者被封」),而死掉的链还挂在导航页上当 CTA —— 内容越好,
+// 把人送进死链越准。所以「能不能转」和「链还能不能打开」要能一眼看见。
+function renderPanSupply(d) {
+  if (!d) { $("#supply-out").innerHTML = noteBox("没拿到供给数据。", "warn"); return; }
+  const acc = d.accounts || {}, lk = d.links || {}, q = d.queue || {};
+  const okAcc = (acc.ok || []).length, blk = (acc.blocked || []).length;
+  const rate = lk.dead_rate;
+  const verdict = d.verdict === "ok" ? "ok" : (d.verdict === "down" ? "bad" : "warn");
+  const verdictCn = {ok: "可发资源帖", down: "转存断粮", unknown: "未知"}[d.verdict] || d.verdict;
+  let h = `<div class="stats">`
+    + statBox("供给", verdictCn, verdict)
+    + statBox("可转存账号", String(okAcc) + (blk ? ` / 弃 ${blk}` : ""), okAcc ? "ok" : "bad")
+    + statBox("已发链", `${lk.alive || 0} 活 / ${lk.checked || 0} 探过`, (rate === null || rate === undefined) ? "warn" : (rate >= 60 ? "bad" : "ok"))
+    + statBox("死率", (rate === null || rate === undefined) ? "没探过" : rate + "%",
+              (rate === null || rate === undefined) ? "warn" : (rate >= 60 ? "bad" : "ok"))
+    + statBox("待转存", String(q.pending || 0) + (q.pending_without_link ? ` (无链 ${q.pending_without_link})` : ""),
+              q.pending ? "warn" : "ok")
+    + `</div>`;
+  h += noteBox(esc(d.note || ""), verdict);
+  const bad = (acc.blocked || []).map(a => `#${a.id} ${a.kind}：${esc(a.reason || "被锁")}`);
+  if (bad.length) h += noteBox("不可用的号：" + bad.join("；"), "warn");
+  if ((d.fail_top || []).length) {
+    h += `<div class="hint" style="margin-top:6px">队列失败 Top：</div>` + rawBox(d.fail_top);
+  }
+  if (lk.stale) h += noteBox("还没探过活（或结果超过 36h）—— 点「探活 12 条」跑一批。", "warn");
+  $("#supply-out").innerHTML = h;
+}
+
+async function loadSupply() {
+  $("#supply-out").innerHTML = noteBox("正在读供给状态…");
+  try { renderPanSupply(await api("/api/pan/supply")); }
+  catch (e) { $("#supply-out").innerHTML = noteBox("读不出来：" + e.message, "bad"); }
+}
+
+$("#supply-go").addEventListener("click", loadSupply);
+$("#supply-check").addEventListener("click", async () => {
+  $("#supply-out").innerHTML = noteBox("正在串行探活 12 条（每条间隔 1.2s，约 20 秒）…");
+  try {
+    const r = await api("/api/pan/supply/refresh", {
+      method: "POST", body: JSON.stringify({limit: 12})
+    });
+    if (r && r.summary) renderPanSupply(r.summary);
+    else renderPanSupply(null);
+    if (r && r.checked !== undefined) {
+      $("#supply-out").insertAdjacentHTML("afterbegin",
+        noteBox(`本轮探了 ${r.checked} 条：活 ${r.alive} / 死 ${r.dead} / 未知 ${r.unknown}`, "ok"));
+    }
+  } catch (e) { $("#supply-out").innerHTML = noteBox("探活失败：" + e.message, "bad"); }
+});
+
+// 只看不转存
+$("#peek-go").addEventListener("click", async () => {
+  const url = ($("#peek-url").value || "").trim();
+  $("#peek-out").innerHTML = noteBox("正在读这条链里的目录…（十几秒）");
+  try {
+    const r = await api("/api/pipeline/pan/peek?url=" + encodeURIComponent(url));
+    if (!r.ok) {
+      $("#peek-out").innerHTML = noteBox("读不出来："
+        + String(r.reason || "链可能失效或没登录"), "bad") + rawBox(r);
+      return;
+    }
+    const cov = r.already_have || {};
+    const ents = r.entries || [];
+    // ★ already_have 回的是**覆盖率**不是布尔:{ratio, matched, total}
+    //   (一份资源常常"9 个文件有 8 个",卡死 100% 等于永远判不重)
+    const ratio = Number(cov.ratio || 0);
+    const dup = ratio >= 0.7;   // 与配置项 pan_dup_ratio 同口径
+    $("#peek-out").innerHTML = `<div class="stats">`
+      + statBox("盘型", r.kind || "—")
+      + statBox("文件数", r.n_files || ents.length)
+      + statBox("我已有", cov.total ? `${cov.matched}/${cov.total}` : "—",
+                dup ? "warn" : "ok")
+      + statBox("重合度", cov.total ? (ratio * 100).toFixed(0) + "%" : "—",
+                dup ? "warn" : "")
+      + `</div>`
+      + (dup ? noteBox("重合度够高（≥70%）：这份资源我盘里大概率已有，"
+          + "转存很可能是白转 —— 除非里面有更新的条目。", "warn") : "")
+      + (ents.length
+        ? `<table><thead><tr><th>名称</th><th>大小</th><th>类型</th></tr></thead><tbody>`
+          + ents.map(e => `<tr><td>${esc(e.name)}</td>
+            <td>${e.size ? (Number(e.size) / 1048576).toFixed(1) + " MB" : "—"}</td>
+            <td>${e.is_dir ? "目录" : "文件"}</td></tr>`).join("")
+          + `</tbody></table>`
+        : noteBox("这条链里没有列出文件（空链或需要提取码）。", "warn"))
+      + rawBox(r);
+  } catch (e) {
+    $("#peek-out").innerHTML = noteBox("请求失败：" + String(e.message || e), "bad");
+  }
+});
+
+
+// 2026-11-17 用户要求"可以自己设置账号赛道",分两层:
+//   ① 每个号旁边给下拉 → 改赛道(走 POST /api/tracks/assign,后端唯一合法入口)
+//   ② 底部「新建赛道」→ 自己开一条(POST /api/tracks/define),可删自定义赛道
+// ★ 建赛道 ≠ 分派:造词是准备动作,分派才动人设,所以两件事分开做。
+function renderTracks(d) {
+  const el = $("#tracks");
+  const tracks = (d && d.tracks) || [];
+  if (!tracks.length) { el.innerHTML = '<div class="empty">没有赛道数据。</div>'; return; }
+  const reg = (d && d.registry) || {};
+  const names = Object.keys(reg);
+  const PLAT = {tieba: "吧", zhihu: "知", weibo: "博"};
+  const gapTag = t => {
+    const g = [];
+    if (t.dead_materials) g.push('<span class="tag bad">有素材没号(死料)</span>');
+    if (t.starving_accounts) g.push('<span class="tag warn">有号没素材(空转)</span>');
+    if (t.no_targets) g.push('<span class="tag warn">没目标位</span>');
+    if (!g.length) g.push('<span class="tag ok">闭环</span>');
+    return g.join(" ");
+  };
+  // 每个号一行:昵称 + 赛道下拉(选了立刻提交,不做二次确认 —— 换回原赛道成本一样低)
+  const accRow = (a, cur) => `
+    <div class="row" style="gap:4px;margin:3px 0;align-items:center">
+      <span class="tag">${esc(a.label)}·${PLAT[a.platform] || esc(a.platform)}</span>
+      <select data-acc-track="${a.id}" title="给这个号换赛道" style="font-size:12px">
+        ${names.map(t => `<option value="${esc(t)}"${
+          t === cur ? " selected" : ""}>${esc(t)}</option>`).join("")}
+      </select>
+    </div>`;
+  const sug = (d.suggestion || []).slice(0, 2)
+    .map(s => `${esc(s.track)}(${esc(s.reason)})`).join(" / ");
+  const un = (d.unassigned || []);
+  const unRow = un.length ? `
+    <div class="row" style="margin-top:10px">
+      <span class="hint">未分派:</span>
+      ${un.map(a => `
+        <span class="row" style="gap:4px">
+          <b>${esc(a.label)}</b>
+          <select data-unacc="${a.id}" style="font-size:12px">
+            ${names.map(t => `<option value="${esc(t)}">${esc(t)}</option>`).join("")}
+          </select>
+          <button class="ghost sm" data-assign="${a.id}">固定赛道</button>
+        </span>`).join("")}
+    </div>` : "";
+  const unKnown = (d.pending_unknown_domain || 0)
+    ? ` <span class="tag warn">无主素材 ${d.pending_unknown_domain} 条(发不出)</span>` : "";
+  el.innerHTML = `
+    <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(270px,1fr))">
+      ${tracks.map(t => {
+        const meta = reg[t.track] || {};
+        const custom = meta.builtin === false;
+        return `
+        <div class="card plat">
+          <h3>${esc(t.track)}
+            <span class="tag ${t.accounts.length ? "ok" : "warn"}">${t.accounts.length} 号</span>
+            ${custom ? '<span class="tag warn">自定义</span>' : ""}
+            ${custom ? `<button class="ghost sm" data-deltrack="${esc(t.track)}"
+              title="删除这个自定义赛道">删除</button>` : ""}</h3>
+          <div class="kv"><span>账号</span><b>${t.accounts.length
+            ? t.accounts.map(a => accRow(a, t.track)).join("")
+            : "—（可在其它赛道里把号挪进来）"}</b></div>
+          <div class="kv"><span>采集词</span><b>${(meta.keywords || []).length
+            ? meta.keywords.map(k => `<span class="tag">${esc(k)}</span>`).join(" ")
+            : '<span class="hint">未配置（采集不会按本赛道找料）</span>'}</b></div>
+          <div class="kv"><span>可发素材</span><b>${t.pending_materials} 条</b></div>
+          <div class="kv"><span>目标位</span><b>${t.targets} 个</b></div>
+          <div style="margin-top:6px">${gapTag(t)}</div>
+        </div>`;
+      }).join("")}
+    </div>
+    ${unRow}
+    ${sug ? `<div class="hint" style="margin-top:8px">分派建议(按库存缺口):${esc(sug)}</div>` : ""}
+    ${unKnown}
+    <details style="margin-top:12px">
+      <summary class="hint" style="cursor:pointer">＋ 新建自定义赛道（自己开一条）</summary>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px">
+        <input id="trk-name" placeholder="赛道名，如 考公" style="width:120px">
+        <input id="trk-desc" placeholder="一句话说明（选填）" style="width:180px">
+        <input id="trk-patterns" placeholder="识别词，逗号分隔（必填）：考公,公务员,行测"
+               style="width:300px">
+        <input id="trk-keywords" placeholder="采集词（选填）：考公资料 网盘" style="width:220px">
+        <input id="trk-topics" placeholder="选题（选填，逗号分隔）" style="width:200px">
+        <button id="trk-add">建赛道</button>
+      </div>
+      <div class="hint" style="margin-top:4px">
+        识别词决定「素材和吧名能不能归进这个赛道」——不给识别词，这个赛道的号抓不到料也派不到单，所以必填。
+        采集词决定「采集时按什么词找料」——要带「网盘/资源」限定（裸词命中率为 0）；<b>留空则采集不会为这个赛道找料</b>。
+        两步才生效：① 建赛道（填识别词+采集词）→ ② 在上面把号分派过来。之后定时任务和手动「采集一轮」都会按这些词走，采集结果里能看到本轮实际用的词。
+      </div>
+    </details>`;
+}
+// 号内改赛道:下拉一变就提交,成功后整页刷新(赛道一变,采集/养号全跟着变)
+document.addEventListener("change", async ev => {
+  const sel = ev.target.closest("[data-acc-track]");
+  if (!sel) return;
+  const id = sel.getAttribute("data-acc-track");
+  sel.disabled = true;
+  try {
+    const r = await api("/api/tracks/assign", {method: "POST", body: JSON.stringify(
+      {assignments: [{account_id: Number(id), track: sel.value}]})});
+    if (r.bad && r.bad.length) alert("换赛道失败:" + (r.bad[0].why || ""));
+    await loadAll();
+  } catch (e) {
+    alert("换赛道失败:" + String(e.message || e));
+    sel.disabled = false;
+  }
+});
+// 分派按钮(未分派的号):点了就固定,成功后整页刷新
+document.addEventListener("click", async ev => {
+  const btn = ev.target.closest("[data-assign]");
+  if (!btn) return;
+  const id = btn.getAttribute("data-assign");
+  const sel = document.querySelector(`select[data-unacc="${id}"]`);
+  if (!sel) return;
+  btn.disabled = true;
+  try {
+    await api("/api/tracks/assign", {method: "POST", body: JSON.stringify(
+      {assignments: [{account_id: Number(id), track: sel.value}]})});
+    await loadAll();
+  } catch (e) {
+    alert("分派失败:" + String(e.message || e));
+    btn.disabled = false;
+  }
+});
+// 删除自定义赛道。后端会拦住"还有号占着"的情况,提示照原样弹给人。
+document.addEventListener("click", async ev => {
+  const btn = ev.target.closest("[data-deltrack]");
+  if (!btn) return;
+  const name = btn.getAttribute("data-deltrack");
+  if (!confirm(`删除赛道「${name}」？\n（只删赛道定义；上面挂着的号要先挪走才删得掉）`)) return;
+  btn.disabled = true;
+  try {
+    await api("/api/tracks/define/" + encodeURIComponent(name), {method: "DELETE"});
+    await loadAll();
+  } catch (e) {
+    alert("删除失败:" + String(e.message || e));
+    btn.disabled = false;
+  }
+});
+// 新建自定义赛道
+document.addEventListener("click", async ev => {
+  if (!ev.target.closest("#trk-add")) return;
+  const val = id => ($("#" + id) ? $("#" + id).value.trim() : "");
+  const split = s => s.split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
+  const name = val("trk-name");
+  if (!name) { alert("先填赛道名"); return; }
+  const payload = {
+    name,
+    desc: val("trk-desc"),
+    patterns: split(val("trk-patterns")),
+    keywords: split(val("trk-keywords")),
+    topics: val("trk-topics").split(/[,，]/).map(x => x.trim()).filter(Boolean),
+  };
+  if (!payload.patterns.length) { alert("至少要给 1 条识别词（如：考公）"); return; }
+  const btn = $("#trk-add");
+  btn.disabled = true;
+  try {
+    await api("/api/tracks/define", {method: "POST", body: JSON.stringify(payload)});
+    await loadAll();
+  } catch (e) {
+    alert("建赛道失败:" + String(e.message || e));
+    btn.disabled = false;
+  }
+});
+
+async function loadAll() {
+  // ★ 先问一句模式(2026-11-20):授权失效时后端只挂了 base+buy,业务路由
+  //   根本不存在。照原样往下跑会是一屏 404,页面显示成"连不上服务" ——
+  //   而服务其实活得好好的,只是业主该续费了。这种误判会让人去查网络。
+  let h = null;
+  try { h = await api("/api/health"); } catch (e) { /* 真连不上,下面照旧报 */ }
+  if (h && h.mode === "renewal") {
+    showRenewal();
+    setVer(h);
+    await loadLicense();
+    if (RENEWAL) fillRenewNote();
+    return;
+  }
+  // 回到正常模式(比如刚激活完点「重新检测」):把被隐藏的面板还回去
+  RENEWAL = false;
+  $("#renew-bar").style.display = "none";
+  $("#renew-only").style.display = "none";
+  document.querySelectorAll("main > section").forEach(s => {
+    if (s.id !== "renew-only") s.style.display = "";
+  });
+  // 总览(dashboard)决定"连不连得上",它挂了才显示连接失败并整轮退出;
+  // 其余面板**各自独立** —— 新加的 /api/platforms 万一 500,只该让"平台
+  // 总览"那一块显示错误,不该让整页看起来像"连不上服务"、其余面板全部
+  // 停更(判词接不到信号比不接更糟:用户会以为平台没做,其实是接口炸了)。
+  //
+  // ★ 2026-12-02 现场事故改口径:原来 `await api("/api/dashboard")` 一抛异常
+  //   就 `return`,后面 20 多个面板**一个都不请求**;而 `setVer`/`loadLicense`
+  //   又写在它后面,于是版本号和授权永远停在占位符(v… / 授权 …) ——
+  //   客户机现场就是"顶栏 HTTP 500 + 三块面板永久加载中 + 到期时间看不见",
+  //   一个接口炸掉,整页变成瞎的。现在三件事彻底解耦:
+  //     ① 顶栏(连接/版本/授权)先落定,它是"有没有到期"的唯一入口;
+  //     ② 总览失败只在 #cards 里报错,不再 return;
+  //     ③ 其余面板各自的 try/catch 照旧(见下面的 panels 循环)。
+  if (h) setConn(true, "已连接");
+  setVer(h);
+  loadLicense();
+  try {
+    renderCards(await api("/api/dashboard"));
+  } catch (e) {
+    const msg = String(e.message || e);
+    // ★ 直接双击打开文件(file://)时 fetch 必然失败 —— 别让人以为是系统坏了
+    setConn(false, /fetch|NetworkError|Failed/i.test(msg)
+      ? "连不上服务：先在项目目录运行 python -m app.main --api，再打开 http://127.0.0.1:9006/"
+      : msg);
+    const el = $("#cards");
+    if (el) el.innerHTML = '<div class="empty">总览加载失败：' + esc(msg)
+      + '</div><div class="empty">其余面板仍然会在下面各自加载；'
+      + '这一块只影响"四类账号/矩阵/计数"这几个数字。</div>';
+  }
+  const panels = [
+    // ★ 风险提醒排第一屏:有事先说事,再让人看矩阵/水位
+    ["/api/risk-notice", renderRiskNotice, "risknotice"],
+    ["/api/platforms", renderPlatforms, "plats"],
+    // ★ 赛道矩阵(2026-11-06):排在账号矩阵前 —— 账号卡片上显示的赛道
+    //   语义要靠这份总览先立起来
+    ["/api/tracks", renderTracks, "tracks"],
+    // ★ proxies 排在 accounts 前面:账号卡片上的「这个号走哪条出口」下拉、
+    //   以及"当前绑的是哪条"的反查,都要靠出口池先就位
+    ["/api/proxies", renderProxies, "proxies"],
+    ["/api/accounts", renderAccounts, "accounts"],
+    // ★ 平台通路排在账号矩阵前面:先看"这个平台还有没有能发的号",
+    //   再看具体是哪几张卡 —— 反过来看会一直在数卡片,看不出单点
+    ["/api/channels", renderLanes, "lanes"],
+    // ★ 2026-10-25:网盘账号池排在「网盘自检」前面 —— 自检里那条 capacity
+    //   正是按池里的号逐个报容量,顺序反了会让人先去查自检、再回来加号
+    ["/api/pan/accounts", renderPanAccounts, "panaccts"],
+    ["/api/jobs", renderJobs, "jobs"],
+    ["/api/alerts?active_only=true", renderAlerts, "alerts"],
+    ["/api/pipeline/pan-health", renderPanHealth, "panhealth"],
+    ["/api/tasks?limit=20", renderTasks, "tasks"],
+    // ★ 2026-11-19 补的四块:素材池 / 决策 / 资源库 / 风控与自主度
+    //   顺序按"发布链的自然阅读顺序":任务 → 用料 → 为什么这么排 → 库底 → 红线
+    ["/api/materials?limit=30", renderMaterials, "materials"],
+    // ★ 供给水位紧跟素材池:先看"有哪些料",紧接着看"这些料够发几天"。
+    //   两个面板放远了,人会以为 pending 11 条很多 —— 实际只剩 7 天。
+    ["/api/supply", renderSupply, "supply"],
+    ["/api/decisions?limit=20", renderDecisions, "decisions"],
+    ["/api/pipeline/pan/library", renderPanLibrary, "panlib"],
+    ["/api/settings/risk", renderRisk, "risk"],
+    ["/api/settings/agent", renderAgentSettings, "agentset"],
+    ["/api/posts?limit=20", renderPosts, "posts"],
+  ];
+  // ★ 人正在这张卡片里打字时不重绘它:自动刷新(30s/60s)整块重绘会把
+  //   光标抢走、把刚敲的字用服务端旧值盖掉 —— "晚 60 秒看到新数字"远比
+  //   "填了一半没了"好。点走之后再刷就恢复正常。
+  const typingIn = (sel) => {
+    const el = document.activeElement;
+    return !!(el && el.closest && el.closest(sel));
+  };
+  for (const [path, fn, elId] of panels) {
+    if (typingIn("#" + elId)) continue;
+    try {
+      // ★ 素材池的路径要跟着下拉走:否则自动刷新(30s)会把用户筛的
+      //   状态又刷回"全部",看起来像筛选按钮失效了
+      let p = path;
+      if (elId === "materials") {
+        const st = ($("#mat-state") || {}).value || "";
+        p = "/api/materials?limit=30" + (st ? "&state=" + encodeURIComponent(st) : "");
+      }
+      fn(await api(p));
+    } catch (e) {
+      const el = document.getElementById(elId);
+      if (el) el.innerHTML = '<div class="empty">'
+        + esc(path) + ' 加载失败：' + esc(String(e.message || e)) + '</div>';
+    }
+  }
+}
+
+// ---------------------------------------------------------------- 结果面板
+// ★ 这里以前是 `$("#out").textContent = JSON.stringify(r, null, 2)` ——
+//   点任何按钮都是满屏花括号,用户以为功能坏了(2026-10-22 反馈的原话:
+//   "点击一些功能全是显示的代码并没有显示应该显示的东西")。
+//   现在:每个操作有自己的"人话版"结果;原始返回折叠进「排查用」。
+function statBox(k, v, cls) {
+  return `<div class="stat"><div class="k">${esc(k)}</div>
+    <div class="v ${cls || ""}">${esc(v)}</div></div>`;
+}
+function noteBox(text, cls) {
+  return text ? `<div class="note ${cls || ""}">${esc(text)}</div>` : "";
+}
+function rawBox(obj) {
+  let txt = "";
+  try { txt = JSON.stringify(obj, null, 2); } catch (e) { txt = String(obj); }
+  return `<details class="raw"><summary>原始返回（排查用，平时不用看）</summary>
+    <pre>${esc(txt.slice(0, 4000))}</pre></details>`;
+}
+function kvTable(rows) {
+  return `<table><tbody>` + rows.map(pair =>
+    `<tr><th style="width:34%">${esc(pair[0])}</th><td>${pair[1]}</td></tr>`
+  ).join("") + `</tbody></table>`;
+}
+function gridTable(headers, rows) {
+  return `<table><thead><tr>` + headers.map(h => `<th>${esc(h)}</th>`).join("")
+    + `</tr></thead><tbody>` + rows.map(cells =>
+        `<tr>` + cells.map(c => `<td>${esc(c)}</td>`).join("") + `</tr>`
+      ).join("") + `</tbody></table>`;
+}
+function setOut(title, body, raw) {
+  $("#out").innerHTML = `<div class="res"><div class="head"><h3>${esc(title)}</h3></div>`
+    + body + (raw === undefined ? "" : rawBox(raw)) + `</div>`;
+}
+
+// 采集:拿到了什么 / 进了多少库 / 有没有盘链可转
+function resHarvest(r) {
+  const rows = Number(r.rows || 0), np = Number(r.new_posts || 0);
+  const nl = Number(r.new_links || 0), un = Number(r.unsupported || 0);
+  // 回显本次按什么词采的(2026-11-24):确认"自建赛道的采集词真的生效了"
+  const kws = (r.keywords || []);
+  const kwNote = kws.length
+    ? `<div class="hint" style="margin-bottom:6px">本轮采集词（来源：${
+        esc(r.keyword_source || "账号赛道")}）：${
+        kws.map(k => `<span class="tag">${esc(k)}</span>`).join(" ")}</div>`
+    : "";
+  let body = kwNote + `<div class="stats">`
+    + statBox("搜到帖子", rows, rows ? "" : "warn")
+    + statBox("新入库帖子", np)
+    + statBox("新抓到盘链", nl, nl ? "ok" : "warn")
+    + statBox("盘链命中率", r.hit_rate || "—")
+    + `</div>`;
+  if (!rows) {
+    body += noteBox("这一轮一条都没搜到。常见原因：关键词太窄 / 出口被限 / "
+      + "这个平台需要登录态。队列没动，这不叫失败。", "warn");
+  } else if (!nl) {
+    body += noteBox("搜到了帖子，但里面没解析出网盘链 —— 这轮没有新资源可转存。", "warn");
+  }
+  if (un) {
+    body += noteBox(`${un} 条是暂不支持自动转存的盘型（如迅雷），已入库但不进转存队列。`, "warn");
+  }
+  if (Number(r.targets_refreshed || 0)) {
+    body += noteBox(`顺带更新了 ${r.targets_refreshed} 个目标位的统计。`);
+  }
+  return body;
+}
+
+// 转存:真正搬成功多少 / 判重省了多少 / 死链率
+function resBridge(r) {
+  const g = (k) => Number(r[k] || 0);
+  if (r.skipped) {
+    return `<div class="stats">`
+      + statBox("待处理仍在队列", r.pending_left || 0, "warn") + `</div>`
+      + noteBox("本轮没动队列：" + r.skipped, "bad")
+      + noteBox("这是配置缺失（网盘 cookie 没填），不是业务失败 —— "
+        + "队列一条都没被吃掉，填好 cookie 再来就行。", "warn");
+  }
+  const hold = g("quota_hold") + g("space_short");
+  let body = `<div class="stats">`
+    + statBox("本轮捞取", g("total"))
+    + statBox("转存成功", g("done"), g("done") ? "ok" : "")
+    + statBox("复用已有链", g("reused"), g("reused") ? "ok" : "")
+    + statBox("盘里已有文件", g("duplicate"), g("duplicate") ? "ok" : "")
+    + statBox("死链", g("dead"), g("dead") ? "bad" : "")
+    + statBox("失败可重试", g("failed"), g("failed") ? "warn" : "")
+    + statBox("空间不够暂挂", hold, hold ? "warn" : "")
+    + statBox("死链率", r.dead_rate || "—", g("dead") ? "bad" : "ok")
+    + `</div>`;
+  if (!g("total")) {
+    body += noteBox("队列里没有待处理的链（可能已经都转完了，或者新采的还没进来）。", "warn");
+  }
+  if (g("saved_by_dedup")) {
+    body += noteBox(`判重省下 ${g("saved_by_dedup")} 次转存 —— 这些链本来要真搬一遍，`
+      + `现在直接复用/认领了。`, "ok");
+  }
+  if (g("dead")) {
+    body += noteBox(`死链率 ${r.dead_rate || "—"} 的分母是"真发了转存请求的 `
+      + `${g("attempted")} 条"，被配额挡下的不算在里面。`, "");
+  }
+  if (g("quota_hold") || g("space_short")) {
+    body += noteBox("「空间不够暂挂」不是失败：盘满了或单个包比剩余空间大。"
+      + "清空间/续费后这些链会自己回到队列。", "warn");
+  }
+  const blocked = r.quota_blocked || {};
+  const bk = Object.keys(blocked);
+  if (bk.length) {
+    body += noteBox("被挡住的盘型：" + bk.map(k => `${k}（${blocked[k]}）`).join("；"), "warn");
+  }
+  return body;
+}
+
+// 仿写:生成了几条物料
+function resRewrite(r) {
+  const n = Number(r.created || 0);
+  let body = `<div class="stats">`
+    + statBox("生成物料", n, n ? "ok" : "warn") + `</div>`;
+  if (n) {
+    body += noteBox("物料编号：" + (r.ids || []).join("、")
+      + "  —— 下一步「Agent 出计划」会把它们配上账号和目标位。");
+  } else {
+    body += noteBox("没生成物料。通常是：没有可用的盘链（先跑「转存换链」）"
+      + "或还没采到源帖。", "warn");
+  }
+  return body;
+}
+
+// 养号:挑了几个 / 成了几个 / 为什么跳过
+function resWarm(r) {
+  const p = Number(r.picked || 0), ok = Number(r.ok || 0), sk = Number(r.skipped || 0);
+  let body = `<div class="stats">`
+    + statBox("本轮挑中", p)
+    + statBox("动作成功", ok, ok ? "ok" : "warn")
+    + statBox("跳过", sk, sk ? "warn" : "")
+    + `</div>`;
+  if (!p) {
+    body += noteBox("没有可养的号：账号状态不可养 / 全在冷却 / 已达日上限，"
+      + "或者库里还没有登记账号。", "warn");
+  } else if (sk) {
+    body += noteBox(`${sk} 个号被跳过（状态不可养、熔断中或已达日上限）。`
+      + `养号分涨了多少看上面「账号」表的养号分。`, "warn");
+  }
+  return body;
+}
+
+// 计划:排了什么,为什么没排;需人确认的**就地给号 + 就地落任务**
+function resPlan(r) {
+  LAST_PLAN = r;
+  const plans = r.plans || [];
+  let body = `<div class="stats">`
+    + statBox("自主度", r.autonomy || "—")
+    + statBox("出计划", plans.length, plans.length ? "ok" : "warn")
+    + `</div>`;
+  body += noteBox(r.autonomy_desc || "");
+  if (r.cold_start) {
+    body += noteBox("冷启动中：数据还不够，先按规则排；跑几天才轮到 Thompson "
+      + "Sampling 真正说话。", "warn");
+  }
+  if (plans.length) {
+    const need = plans.some(p => p.needs_confirm);
+    // ★ 需确认时账号列是**下拉**(人可以改号),否则只是文本 —— 一个永远
+    //   改不动的下拉比没有下拉更糟
+    const accs = (LAST.accs || []).filter(a => a.enabled);
+    const accSel = (pid, cur) => `<select class="sm" data-plan-acc="${pid}">`
+      + `<option value="">— 选号 —</option>`
+      + accs.map(a => `<option value="${a.id}"`
+          + `${String(a.id) === String(cur) ? " selected" : ""}>`
+          + `#${a.id} ${esc(a.label || a.nickname || "")}`
+          + `（${esc(PLAT_CN[a.platform] || a.platform)}）</option>`).join("")
+      + `</select>`;
+    const head = ["物料", "账号", "目标位", "时段", "分数", "需确认"];
+    const rows = plans.map(p => [
+      String(p.material_id),
+      (need ? accSel(p.material_id, p.account_id)
+            : String(p.account_id === null || p.account_id === undefined ? "—" : p.account_id)),
+      (p.target_id === null || p.target_id === undefined) ? "—" : String(p.target_id),
+      String(p.slot),
+      Number(p.score || 0).toFixed(2),
+      p.needs_confirm ? "是" : "否",
+    ]);
+    // gridTable 会 esc 所有单元格 → 带标签的列必须走自绘
+    body += `<table><thead><tr>` + head.map(h => `<th>${esc(h)}</th>`).join("")
+      + `</tr></thead><tbody>` + rows.map(cells =>
+          `<tr><td>${esc(cells[0])}</td><td>${cells[1]}</td>`
+          + cells.slice(2).map(c => `<td>${esc(c)}</td>`).join("") + `</tr>`
+        ).join("") + `</tbody></table>`;
+    if (need) {
+      body += noteBox("带「需确认」的计划要人选定账号后才会落成任务 —— "
+        + "当前自主度下，用哪个号由你决定。选好号点下面的按钮即可落任务。", "warn");
+      body += `<div class="row" style="margin-top:8px">
+        <button class="sm" data-plan-act="confirm">确认并落成任务</button>
+        <span class="hint">只落已选号的计划；没选号的自动跳过</span></div>`;
+    } else {
+      body += noteBox("当前自主度会自动落任务（定时作业负责），这里只是预览 —— "
+        + "不需要人工确认。");
+    }
+  } else {
+    body += noteBox("没出计划：缺物料 / 缺可用号 / 全在冷却。这不是报错，"
+      + "是当前条件不够。", "warn");
+  }
+  return body;
+}
+
+// 排期:真把计划落成任务(与 plan 的区别是"排"而不是"看")
+function resSchedule(r) {
+  const n = Number(r.scheduled || 0);
+  const pc = Number(r.pending_confirm || 0);
+  let body = `<div class="stats">`
+    + statBox("自主度", r.autonomy || "—")
+    + statBox("落成任务", n, n ? "ok" : "warn")
+    + (pc ? statBox("待确认", pc, "warn") : "")
+    + `</div>`;
+  if (n) {
+    body += noteBox(`已排 ${n} 条任务（编号 ${(r.ids || []).join("、") || "—"}）——`
+      + "按拟人延迟排队，不会立刻发。去下面「发帖任务」看时间。", "ok");
+  } else if (pc) {
+    body += noteBox(`自主度 ${r.autonomy || ""} 下账号必须人确认，所以这条只出计划、`
+      + `没落任务。请先点「Agent 出计划」，在表格里给每条选号，再点「确认并落成任务」。`,
+      "warn");
+  } else {
+    body += noteBox("没排到任务：缺物料 / 缺可用号 / 全在冷却 / 已达日限。"
+      + "这不是报错，是当前条件不够。", "warn");
+  }
+  if (r.hint) body += noteBox(r.hint);
+  return body;
+}
+
+
+document.addEventListener("click", async (e) => {
+  const btn = e.target.closest && e.target.closest("button[data-plan-act='confirm']");
+  if (!btn) return;
+  const src = (LAST_PLAN && LAST_PLAN.plans) || [];
+  const picks = {};
+  document.querySelectorAll("select[data-plan-acc]").forEach(s => {
+    if (s.value) picks[String(s.dataset.planAcc)] = Number(s.value);
+  });
+  const plans = src.filter(p => picks[String(p.material_id)]).map(p => ({
+    material_id: p.material_id,
+    account_id: picks[String(p.material_id)],
+    target_id: p.target_id,
+    slot: p.slot,
+    score: p.score,
+    theta: p.theta,
+    heuristic: p.heuristic,
+  }));
+  if (!plans.length) {
+    setOut("确认计划", noteBox("还一条都没选号 —— 在表格「账号」列里选一个号再点。", "warn"));
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const r = await api("/api/pipeline/confirm",
+      {method: "POST", body: JSON.stringify({plans})});
+    setOut("确认计划", statBox("落成任务", r.scheduled || 0, r.scheduled ? "ok" : "warn")
+      + noteBox(r.error ? String(r.error) : "任务已排上，去下面「发帖任务」看时间。",
+                r.error ? "bad" : "ok")
+      + resGeneric(r), r);
+  } catch (err) {
+    setOut("确认计划", noteBox("提交失败：" + String(err.message || err), "bad"));
+  } finally {
+    btn.disabled = false;
+    await loadAll();
+  }
+});
+
+// 巡检:检了几条 / 死了几条 / 有没有聚集
+function resSurvival(r) {
+  const checked = Number(r.checked || 0), died = Number(r.died || 0);
+  const fb = Number(r.feedback || 0), bt = Number(r.banned_targets || 0);
+  let body = `<div class="stats">`
+    + statBox("巡检帖子", checked)
+    + statBox("这次判死", died, died ? "bad" : "ok")
+    + statBox("结果回流", fb, fb ? "ok" : "")
+    + statBox("关停目标位", bt, bt ? "warn" : "")
+    + `</div>`;
+  if (!checked) {
+    body += noteBox("没有在活的帖子可巡检（还没发出去，或已经全判死了）。", "warn");
+  }
+  if (bt) {
+    body += noteBox(`${bt} 个目标位出现删帖，已自动关停火力（要恢复得人工确认）。`, "warn");
+  }
+  const cl = r.clusters || {};
+  const keys = Object.keys(cl);
+  if (keys.length) {
+    body += noteBox("死亡聚集：" + keys.map(k => `目标位 ${k} 死 ${cl[k]} 条`).join("；")
+      + " —— 已抛告警，别当成偶发。", "bad");
+  }
+  return body;
+}
+
+// 自检:多少项正常/警告/严重
+function resPanHealth(r) {
+  const checks = (r && r.checks) || [];
+  const bad = checks.filter(c => !c.ok);
+  const critical = bad.filter(c => c.level === "critical").length;
+  const warn = bad.length - critical;
+  let body = `<div class="stats">`
+    + statBox("检查项", checks.length)
+    + statBox("正常", checks.length - bad.length, bad.length ? "" : "ok")
+    + statBox("警告", warn, warn ? "warn" : "")
+    + statBox("严重", critical, critical ? "bad" : "ok")
+    + `</div>`;
+  body += noteBox(r && r.summary ? r.summary : "");
+  if (bad.length) {
+    body += noteBox("明细已在下方「网盘自检」表格里就地刷新。", "warn");
+  }
+  return body;
+}
+
+// 兜底:任何没写专门渲染的接口,也不许把 JSON 原样倒出来
+function resGeneric(obj) {
+  if (obj === null || typeof obj !== "object") return noteBox(String(obj));
+  const pairs = [], rest = [];
+  Object.keys(obj).forEach(k => {
+    const v = obj[k];
+    if (v === null || v === undefined) return;
+    if (typeof v !== "object") { pairs.push([k, esc(String(v))]); return; }
+    if (Array.isArray(v) && v.every(x => typeof x !== "object")) {
+      pairs.push([k, esc(v.join("、"))]); return;
+    }
+    rest.push(k);
+  });
+  let body = pairs.length ? kvTable(pairs) : noteBox("接口没有返回可读字段。", "warn");
+  if (rest.length) {
+    body += noteBox("结构化字段：" + rest.join("、") + "（展开下面「原始返回」看细节）");
+  }
+  return body;
+}
+
+// ---------------- 采集快捷操作:平台 + 号(2026-10-31:三个平台都能采) ----------------
+// 知乎/微博采集必须带登录态(适配器要 cookie / SUB),所以这两个平台要选一个号:
+// 服务端按 account_id 解密凭据,请求走该号的指纹与出口 —— 明文 cookie 不过前端。
+const HV_PLAT_NAME = {tieba: "贴吧", zhihu: "知乎", weibo: "微博"};
+function fillHvAccounts() {
+  const sel = $("#hv-account");
+  if (!sel) return;
+  const plat = ($("#hv-platform") || {}).value || "tieba";
+  const prev = sel.value;
+  const accs = (LAST.accs || []).filter(a => a.platform === plat && a.enabled);
+  sel.innerHTML = (plat === "tieba"
+      ? '<option value="">不选号（贴吧匿名可采）</option>'
+      : '<option value="">— 选一个号（' + (HV_PLAT_NAME[plat] || plat)
+        + '必须带登录态，没号先去「账号矩阵」登记）</option>')
+    + accs.map(a => `<option value="${a.id}">#${a.id} ${esc(a.label)}</option>`).join("");
+  if (prev && accs.some(a => String(a.id) === prev)) sel.value = prev;
+}
+$("#hv-platform").addEventListener("change", fillHvAccounts);
+
+const ACTS = {
+  harvest:  ["POST", "/api/pipeline/harvest?platform=tieba", {"limit": 10}],
+  bridge:   ["POST", "/api/pipeline/bridge?n=5", null],
+  rewrite:  ["POST", "/api/pipeline/rewrite", {"domain": "", "n_variants": 1}],
+  warm:     ["POST", "/api/pipeline/warm", null],
+  plan:     ["POST", "/api/pipeline/plan?n=3", null],
+  schedule: ["POST", "/api/pipeline/schedule?n=3", null],
+  survival: ["POST", "/api/pipeline/survival?limit=30", null],
+  panhealth:["GET",  "/api/pipeline/pan-health", null],
+  // ★ 建索引很慢(百度 3000 条约 30 秒、20000 条约 3 分钟),按钮点下去
+  //   会禁用等到底 —— 这不是卡死,别让用户重复点
+  panindex: ["POST", "/api/pipeline/pan/index?kind=all&rebuild=true", null],
+  dashboard:["GET",  "/api/dashboard", null],
+};
+
+const ACT_TITLE = {
+  harvest: "采集一轮", bridge: "转存换链", rewrite: "生成物料",
+  warm: "跑一轮养号", plan: "Agent 出计划", schedule: "排期落任务",
+  survival: "巡检存活",
+  panhealth: "网盘自检", panindex: "重建资源库索引", dashboard: "刷新总览",
+};
+const ACT_RENDER = {
+  harvest: resHarvest, bridge: resBridge, rewrite: resRewrite, warm: resWarm,
+  plan: resPlan, schedule: resSchedule, survival: resSurvival,
+  panhealth: resPanHealth,
+};
+
+document.querySelectorAll("button[data-act]").forEach(btn => {
+  btn.addEventListener("click", async () => {
+    const act = btn.dataset.act;
+    let [method, path, body] = ACTS[act];
+    let title = ACT_TITLE[act] || act;
+    if (act === "harvest") {
+      // 采集按当前选的平台/号动态拼:知乎/微博选号后,服务端用该号凭据+指纹+出口
+      const plat = $("#hv-platform").value;
+      const accId = $("#hv-account").value;
+      const acc = accId && (LAST.accs || []).find(a => String(a.id) === accId);
+      path = "/api/pipeline/harvest";
+      body = {limit: 10, platform: plat};
+      if (accId) body.account_id = Number(accId);
+      title = `采集一轮（${HV_PLAT_NAME[plat] || plat}`
+        + `${acc ? " · " + acc.label : ""}）`;
+    }
+    btn.disabled = true;
+    setOut(title, noteBox("正在跑…（这一轮可能要几十秒，别重复点）"));
+    try {
+      const r = await api(path, {method, body: body ? JSON.stringify(body) : undefined});
+      if (act === "dashboard") {
+        setOut(title, noteBox("总览已刷新 —— 上面那些卡片就是结果。"), r);
+      } else {
+        const fn = ACT_RENDER[act] || resGeneric;
+        setOut(title, fn(r), r);
+        if (act === "panhealth") renderPanHealth(r);
+      }
+      await loadAll();
+    } catch (e) {
+      setOut(title, noteBox("这次没跑成：" + String(e.message || e), "bad")
+        + noteBox("常见原因：网盘 cookie 没配 / 服务刚重启 / 出口被风控。"
+          + "日志在项目 logs/ 目录。"));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+});
+
+$("#pwd").value = token;
+$("#pwd").addEventListener("change", (e) => {
+  token = e.target.value.trim();
+  localStorage.setItem("wb_token", token);
+  loadAll();
+});
+$("#reload").addEventListener("click", loadAll);
+$("#auto").addEventListener("change", (e) => {
+  clearInterval(timer);
+  const s = Number(e.target.value);
+  if (s > 0) timer = setInterval(loadAll, s * 1000);
+});
+
+// ------------------------------------------------- 授权状态 / 购买续费(2026-11-20)
+// ★ 以前控制台里完全没有"什么时候到期"这一格:客户是某天早上发现发不出去帖
+//   才来问的。到期前 7 天变黄、失效变红,而且文字里带天数 —— 只靠颜色说话,
+//   色弱用户和黑白截图都读不出来。
+let LIC = null, BUY_PLAN = "", BUY_TIMER = null, BUY_READY = false;
+//: 当前是否处在续费模式(mode=renewal)。业务面板全隐藏,只留授权与购买。
+let RENEWAL = false;
+
+function fillRenewNote() {
+  const s = LIC || {};
+  let txt;
+  if (s.expires_at && s.days_left !== null && s.days_left !== undefined
+      && s.days_left < 0) {
+    txt = "卡密 …" + s.card_tail + " 已于 " + s.expires_at + " 到期。";
+  } else if (s.expires_at) {
+    txt = (s.why || "本机授权校验未通过") + "。有效期到 " + s.expires_at
+      + ",联网或重启服务可能直接恢复,不必急着买。";
+  } else {
+    txt = "本机尚未激活。买一张卡密后会自动填入并激活。";
+  }
+  $("#renew-note").textContent = txt;
+}
+
+function showRenewal() {
+  RENEWAL = true;
+  $("#renew-bar").style.display = "";
+  document.querySelectorAll("main > section").forEach(s => {
+    if (s.id !== "renew-only") s.style.display = "none";
+  });
+  $("#renew-only").style.display = "";
+  setConn(true, "续费模式");
+}
+
+async function loadLicense() {
+  const el = $("#lic");
+  try {
+    const s = await api("/api/license");
+    LIC = s;
+    el.className = "ver";
+    if (!s.required) {
+      el.textContent = "授权 自用";
+      el.title = "未启用卡密校验(LICENSE_REQUIRED 未设),仅本机自用";
+      return;
+    }
+    if (s.ok) {
+      const d = s.days_left;
+      el.textContent = (d == null) ? "授权 有效"
+        : (d <= 0 ? "授权 今天到期" : "授权 剩 " + d + " 天");
+      el.title = "卡密 …" + s.card_tail + " · 到期 " + s.expires_at
+        + " · 机器码 " + s.machine_code;
+      if (d != null && d <= 7) el.classList.add("lic-warn");
+      return;
+    }
+    // ★ ok=false 有两种意思,措辞必须分开:有效期还在却校验不过,几乎都是
+    //   "离线超过宽限期"—— 这时让人去买新卡是错的,重启联网就好。
+    const notExpired = s.expires_at && s.days_left != null && s.days_left >= 0;
+    el.textContent = notExpired ? "授权 待联网校验" : "授权 已失效";
+    el.classList.add(notExpired ? "lic-warn" : "lic-bad");
+    el.title = (s.why || "授权校验未通过")
+      + (notExpired ? " —— 有效期还在,联网(或重启服务)即可恢复" : "");
+  } catch (e) {
+    el.className = "ver";
+    el.textContent = "授权 ?";
+    el.title = "取授权状态失败:" + (e.message || e) + "(不影响已激活的有效期)";
+  }
+}
+
+function closeBuy() {
+  $("#buy-layer").classList.remove("on");
+  clearInterval(BUY_TIMER);
+  BUY_TIMER = null;
+}
+
+async function openBuy() {
+  $("#buy-layer").classList.add("on");
+  $("#buy-state").textContent = "";
+  $("#buy-plans").innerHTML = "";
+  $("#buy-tip").textContent = "正在取套餐…";
+  $("#buy-go").disabled = true;
+  BUY_PLAN = "";
+  BUY_READY = false;
+  try {
+    const r = await api("/api/buy/plans");
+    // ★ 通道不可用时也要让人**看见价格**（知道续费多少钱），但按钮必须禁用 ——
+    //   能点、点了报错，是最容易让人以为"软件坏了"的形态。
+    BUY_READY = !!r.pay_ready;
+    const head = (LIC && LIC.expires_at)
+      ? "当前到期 " + esc(LIC.expires_at) : "尚未激活";
+    // 价格来源要如实说:fallback 是服务器连不上时的兜底显示,此时下单会失败,
+    // 不标出来的话用户会以为"点了没反应"是软件坏了
+    $("#buy-tip").innerHTML = esc(head)
+      + (r.pay_ready ? "" : " · <b>支付通道当前不可用</b>(联系作者购买)")
+      + (r.source === "fallback" ? " · 价格取自本地兜底值" : "");
+    $("#buy-plans").innerHTML = (r.plans || []).map(p => `
+      <div class="plan" data-plan="${esc(p.plan)}">
+        <div class="p-name">${esc(p.name)}</div>
+        <div class="p-money">¥${esc(p.money)}</div>
+        <div class="p-sub">${esc(String(p.days))} 天`
+      + (p.tokens ? ` · ${Math.round(p.tokens / 10000)} 万 tok/月` : "")
+      + `</div></div>`).join("");
+    if (!(r.plans || []).length) {
+      $("#buy-tip").textContent = "没取到套餐,请稍后重试或直接联系作者。";
+    }
+  } catch (e) {
+    $("#buy-tip").textContent = "取套餐失败:" + (e.message || e);
+  }
+}
+
+async function startPay() {
+  if (!BUY_PLAN) return;
+  if (!BUY_READY) {          // 兜底:按钮被别处启用过也不许发请求
+    $("#buy-state").textContent = "支付通道当前不可用,请联系作者购买。";
+    return;
+  }
+  const btn = $("#buy-go");
+  btn.disabled = true;
+  btn.textContent = "下单中…";
+  try {
+    const o = await api("/api/buy/order", {
+      method: "POST", body: JSON.stringify({plan: BUY_PLAN})
+    });
+    const w = window.open(o.pay_url, "_blank");
+    if (!w) {
+      $("#buy-state").innerHTML = '<span style="color:var(--warn)">'
+        + "浏览器拦了新窗口,请手动打开:" + esc(o.pay_url) + "</span>";
+    }
+    pollOrder(o.order_no, o.money);
+  } catch (e) {
+    $("#buy-state").innerHTML = '<span style="color:var(--bad)">'
+      + esc(String(e.message || e)) + "</span>";
+  } finally {
+    btn.textContent = "去支付";
+    btn.disabled = !BUY_PLAN;
+  }
+}
+
+function pollOrder(no, money) {
+  clearInterval(BUY_TIMER);
+  let n = 0;
+  $("#buy-state").textContent = "等待支付…(订单 " + no + ",¥" + money + ")";
+  BUY_TIMER = setInterval(async () => {
+    if (++n > 200) {          // 10 分钟:够扫码,也不至于挂一整天
+      clearInterval(BUY_TIMER);
+      $("#buy-state").textContent = "已等待 10 分钟仍未见到账(订单 " + no
+        + ")。若已付款,稍后刷新页面看授权日期即可,不必重复支付。";
+      return;
+    }
+    try {
+      const s = await api("/api/buy/order/" + encodeURIComponent(no));
+      if (s.status === "paid") {
+        clearInterval(BUY_TIMER);
+        BUY_TIMER = null;
+        if (s.activated) {
+          $("#buy-state").innerHTML = '<span style="color:var(--ok)">'
+            + "支付成功,已自动激活"
+            + (s.expires_at ? ",新到期 " + esc(s.expires_at) : "") + "</span>";
+          loadLicense();
+        } else {
+          // 已付费但没激活成功是最该说清楚的一种状态:钱已经付了,别让人以为丢了
+          $("#buy-state").innerHTML = '<span style="color:var(--warn)">'
+            + esc(s.note || "已支付,但自动激活未完成") + "</span>";
+        }
+      } else if (s.status === "expired") {
+        clearInterval(BUY_TIMER);
+        BUY_TIMER = null;
+        $("#buy-state").textContent = "订单已超时未支付,请重新下单。";
+      }
+    } catch (e) { /* 网络抖一下就继续轮询,别把一次超时当成失败 */ }
+  }, 3000);
+}
+
+$("#buy").addEventListener("click", openBuy);
+$("#lic").addEventListener("click", openBuy);
+$("#buy-close").addEventListener("click", closeBuy);
+$("#buy-layer").addEventListener("click", (e) => {
+  if (e.target.id === "buy-layer") closeBuy();   // 点遮罩关掉
+});
+$("#buy-plans").addEventListener("click", (e) => {
+  const el = e.target.closest(".plan");
+  if (!el) return;
+  document.querySelectorAll("#buy-plans .plan")
+    .forEach(x => x.classList.remove("sel"));
+  el.classList.add("sel");
+  BUY_PLAN = el.dataset.plan;
+  $("#buy-go").disabled = !BUY_READY;
+  if (!BUY_READY) {
+    $("#buy-state").innerHTML = '<span style="color:var(--warn)">'
+      + "支付通道当前不可用,请联系作者购买(QQ 2391957313)。</span>";
+  }
+});
+$("#buy-go").addEventListener("click", startPay);
+$("#renew-buy").addEventListener("click", openBuy);
+$("#renew-reload").addEventListener("click", loadAll);
+
+// ------------------------------------------------- 受控重启(2026-12-01)
+// ★ 用原生 fetch 探 /api/health,不走 api():重启窗口里旧进程会被停掉,
+//   api() 遇到连接失败/401 会改顶部连接灯,那是"重启中"不是"口令错了"。
+$("#svc-restart").addEventListener("click", async () => {
+  const out = $("#svc-restart-out");
+  const btn = $("#svc-restart");
+  if (!confirm("确定重启服务？正在跑的任务会中断，看门狗将在 1-5 分钟内自动拉起服务。")) return;
+  btn.disabled = true;
+  out.innerHTML = '<div class="note warn">已提交重启请求，等待服务响应…</div>';
+  let oldPid = 0;
+  try {
+    const h = await fetch("/api/health", {cache: "no-store"}).then(r => r.json());
+    oldPid = h.pid || 0;
+  } catch (e) { /* 探不到旧 pid 也能继续:下面按"health 恢复"判完成 */ }
+  try {
+    await api("/api/restart", {method: "POST"});
+  } catch (err) {
+    btn.disabled = false;
+    out.innerHTML = '<div class="note bad">重启请求失败：'
+      + esc(String(err.message || err)) + '</div>';
+    return;
+  }
+  out.innerHTML = '<div class="note warn">旧进程已停，等看门狗巡检拉起（1-5 分钟）…</div>';
+  const t0 = Date.now();
+  const tick = setInterval(async () => {
+    if (Date.now() - t0 > 360000) {
+      clearInterval(tick);
+      btn.disabled = false;
+      out.innerHTML = '<div class="note bad">6 分钟内没等到新进程。'
+        + '请检查计划任务 Matrix9006Watchdog 与 logs/watchdog_service.err。</div>';
+      return;
+    }
+    try {
+      const h = await fetch("/api/health", {cache: "no-store",
+        headers: token ? {"X-Token": token} : {}}).then(r => r.json());
+      const fresh = h && h.ok && (!oldPid || !h.pid || h.pid !== oldPid);
+      if (fresh) {
+        clearInterval(tick);
+        out.innerHTML = '<div class="note ok">服务已恢复（新 PID '
+          + esc(h.pid || "—") + '），正在刷新页面…</div>';
+        setTimeout(() => location.reload(), 700);
+      }
+    } catch (e) { /* 重启窗口内连不上是正常的,继续等 */ }
+  }, 5000);
+});
+
+loadAll();
+</script>
+</body>
+</html>

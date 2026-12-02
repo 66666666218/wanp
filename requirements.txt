@@ -1,0 +1,53 @@
+# 网盘资源矩阵系统 · 依赖
+# 说明:版本下限按 vendor/ 里来自 redian 的模块实际用法定的,不要随意降级。
+
+# ---- 采集 / 协议 ----
+aiotieba>=4.8.1          # 贴吧协议底座(采集/签到/关注/点赞 + 发布前协议预检)。
+                         # ★ 发主题帖接口它没有:2026-10-18 四路实证(4.8.1);
+                         #   2026-11-04 复核 PyPI 4.8.4 与上游 master 仍无
+                         #   add_thread/add_post —— 发帖走浏览器通道 + 协议预检
+                         #   (app/adapters/tieba.py _precheck),纯协议发帖不可行
+requests>=2.31.0         # vendor 里 quark/baidu/zhihu/llm 都在用
+curl_cffi>=0.7.0         # TLS 指纹伪装(impersonate);注意 CA 包路径必须纯 ASCII
+httpx>=0.27.0
+
+# ---- 浏览器自动化(仅知乎发布需要,M6) ----
+# 微博发布已改纯协议(m.weibo.cn/api/statuses/update),Playwright 只剩知乎一个用户
+playwright>=1.45.0
+
+# ---- 后端 ----
+fastapi>=0.111.0
+uvicorn>=0.30.0
+sqlalchemy>=2.0.30
+apscheduler>=3.10.4
+pydantic>=2.7.0
+pydantic-settings>=2.3.0
+
+# ---- 凭据加密 ----
+cryptography>=42.0.0
+
+# ---- 业务库对接(redu,2026-11-23) ----
+# 用户的运营库在 VPS 的 docker 内网,3306 不暴露公网 —— 只能走 SSH 隧道,
+# 这也是刻意保持的(库里存着采集 cookie 与密码哈希)。
+paramiko>=3.4.0          # 隧道底座(发布包上传本来就在用)
+sshtunnel>=0.4.0         # SSH 本地端口转发
+pymysql>=1.1.0           # MySQL 驱动,纯 Python 无需编译
+
+# ---- 本地验证码识别(贴吧滑块缺口,2026-11-24 实测组合) ----
+# ★ 固定的是**本机已验证可推理**的组合:系统 Python 3.13 + 5.1.0.95 + 2.5.5,
+#   两张真实 wappass 缺口图 conf 0.951/0.953。README 推荐 4.12.0.88+2.2.6,
+#   那是另一套兼容组合,别在没重跑真图冒烟前混着换。
+# ★ opencv-python 与 opencv-python-headless **不能同时装**(两份都写 cv2/,
+#   后装的会盖掉前装的,行为随安装顺序变);11-24 已卸掉 headless 那份。
+captcha-recognizer==1.0.2    # 模型随包,离线可推理;入口 from captcha_recognizer.slider import Slider
+opencv-python==5.1.0.95
+numpy==2.5.5
+
+# ---- 工具 ----
+python-dotenv>=1.0.0
+
+# ---- 开发期静态检查(不参与运行) ----
+# ★ 专抓 `undefined name` —— 第六轮它一次抓出两个"只在特定分支才炸"的真 bug:
+#   digest() 的 PublishTask(每日归因作业每天 9:00 必崩)、run_task 的 get_settings。
+#   改完代码先跑: python -m pyflakes app tools tests
+pyflakes>=3.2.0
