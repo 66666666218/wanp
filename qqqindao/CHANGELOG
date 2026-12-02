@@ -1,3 +1,5 @@
+- [2026-12-02 15:31] CHORE: 代码整合进 GitHub `66666666218/wanp` 仓库（子目录 `qqqindao/`）。远端原为 gzhzdfw 公众号流水线（164 提交），用 `git subtree add --prefix=qqqindao` 以合并提交接入，本地 94 提交历史完整保留（总 260 提交）。根 README 改为双项目说明，根 `.gitignore` 补 qqqindao 子项目规则。**推送前安全处理**：真实卡密从全部历史清除（`git filter-branch` 重写 + 对象 gc，`git log -S` 归零），`.env`/`accounts.json`/`data/` 均未入库；认证走 SSH（HTTPS 代理 502）。
+(Files: qqqindao/ (subtree), README.md, .gitignore, CHANGELOG)
 - [2026-11-23 15:11] CHORE: 发布 v1.1 到下载站（新 exe + 完整性白名单）。
   · 产物 `dist/QQ频道运营台.exe` 38,881,462 B，sha256
     `9602518cf86163d715340d7ccab088065b6bf88eb9491a93b3b89b836a4dd4a2`。
