@@ -371,11 +371,122 @@ def test_resend_relinks_batch_and_keeps_old_row(pub_db):
                                      previous_schedule_id=prev) == 0
 
 
+def test_resend_accepts_followed_unknown_batch(pub_db):
+    """`finish_schedule` 会把结果未知的合并批次跟随成 unknown；补发要照旧认它。"""
+    prev = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time(),
+                              mode="mass", confirm_mass=True,
+                              source_task_ids="1,2", task_id=1,
+                              created_by="merge_scheduler")
+    _merge_batch_with_binding(1, prev)
+    claim = db.claim_schedule_now(prev)
+    assert claim is not None
+    assert db.record_schedule_click(claim)
+    assert db.finish_schedule(claim, verdict="unknown", clicked=True)
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert batch["status"] == "unknown" and int(batch["schedule_id"]) == prev
+    sid = db.create_resend_schedule(account_id=1, appmsgid="100",
+                                    due_at=time.time() + 60,
+                                    previous_schedule_id=prev)
+    assert sid and sid != prev
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert int(batch["schedule_id"]) == sid and batch["status"] == "unknown"
+
+
 def test_claim_due_is_exclusive(pub_db):
     db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1)
     first = db.claim_due(limit=5)
     second = db.claim_due(limit=5)
     assert len(first) == 1 and second == []
+
+
+def test_finish_schedule_follows_merge_batch_status(pub_db):
+    """2026-12-02 实测缺口：批次建好后一直停在 scheduled。
+
+    结果必须跟随到批次，但只能改「正指向本条排程、同号同稿」的批次；
+    普通任务不建批次，可重试的失败也不能把批次提前改掉。
+    """
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1,
+                             mode="mass", confirm_mass=True, source_task_ids="1,2",
+                             task_id=1, created_by="merge_scheduler")
+    _merge_batch_with_binding(1, sid)
+    claim, = db.claim_due()
+    assert db.finish_schedule(claim, verdict="sent", clicked=True)
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert batch["status"] == "sent"
+    assert db.get_schedule(sid)["status"] == "sent"
+    stats = db.merge_stats("2026-12-01")  # 批次日期由 `_merge_batch_with_binding` 固定
+    assert stats["sent"] == 1 and stats["scheduled"] == 0
+
+    # 可重试的失败仍保持 scheduled —— 排程自己退避重跑，批次不能先落 failed。
+    # 先重置第一条（建新排程会被 ux_publish_active 拦住）。
+    with db.session() as c:
+        c.execute("UPDATE publish_schedules SET status='pending', clicked_at=0, "
+                  "lease_until=0, attempts=0, next_try_at=0 WHERE id=?", (sid,))
+        c.execute("UPDATE merge_batches SET status='scheduled' "
+                  "WHERE account_id=1 AND schedule_id=?", (sid,))
+    retry = db.claim_schedule_now(sid)
+    assert retry is not None
+    assert db.finish_schedule(retry, verdict="failed", retry_at=time.time() + 300)
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert batch["status"] == "scheduled" and db.get_schedule(sid)["status"] == "pending"
+
+
+def test_follow_skips_foreign_or_unbound_batches(pub_db):
+    """跟随只认同号同稿且正指向本条排程的合并批次。"""
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1,
+                             source_task_ids="1,2", task_id=1,
+                             created_by="merge_scheduler")
+    with db.session() as c:
+        c.execute(
+            "INSERT INTO merge_batches (account_id, merge_date, item_count, "
+            "source_task_ids, source_appmsgids, merged_appmsgid, item_binding, "
+            "schedule_id, status, created_at, updated_at) "
+            "VALUES (2, '2026-12-01', 2, '1,2', '100,101', '100', '{}', ?, "
+            "'scheduled', 0, 0)", (sid,))
+    claim, = db.claim_due()
+    assert db.finish_schedule(claim, verdict="sent", clicked=True)
+    # 别的号引用同一排程：不是它的批次，不能跟着改
+    batch, = db.merge_batches_for_draft(2, "100")
+    assert batch["status"] == "scheduled"
+    # 普通任务（非合并建）没有批次
+    sid2 = db.create_schedule(account_id=1, appmsgid="101", due_at=time.time() - 1)
+    assert db.finish_schedule(db.claim_schedule_now(sid2), verdict="sent", clicked=True)
+    assert db.merge_batches_for_draft(1, "101") == []
+
+
+def test_backfill_follows_only_terminal_schedules(pub_db):
+    """老库批次停在 scheduled：只按已终态的排程补正，在途/未取消的不动。"""
+    sid = db.create_schedule(account_id=1, appmsgid="100", due_at=time.time() - 1,
+                             source_task_ids="1,2", task_id=1,
+                             created_by="merge_scheduler")
+    with db.session() as c:
+        c.execute(
+            "INSERT INTO merge_batches (account_id, merge_date, item_count, "
+            "source_task_ids, source_appmsgids, merged_appmsgid, item_binding, "
+            "schedule_id, status, created_at, updated_at) "
+            "VALUES (1, '2026-12-01', 2, '1,2', '100,101', '100', '{}', ?, "
+            "'scheduled', 0, 0)", (sid,))
+        c.execute("UPDATE publish_schedules SET status='sent' WHERE id=?", (sid,))
+    assert db.backfill_merge_batch_status() == 1
+    batch, = db.merge_batches_for_draft(1, "100")
+    assert batch["status"] == "sent"
+    # 再跑一次是幂等的，不会把已终态批次改回去
+    assert db.backfill_merge_batch_status() == 0
+
+    sid2 = db.create_schedule(account_id=2, appmsgid="200", due_at=time.time() - 1,
+                              source_task_ids="3", created_by="merge_scheduler")
+    with db.session() as c:
+        c.execute(
+            "INSERT INTO merge_batches (account_id, merge_date, item_count, "
+            "source_task_ids, source_appmsgids, merged_appmsgid, item_binding, "
+            "schedule_id, status, created_at, updated_at) "
+            "VALUES (2, '2026-12-01', 1, '3', '200', '200', '{}', ?, "
+            "'scheduled', 0, 0)", (sid2,))
+        # 排程仍在途：批次保持 scheduled，等 finish_schedule 正常跟随
+        c.execute("UPDATE publish_schedules SET status='running' WHERE id=?", (sid2,))
+    assert db.backfill_merge_batch_status() == 0
+    batch, = db.merge_batches_for_draft(2, "200")
+    assert batch["status"] == "scheduled"
 
 
 def test_recover_stale_lands_unknown_not_pending(pub_db):

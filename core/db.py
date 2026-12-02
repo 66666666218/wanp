@@ -1545,6 +1545,68 @@ def recover_stale() -> int:
 _LIVE_SCHEDULE = "id=? AND status='running' AND attempts=? AND lease_until=? AND lease_until>?"
 
 
+def _follow_merge_batch(c: sqlite3.Connection, claim: sqlite3.Row, status: str,
+                        now: float) -> None:
+    """把本次发表结果同步到这条排程归属的合并批次。
+
+    2026-12-02 实测：批次建好后一直是 `scheduled`，`/publish/merge/status`
+    的「仅合并」恒为 0。这里只做**跟随**：必须同号、同合并稿、批次正指向本条
+    排程，且批次停在 `scheduled` / `unknown` —— 任何一项不符都不改批次。只在
+    终态（sent/failed/unknown）跟随；可重试的失败保持原状态，排程自己退避。
+    `unknown` 是补发场景：结果未知的旧排程 → 补建新排程（批次改指新排程、
+    仍是 `unknown`），新排程发出后这里才能把它推到 `sent`。
+    """
+    if str(claim["created_by"] or "") != "merge_scheduler":
+        return
+    cur = c.execute(
+        "UPDATE merge_batches SET status=?, updated_at=? "
+        "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? "
+        "AND status IN ('scheduled','unknown')",
+        (status, now, int(claim["account_id"] or 0), str(claim["appmsgid"] or ""),
+         int(claim["id"])))
+    if not cur.rowcount:
+        return
+    # 已发出但批次还挂着清理说明（`merge_cleanup_ready` 的 posted 分支写入），
+    # 结果已确定，这条说明不再需要（原稿留在箱里是事实，批次状态已说明结果）。
+    if status == "sent":
+        c.execute(
+            "UPDATE merge_batches SET error='', updated_at=? "
+            "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? "
+            "AND status='sent' AND error<>''",
+            (now, int(claim["account_id"] or 0), str(claim["appmsgid"] or ""),
+             int(claim["id"])))
+
+
+def backfill_merge_batch_status() -> int:
+    """把历史上停在 `scheduled`、但排程早已终结的批次按排程结果对账。
+
+    2026-12-02 之前 `finish_schedule` 从不推进批次，线上 9 条今日批次与 12-01
+    所有批次都卡在 `scheduled`。只补「本条排程确已终态」的批次：`sent`/`failed`/
+    `unknown` 三种，`pending`/`running`/`canceled` 一律不动（还在途的批次保持
+    `scheduled`，由 `finish_schedule` 正常跟随）。返回更新行数，只读追加。
+    """
+    now = time.time()
+    with session() as c:
+        cur = c.execute(
+            "UPDATE merge_batches SET status="
+            "COALESCE((SELECT s.status FROM publish_schedules s "
+            "          WHERE s.id=merge_batches.schedule_id "
+            "            AND s.account_id=merge_batches.account_id "
+            "            AND s.appmsgid=merge_batches.merged_appmsgid "
+            "            AND s.created_by='merge_scheduler' "
+            "            AND s.status IN ('sent','failed','unknown')), 'scheduled'), "
+            "updated_at=? "
+            "WHERE status='scheduled' AND EXISTS ("
+            "  SELECT 1 FROM publish_schedules s "
+            "  WHERE s.id=merge_batches.schedule_id "
+            "    AND s.account_id=merge_batches.account_id "
+            "    AND s.appmsgid=merge_batches.merged_appmsgid "
+            "    AND s.created_by='merge_scheduler' "
+            "    AND s.status IN ('sent','failed','unknown'))",
+            (now,))
+        return int(cur.rowcount or 0)
+
+
 def _lease_args(claim: sqlite3.Row, now: float) -> tuple[int, int, float, float]:
     return claim["id"], claim["attempts"], claim["lease_until"], now
 
@@ -1591,6 +1653,8 @@ def finish_schedule(claim: sqlite3.Row, *, verdict: str, clicked: bool = False,
             (status, clicked_at, retry_at if status == "pending" else 0,
              now if status == "sent" else 0, last_error[:2000], result[:2000], now, claim["id"]),
         )
+        if status in {"sent", "failed", "unknown"}:
+            _follow_merge_batch(c, claim, status, now)
         return True
 
 
@@ -1736,7 +1800,10 @@ def create_resend_schedule(*, account_id: int, appmsgid: str, due_at: float,
         if len(batches) != 1:
             return 0
         batch = batches[0]
-        if (batch["status"] != "scheduled"
+        # 结果未知的批次允许补发：`finish_schedule` 会把它的状态跟随成
+        # `unknown`（见 `_follow_merge_batch`），这里同步放宽；补建成功后
+        # 批次被重新指到新排程（`status` 不变，仍是 `unknown`）。
+        if (batch["status"] not in ("scheduled", "unknown")
                 or int(batch["schedule_id"] or 0) != int(prev["id"])
                 or str(batch["source_task_ids"] or "") != str(prev["source_task_ids"] or "")
                 or not batch["item_binding"]):
@@ -1752,7 +1819,7 @@ def create_resend_schedule(*, account_id: int, appmsgid: str, due_at: float,
         now = time.time()
         c.execute(
             "UPDATE merge_batches SET schedule_id=?, updated_at=? "
-            "WHERE id=? AND schedule_id=? AND status='scheduled'",
+            "WHERE id=? AND schedule_id=? AND status IN ('scheduled','unknown')",
             (int(sid), now, int(batch["id"]), int(prev["id"])),
         )
         return int(sid)
@@ -1811,6 +1878,10 @@ def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
     也完全一致，原稿留在草稿箱只是垃圾。改为：排程**尚未被领取**时按原来的方式
     复核并在绑定失效时取消；排程**已点击或已发出**时只删原稿，不再取消、不改
     排程状态。绑定对不上时照旧整批中止（没有任何删除）。
+
+    2026-12-02 起 `finish_schedule` 会把批次跟随成 sent/failed/unknown（见
+    `_follow_merge_batch`）。已发出的批次不再要求 `status='scheduled'`，改认
+    sent；其余条件（批次条目绑定、篇数、来源任务与草稿、号内归属）照旧复核。
     """
     if not sources or not item_binding:
         return ""
@@ -1827,8 +1898,9 @@ def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
         batches = merge_batches_for_draft(account_id, appmsgid, conn=c)
         tasks = ",".join(str(src.task_id) for src in sources)
         drafts = ",".join(src.appmsgid for src in sources)
+        ok_statuses = ("scheduled", "sent") if posted else ("scheduled",)
         if (len(batches) == 1 and batches[0]["schedule_id"] == schedule_id
-                and batches[0]["status"] == "scheduled" and batches[0]["item_binding"] == item_binding
+                and batches[0]["status"] in ok_statuses and batches[0]["item_binding"] == item_binding
                 and batches[0]["item_count"] == len(sources) and schedule["task_id"] == sources[0].task_id
                 and batches[0]["source_appmsgids"] == drafts
                 and batches[0]["source_task_ids"] == schedule["source_task_ids"] == tasks
@@ -1836,12 +1908,14 @@ def merge_cleanup_ready(account_id: int, appmsgid: str, schedule_id: int, *,
             return "posted" if posted else "pending"
         if posted:
             # 已经发出去了：删原稿只是清理，不能因此把已发出的任务改判失败。
-            reason = "合并稿已发出，但原稿归属已变化，停止清理"
+            # 批次可能已被 `finish_schedule` 跟随成 unknown：结果未定时连说明
+            # 都不写，留在 scheduled/sent 的才附上清理中止原因。
             now = time.time()
             c.execute("UPDATE merge_batches SET error=?, updated_at=? "
                       "WHERE account_id=? AND merged_appmsgid=? AND schedule_id=? "
-                      "AND status='scheduled'",
-                      (reason, now, account_id, appmsgid, schedule_id))
+                      "AND status IN ('scheduled','sent')",
+                      ("合并稿已发出，但原稿归属已变化，停止清理", now,
+                       account_id, appmsgid, schedule_id))
             return ""
         reason = "合并原稿归属或排程绑定已变化，停止清理及自动发表"
         now = time.time()
@@ -1943,8 +2017,8 @@ def merged_task_ids(days: int = 7) -> set[int]:
 def merge_stats(merge_date: str = "") -> dict:
     """合并概况：今日各状态计数 + 条数与多图文上限无关，只是展示用。"""
     day = merge_date or time.strftime("%Y-%m-%d")
-    out = {"date": day, "accounts": 0, "merged": 0, "failed": 0, "unknown": 0,
-           "pending": 0, "scheduled": 0, "items": 0}
+    out = {"date": day, "accounts": 0, "merged": 0, "sent": 0, "failed": 0,
+           "unknown": 0, "pending": 0, "scheduled": 0, "items": 0}
     with closing(connect()) as c:
         rows = c.execute(
             "SELECT status, COUNT(*) n, COALESCE(SUM(item_count),0) items "

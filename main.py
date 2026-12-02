@@ -844,7 +844,8 @@ def _print_merge_status() -> int:
           f"首条{'带' if getattr(settings, 'publish_notify_first', True) else '不带'}群发通知")
     st = db.merge_stats()
     print(f"  今日({st['date']}): 批次 {st['accounts']} / 已排定时 {st['scheduled']}"
-          f" / 仅合并 {st['merged']} / 失败 {st['failed']} / 篇数 {st['items']}")
+          f" / 已发出 {st['sent']} / 仅合并 {st['merged']} / 失败 {st['failed']}"
+          f" / 篇数 {st['items']}")
     rows = db.list_merge_batches(limit=20)
     if not rows:
         print("  (还没有合并批次)")
@@ -894,6 +895,15 @@ def _run_merge(account: int = 0, dry_run: bool = False) -> int:
     return 0 if bad == 0 else 1
 
 
+def _backfill_merge_status() -> int:
+    """把历史上停在 scheduled 的合并批次按排程终态补正（只读之外只写批次状态）。"""
+    from core import db
+
+    n = db.backfill_merge_batch_status()
+    print(f"  ✓ 已按排程终态补正 {n} 条合并批次" if n else "  · 没有需要补正的批次")
+    return 0
+
+
 def cmd_publish(a: argparse.Namespace) -> int:
     """定时发表: 建/列/取消/立即执行 —— 会真的把草稿发出去（需显式开开关）。
 
@@ -913,6 +923,9 @@ def cmd_publish(a: argparse.Namespace) -> int:
 
     if a.merge_status:
         return _print_merge_status()
+
+    if getattr(a, "merge_backfill", False):
+        return _backfill_merge_status()
 
     if a.merge:
         return _run_merge(account=int(a.account or 0), dry_run=bool(a.dry_run))
@@ -4319,6 +4332,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="立即把今天各号待合并的草稿合成多图文并排定时")
     p.add_argument("--merge-status", dest="merge_status", action="store_true",
                    help="看今天的合并批次与开关")
+    p.add_argument("--merge-backfill", dest="merge_backfill", action="store_true",
+                   help="只读对账：把历史上停在 scheduled 的合并批次按排程终态补正")
     p.add_argument("--dry-run", dest="dry_run", action="store_true",
                    help="配合 --merge：只列出将合并哪些篇，不建草稿不删原稿")
     p.set_defaults(fn=cmd_publish)

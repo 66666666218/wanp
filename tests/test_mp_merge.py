@@ -86,7 +86,8 @@ def _fake_draft(monkeypatch, *, ok: bool = True, change=None):
 
     def delete(acct: MPAccount, appmsgid: str) -> DraftResult:
         batch = db.get_merge_batch(acct.id, mp_merge.local_today())
-        assert batch["status"] == "scheduled" and batch["item_binding"]
+        # 排程可能已被群发线程领取并发出，批次随 `finish_schedule` 变 sent。
+        assert batch["status"] in ("scheduled", "sent") and batch["item_binding"]
         assert db.get_schedule(batch["schedule_id"])["appmsgid"] == NEW_DRAFT
         deleted.append(appmsgid)
         return DraftResult(ok=True, media_id=appmsgid)
@@ -599,7 +600,8 @@ def test_merge_cleans_originals_when_schedule_already_sent(merge_db, acct, monke
     row = db.get_schedule(r.schedule_id)
     assert row["status"] == "sent"
     batch = db.get_merge_batch(acct.id, mp_merge.local_today())
-    assert batch["status"] == "scheduled" and not batch["error"]
+    # 同步发表线程收尾时把批次跟随成 sent；之后清理只碰原稿，不改批次。
+    assert batch["status"] == "sent" and not batch["error"]
 
 
 def test_merge_aborts_cleanup_and_reports_when_binding_changed_after_send(
@@ -626,7 +628,8 @@ def test_merge_aborts_cleanup_and_reports_when_binding_changed_after_send(
     row = db.get_schedule(r.schedule_id)
     assert row["status"] == "sent"
     batch = db.get_merge_batch(acct.id, mp_merge.local_today())
-    assert batch["status"] == "scheduled" and "已发出" in batch["error"]
+    # 已发出：批次保持 sent（不能被改判失败），挂上清理中止说明。
+    assert batch["status"] == "sent" and "已发出" in batch["error"]
 
 
 def test_merge_preserves_all_originals_when_merged_draft_changes_before_cleanup(

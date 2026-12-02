@@ -239,6 +239,15 @@ form: appmsgid=<id>
   10:45:18 建、10:46:30 点击。现改为 `pending`/`posted` 两态都允许清理（`posted` 时不取消、
   不改排程状态），绑定对不上时仍整批中止。
   只读预演：16/7/13 号分别 7/7/5 篇通过 `read_draft_snapshot`。
+- **批次状态跟随发表结果（2026-12-02）**：此前 `merge_batches.status` 建好后就永远停在
+  `scheduled`，今天 9 条全如此，`/publish/merge/status` 的「仅合并」恒为 0 ——
+  `finish_schedule()` 只更新 `publish_schedules`，没人推进批次。现在同一写事务里由
+  `_follow_merge_batch()` 跟随：只认 `created_by='merge_scheduler'`，且必须同号、同合并稿
+  （`merged_appmsgid`）、批次正指向本条排程、批次仍是 `scheduled`；只跟随终态
+  `sent`/`failed`/`unknown`，可重试的失败保持 `scheduled`（排程自己退避重跑）。批次跟随成
+  `unknown` 后 `create_resend_schedule` 仍认它（条件从 `== 'scheduled'` 放宽为
+  `in ('scheduled','unknown')`，补建后把批次改指新排程、状态不动）；已发出的 `sent` 批次
+  也允许 `merge_cleanup_ready` 的 posted 分支继续删原稿。`merge_stats()` 新增 `sent` 计数。
 - **已知空壳跳转字段放行**：真实编辑器把未使用的字段填成 `more_read_info={"article_list":[]}`、
   `rumor_refutation={"extra_rumor":[]}`、`advert_info={"back_transition":""}` 等；只要求整个结构
   递归为空，出现任何非空内容（尤其地址）仍拦截；未知跳转字段名由前端正则单独拦。

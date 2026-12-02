@@ -1034,6 +1034,15 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 变了时，只把批次 `error` 记为「合并稿已发出，但原稿归属已变化，停止清理」，**不再把已发出的
 任务改判 `failed`**。
 
+**变更（2026-12-02，批次状态跟随）**：此前批次建好后永远停在 `scheduled`，
+`stats.merged` 恒为 0。现在 `db.finish_schedule()` 在同一写事务里把结果跟随到批次
+（`_follow_merge_batch`）：只认 `created_by='merge_scheduler'` 的任务，且必须同号、
+同合并稿、批次正指向本条排程、批次仍是 `scheduled`；终态 `sent`/`failed`/`unknown`
+才跟随，可重试的失败保持 `scheduled`（排程自己退避）。批次变 `unknown` 后仍可走
+`create_resend_schedule` 补发（它同时认 `scheduled` 和 `unknown`）。已发出的批次
+（`sent`）也允许合并清理继续删原稿；`merge_cleanup_ready` 的 posted 分支同时认
+`scheduled`/`sent` 批次，归属对不上时只追加 `error`，不改判已发出的结果。
+
 **发送方式（2026-11-28）**：`PUBLISH_MERGE_MODE` 控制合并稿排的是 `publish` 还是 `mass`。
 默认 `publish`；`mass` 还要求 `PUBLISH_ALLOW_MASS=1`，否则合并直接失败、不建草稿。
 群发排程的 `confirm_mass` 由合并器按配置显式置 1；同号同本地日只允许一条未取消的群发任务，
@@ -1052,11 +1061,15 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
   "started_at": 1793230000.0, "last_run": 0.0, "last_finished": 0.0,
   "last_error": "", "last_results": [],
   "untagged_accounts": [{"id": 2, "name": "号B", "tags": ""}],
-  "stats": {"date": "2026-11-26", "accounts": 0, "merged": 0, "failed": 0,
+  "stats": {"date": "2026-11-26", "accounts": 0, "merged": 0, "sent": 0, "failed": 0,
             "unknown": 0, "pending": 0, "scheduled": 0, "items": 0},
   "note": "每日自动合并已开启：…"
 }
 ```
+
+`stats.sent`（2026-12-02 新增）：排程已真的发出去的批次数（结果由
+`finish_schedule` 从 `publish_schedules` 跟随而来）。`merged` 表示合并完成却没排
+定时，正常流程不会停在这里。
 
 **`untagged_accounts`（2026-12-01 新增）**：启用但没打 `PUBLISH_AUTO_TAG`
 （默认「全自动发表」）的号。合并器会静默跳过它们，前端据此提示并可一键
@@ -1167,6 +1180,14 @@ CLI 等价入口：`python main.py publish --status|--list|--run|--add|--now|--c
 
 `status` 取值：`pending` / `merged`（草稿建好但定时没建成）/ `scheduled` /
 `sent` / `failed` / `unknown` / `skipped`。
+
+**2026-12-02 起** `scheduled` 不再是终态：到点的发表/群发由
+`db.finish_schedule()` 把结果跟随到批次（sent/failed/unknown；可重试失败留在
+`scheduled`）。已发出但原稿归属有变的批次为 `sent` + `error` 说明，不再改判。
+
+历史数据可用 `python main.py publish --merge-backfill` 一次对账：只把「批次停在
+`scheduled`、且本条排程已 `sent`/`failed`/`unknown`」的批次补正，在途/已取消的
+排程不动；幂等，可重复执行。2026-12-02 已在线上补正 18 条（今日 9 条全部 `sent`）。
 
 ### POST `/publish/merge/run` — 立即合并（异步）
 

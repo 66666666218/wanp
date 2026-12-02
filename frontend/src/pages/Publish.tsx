@@ -181,6 +181,7 @@ function MergeCard() {
           <div className="row" style={{ marginBottom: 12 }}>
             <Stat label="今日批次" value={status.stats.accounts ?? 0} />
             <Stat label="已排定时" value={status.stats.scheduled ?? 0} />
+            <Stat label="已发出" value={status.stats.sent ?? 0} />
             <Stat label="仅合并" value={status.stats.merged ?? 0} />
             <Stat label="失败" value={status.stats.failed ?? 0} accent={(status.stats.failed ?? 0) > 0} />
             <Stat label="今日合并篇数" value={status.stats.items ?? 0} unit="篇" />

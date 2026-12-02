@@ -928,7 +928,10 @@ export interface MergeBatch {
 export interface MergeStats {
   date: string;
   accounts: number;
+  /** 合并完成但没排定时（真实流程不会停在这里） */
   merged: number;
+  /** 排程已真的发出（finish_schedule 跟随批次状态） */
+  sent: number;
   failed: number;
   unknown: number;
   pending: number;
