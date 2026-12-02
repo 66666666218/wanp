@@ -1,3 +1,19 @@
+- [2026-12-02 15:31] CHORE: 代码整合进 GitHub `66666666218/wanp`（子目录 `qqqindao/`）。
+  · 远端原是 gzhzdfw 公众号流水线（164 提交）。用 `git subtree add --prefix=qqqindao`
+    以**合并提交**接入 ⇒ 本项目 94 提交历史完整保留（合并后总计 260 提交，538+177 文件）；
+    子目录内容与本地 177 个文件 **blob 级逐一对齐**（无差异）。
+  · 推送前安全处理（公开仓库）：①真实卡密从**全部历史**清除 —— `git filter-branch`
+    重写 + 过期 reflog + `gc --prune=now`，`git log -S` 归零；②`.env`、`config/accounts.json`、
+    `data/` 均未入库；③服务器密码从不在被跟踪文件，复核确认。
+  · **认证坑**：HTTPS 走本机代理（127.0.0.1:60366）持续 502 / `Empty reply`，
+    `ls-remote` 却偶尔成功 ⇒ 推送一律走 **SSH**（`git@github.com:66666666218/wanp.git`，
+    `id_ed25519` 账号 66666666218 鉴权通过）。
+  · 新增 `tools/sync_monorepo.py`：以后本项目有新提交，跑一次即可把改动子树合并进
+    整合仓库并推送（`--dry-run` 只合并不推），镜像目录 `.workbuddy/monorepo_mirror/`
+    已被忽略、不污染工作区。
+  · 根 README 改为双项目说明（qqqindao / gzhzdfw 两张表 + 各自入口），根 `.gitignore`
+    补 qqqindao 子项目运行数据/凭据规则。
+(Files: tools/sync_monorepo.py, CHANGELOG, 远端 README.md / .gitignore)
 - [2026-11-23 15:11] CHORE: 发布 v1.1 到下载站（新 exe + 完整性白名单）。
   · 产物 `dist/QQ频道运营台.exe` 38,881,462 B，sha256
     `9602518cf86163d715340d7ccab088065b6bf88eb9491a93b3b89b836a4dd4a2`。
