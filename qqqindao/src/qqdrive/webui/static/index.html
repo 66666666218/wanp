@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QQ频道网盘运营台</title>
+<!-- 结构与样式/脚本分离：样式在 app.css，脚本在 app.js。
+     __ASSET_VER__ 启动时替换成进程随机值 —— 改完代码重启即生效，
+     不会被浏览器缓存的老 JS 顶掉（这类"改了没反应"最难查）。 -->
+<link rel="stylesheet" href="/static/app.css?v=__ASSET_VER__">
+</head>
+<body>
+<header>
+  <div class="hd">
+    <div class="logo">Q</div>
+    <div>
+      <h1>QQ频道网盘运营台</h1>
+      <div class="sub" id="root">—</div>
+    </div>
+    <div class="right">
+      <span id="live" class="dot"></span>
+      <span id="liveTxt">连接中…</span>
+      <span style="color:var(--dim2)">·</span>
+      <span id="clock">—</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <div id="notes" class="hide" style="margin-top:16px;padding:11px 14px;border:1px solid rgba(242,181,68,.35);background:rgba(242,181,68,.08);border-radius:10px;color:var(--warn);font-size:12.5px;line-height:1.7"></div>
+  <div class="cards" id="cards"></div>
+
+  <div class="panel" style="margin-bottom:14px">
+    <div class="ph">运行计划<span class="tip" id="planTip">读计划任务…</span>
+      <span class="sp"></span>
+      <span class="tip" id="planNext"></span>
+    </div>
+    <div class="pb">
+      <div class="chips" id="planChips"><span class="chip">加载中…</span></div>
+      <div class="plgrid" id="planParams"></div>
+      <div class="planfoot">
+        <span class="msg" id="planMsg">改完点保存，下一轮开始按新数字跑（不用重启）。</span>
+        <span class="sp"></span>
+        <button class="sm" id="planReload">重新读取</button>
+        <button class="sm primary" id="planSave">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="licPanel" style="margin-bottom:14px">
+    <div class="ph">软件授权<span class="tip">一码一机 · 断网可用 7 天 · 换机去授权中心自助换绑</span>
+      <span class="sp"></span><span id="licBadge" class="badge b-dim">读取中…</span>
+    </div>
+    <div class="pb">
+      <div class="runbar" id="licActive" style="display:none">
+        <span id="licInfo" style="color:var(--dim2);font-size:12px"></span>
+        <span class="sp"></span>
+        <button class="sm" id="licHb">立即校验</button>
+      </div>
+      <div class="runbar" id="licUnact">
+        <input id="licCard" placeholder="粘贴 20 位卡密" style="flex:1;min-width:180px">
+        <button class="primary" id="licAct">激活</button>
+        <span id="licMsg" style="color:var(--dim2);font-size:11.5px"></span>
+      </div>
+      <div class="warnline">本机机器码 <b class="mono" id="licMc">…</b>
+        （换机/重装系统后去 <a href="https://wanp.tian1she.xyz/console" target="_blank">授权中心</a>
+        用卡密 + 这串机器码自助换绑）</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="ph">最近轮次<span class="tip" id="schedTip"></span>
+        <span class="sp"></span>
+        <span class="tip" id="roundsTip"></span>
+      </div>
+      <div class="pb" style="padding:0"><div id="rounds"><div class="empty">加载中…</div></div></div>
+    </div>
+    <div class="panel">
+      <div class="ph">发帖号<span class="tip">轮换 · 撞限流自动冷却</span>
+        <span class="sp"></span>
+        <button class="sm primary" id="addAcct">+ 扫码登录新号</button>
+      </div>
+      <div class="pb" id="accts"><div class="empty">加载中…</div></div>
+    </div>
+  </div>
+
+  <div class="panel" id="joinPanel" style="margin-bottom:14px">
+    <div class="ph">补入频道<span class="tip">发帖的第三个前提：号不在频道里，发出去就是「当前暂无权限」</span>
+      <span class="sp"></span>
+      <span id="joinBadge" class="badge b-dim">未开始</span>
+    </div>
+    <div class="pb">
+      <div class="runbar">
+        <label class="row" style="color:var(--dim);gap:6px">账号
+          <select id="joinAcct"><option value="">读取号池中…</option></select>
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">间隔
+          <input type="number" id="joinGap" min="5" max="120" value="25" style="width:62px">秒
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">本次上限
+          <input type="number" id="joinLimit" min="0" max="300" placeholder="全部" style="width:74px">
+        </label>
+        <button id="joinPlanBtn">查缺口</button>
+        <button class="primary" id="joinStartBtn">开始补</button>
+        <button class="danger" id="joinStopBtn" disabled>停止</button>
+        <span class="sp"></span>
+        <span id="joinMsg" style="color:var(--dim2);font-size:11.5px"></span>
+      </div>
+      <div class="jwrap"><div class="jbar" id="joinBar"><i></i></div><span id="joinPct" class="mono">0/0</span></div>
+      <pre class="logbox" id="joinLog" style="margin-top:10px;border:1px solid var(--line);border-radius:9px;overflow:auto">选好账号 → 点「查缺口」看看还差多少 → 再点「开始补」。</pre>
+      <div class="warnline">按<b>投放池</b>补齐（白名单 ∪ 台账 ∪ 已加入），不是那 30 个白名单 —— 投放目标是全池。
+        25 秒一个，满员频道自动跳过，其它原因立刻停（重试到成功＝撞风控）。中途可停；
+        下次再点会<b>重新算缺口</b>接着补，不用管"跑到哪了"。</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="ph">手动跑一轮<span class="tip">计划任务照常，这里只是补跑/演练</span></div>
+    <div class="pb">
+      <div class="runbar">
+        <div class="seg" id="mode">
+          <button data-dry="1" class="on">演练（不发帖）</button>
+          <button data-dry="0">真跑</button>
+        </div>
+        <label class="row" style="color:var(--dim);gap:6px">
+          目标数 <input type="number" id="targets" min="0" max="60" placeholder="默认" style="width:76px">
+        </label>
+        <label class="row" style="color:var(--dim);gap:6px">
+          阶段 <select id="stages">
+            <option value="">全部（退役→校正→纳新→入群→版块→采集→解析→投放→巡检）</option>
+            <option value="sync,rollout">只校正+投放（最快）</option>
+            <option value="alive">只巡检存活</option>
+            <option value="collect,resolve">只采集+解析</option>
+            <option value="retire">只做退役</option>
+          </select>
+        </label>
+        <button class="primary" id="runBtn">开始</button>
+        <span class="sp"></span>
+        <span id="runState" style="color:var(--dim2)"></span>
+      </div>
+      <div class="logbox" style="margin-top:12px;border:1px solid var(--line);border-radius:9px;overflow:auto">
+        <pre id="runLog">（点「开始」后这里会实时输出）</pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="ph">群引流<span class="tip">帖子里的「👥 加群」那一行</span>
+      <span class="sp"></span>
+      <span id="grpBadge" class="badge b-dim">读取中…</span>
+    </div>
+    <div class="pb">
+      <div class="grprow">
+        <span class="lb">群链接</span>
+        <input type="text" id="grpUrl" placeholder="https://qun.qq.com/...（群邀请链接，粘进来就行）">
+        <span id="grpUrlTag" class="badge b-dim">—</span>
+      </div>
+      <div class="grprow">
+        <span class="lb">文案</span>
+        <input type="text" id="grpCap" placeholder="想第一时间拿到新资源？（留空就用这一句）">
+      </div>
+      <div class="grpdrop" id="grpDrop">
+        <div class="gt" id="grpDropTxt">群二维码图片：点这里选，或直接把图拖进来 —— 会自动认出链接</div>
+      </div>
+      <input type="file" id="grpFile" accept="image/*" class="hide">
+      <div style="color:var(--dim2);font-size:11px;margin:8px 0 3px">帖子里长这样（保存后下一轮生效）</div>
+      <pre class="grpprev off" id="grpPrev">（未配置 —— 帖子里不会出现这一行）</pre>
+      <div class="runbar" style="margin-top:11px">
+        <button class="primary" id="grpSave">保存</button>
+        <button id="grpClear">关掉群引流</button>
+        <span class="sp"></span>
+        <span id="grpMsg" style="color:var(--dim2);font-size:11.5px"></span>
+      </div>
+      <div class="warnline">链接和二维码<b>任选一个</b>即可。二维码上传后会被<b>解成链接</b>写进帖子 ——
+        帖子里的码读者得先长按存图、再去扫一扫里选相册，中间要掉一半人；链接点一下直接进群确认页。
+        <br>⚠️ 网盘链仍然留在帖子里（直接能转存转化最好，也避免"只给群不给链"被当成纯广告）。</div>
+    </div>
+  </div>
+
+  <div class="tabs" id="tabs">
+    <button data-tab="pool" class="on">投放池</button>
+    <button data-tab="block">黑名单</button>
+    <button data-tab="targets">台账</button>
+    <button data-tab="log">运行日志</button>
+    <button data-tab="report">日报</button>
+  </div>
+
+  <div class="tabpane" id="pane-pool">
+    <div class="row" style="margin-bottom:10px">
+      <input type="text" id="poolQ" placeholder="搜名称 / guild_id…" style="width:240px">
+      <select id="poolFilter">
+        <option value="all">全部已加入</option>
+        <option value="pool">仅投放中</option>
+        <option value="out">仅被排除</option>
+        <option value="dead">存活率 0%（发过≥3条）</option>
+      </select>
+      <span class="tip" id="poolTip" style="color:var(--dim2)"></span>
+    </div>
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="poolTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-block">
+    <div class="row" style="margin-bottom:10px">
+      <span style="color:var(--dim2)">撤销后下一轮会重新评估 —— 真不可发的会再被正确拉黑。</span>
+    </div>
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="blockTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-targets">
+    <div class="panel" style="max-height:620px;overflow:auto"><div id="targetTbl"><div class="empty">加载中…</div></div></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-log">
+    <div class="row" style="margin-bottom:10px">
+      <button class="sm" id="logPause">暂停</button>
+      <button class="sm" id="logBottom">跳到底部</button>
+      <span class="sp"></span>
+      <span class="tip" id="logMeta" style="color:var(--dim2)"></span>
+    </div>
+    <div class="panel"><pre id="fileLog" class="logbox tall">加载中…</pre></div>
+  </div>
+
+  <div class="tabpane hide" id="pane-report">
+    <div class="row" style="margin-bottom:10px">
+      <select id="repPick"></select>
+      <span class="sp"></span>
+      <button class="sm" id="repCopy">复制</button>
+    </div>
+    <div class="panel"><pre id="reportMd" class="logbox tall">加载中…</pre></div>
+  </div>
+
+  <!-- 关于 / 作者 / 打赏：常驻页脚，任何 Tab 下都看得到 -->
+  <footer class="foot">
+    <div class="who">
+      <div class="ft">QQ频道网盘运营台</div>
+      <div class="fl">作者：<b>zhou031208n</b><span class="fx">微信 / QQ 同号</span></div>
+      <div class="fl">装不上、跑不通、想加功能，直接找我就行。</div>
+      <div class="fl dim">用得顺手可以打赏一杯咖啡 ☕ —— 纯自愿，不影响任何功能。</div>
+    </div>
+    <div class="rew">
+      <a href="/static/reward.jpg" target="_blank" rel="noopener">
+        <img src="/static/reward.jpg" alt="微信打赏码（随风而遇）" loading="lazy">
+      </a>
+      <div class="rc">微信扫码 · 打赏一杯咖啡钱</div>
+    </div>
+  </footer>
+</div>
+
+<!-- 扫码登录新号 -->
+<div class="mask hide" id="loginMask">
+  <div class="modal">
+    <div class="mh">扫码登录新号
+      <span class="sp"></span>
+      <button class="sm" id="loginCancel">取消</button>
+      <button class="sm" id="loginClose">关闭</button>
+    </div>
+    <div class="mb">
+      <div class="row" id="loginSetup">
+        <label style="color:var(--dim);gap:6px">别名
+          <input id="loginLabel" placeholder="四号" style="width:110px">
+        </label>
+        <button class="primary" id="loginGo">生成二维码</button>
+      </div>
+      <div class="warnline">
+        ⚠️ 凭据管理器里只有 <code>qq-cli:token</code> <b>一个条目</b> —— 登录新号会覆盖
+        「上一次登录的那个号」的登录态。所以一个一个来：<b>登一个、导出一个</b>。
+        已经登记进号池的号不受影响（它们用的是各自导出的 token 文件）。
+      </div>
+      <div id="loginBody" class="hide">
+        <div class="qrwrap">
+          <img id="loginQr" alt="登录二维码">
+          <div class="qside">
+            <div id="loginStep" class="qstep">等扫码…</div>
+            <div class="qhint">用<b>要加的那个号</b>扫码（别扫错号）。扫完会自动继续：
+              导出 token → 登记进号池 → 下一轮投放自动启用。</div>
+            <div><a id="loginUri" href="#" target="_blank" rel="noopener">扫不动？点这里用授权链接</a></div>
+          </div>
+        </div>
+      </div>
+      <div id="loginState" class="lstate"></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/static/app.js?v=__ASSET_VER__"></script>
+</body>
+</html>

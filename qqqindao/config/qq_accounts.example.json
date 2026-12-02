@@ -1,0 +1,38 @@
+{
+  "_说明": [
+    "发帖 QQ 号池。复制为 config/qq_accounts.json 后填入真实值（**已在 .gitignore 中**）。",
+    "",
+    "为什么要有这个：2026-10-14 实测写限流是**账号维度**的 —— 换到今天一条都没",
+    "发过的频道照样被限，所以只有换号才能绕开，N 个号 = N 份配额。",
+    "",
+    "⚠️ 只有配了 2 个及以上 enabled 的号才会启用轮换；1 个或 0 个时系统完全",
+    "保持单号行为（轮换/冷却逻辑一行都不介入）。",
+    "",
+    "怎么拿 token（Windows，凭据管理器是**单条目** qq-cli:token，登录新号会覆盖旧的，",
+    "所以必须**逐个登录、逐个导出**）：",
+    "  1) tencent-channel-cli login --json        # 用第 N 个号扫码",
+    "  2) python tools/export_token.py --out C:/Users/<你>/.qqdrive/token-N",
+    "  3) 回到 1) 登录下一个号（会把凭据管理器里那条覆盖掉，但上一步已存成文件了）",
+    "",
+    "🚨 **第三步别漏：补入群。token 有效 ≠ 能发帖。**",
+    "   系统只验证这个号拿不拿得到 token；「这个号在不在目标频道里」是 QQ 那边的",
+    "   另一回事。2026-10-16 实测：三个号 token 全有效，但只有主号加过频道 ⇒",
+    "   轮换到二号/三号时整轮 `ChannelError: 当前暂无权限`，`ok=0`。",
+    "   查：python -m qqdrive qq-accounts --joins",
+    "   补：运营台「补入频道」面板 —— 选这个号 → 查缺口 → 开始补",
+    "       命令行等价物：python tools/join_pool.py <该号的 token 文件>",
+    "   （补的是**投放池**，不是这个文件里的白名单 —— 见 .env 的 PUBLISH_ALLOWED_GUILDS）"
+  ],
+  "accounts": [
+    {
+      "label": "主号",
+      "token_file": "C:/Users/周万鹏/.qqdrive/token",
+      "enabled": true
+    },
+    {
+      "label": "二号",
+      "token_file": "C:/Users/周万鹏/.qqdrive/token2",
+      "enabled": true
+    }
+  ]
+}
