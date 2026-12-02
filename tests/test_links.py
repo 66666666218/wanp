@@ -690,6 +690,57 @@ def test_publish_canonical_body_keeps_styled_empty_p_blocks():
         assert canonical_body(f'<p {attrs}></p>') != canonical_body("<div></div>")
 
 
+def test_publish_canonical_body_ignores_li_continuation_sections():
+    """2026-12-02 实测 7 号 100000247（wx.version 29252160）：列表项里粗体之后的
+    续行文字在编辑器侧被包进同级无属性 `<section>`，模型侧是 `strong` 的 tail。
+    同版 16 号 100000162 还实测了另一种：整段行内内容（文字+粗体混排）被包壳，
+    模型侧这段文字是父节点文字、粗体再单独包 `<span leaf="">`。只剥这一种；
+    带属性、含块级内容、出现在其它容器里的 section 仍保留差异。"""
+    model = "<ul><li><strong>要点</strong>续行一</li><li><strong>要点二</strong></li></ul>"
+    rendered = ("<ul><li><strong>要点</strong><section>续行一</section></li>"
+                "<li><strong>要点二</strong><section></section></li></ul>")
+    assert canonical_body(model) == canonical_body(rendered)
+    # 文字接回位置正确：前后兄弟的相对顺序不能变。模型侧这里的「前」「尾」
+    # 都是裸文字（编辑器会把裸文字包进 span），所以用 span 写法对照。
+    assert canonical_body("<ul><li><span leaf=\"\">前</span><strong>中</strong>"
+                          "<section>后</section><span leaf=\"\">尾</span></li></ul>") == \
+        canonical_body("<ul><li><span leaf=\"\">前</span><strong>中</strong>"
+                       "<span leaf=\"\">后尾</span></li></ul>")
+    # 文字+行内元素混排被整段包壳时，模型侧开头文字是父节点文字（编辑器再包
+    # `<span leaf="">`），不能靠比对去猜。拆壳只把子节点插回，开头文字仍留在
+    # 父节点文字里，所以模型侧也必须写父节点文字才对得上。
+    assert canonical_body(
+        "<ul><li>适合<strong>学习</strong>的人，也适合<b>上班族</b>。</li></ul>"
+    ) == canonical_body(
+        "<ul><li><section>适合<strong>学习</strong>的人，也适合<b>上班族</b>。</section></li></ul>")
+    # 上一步把开头文字一并压进 strong：模型必须有同样的 span 壳才相等
+    assert canonical_body(
+        '<ul><li><span leaf=""><strong>学习</strong></span>的人</li></ul>'
+    ) == canonical_body(
+        '<ul><li><section><span leaf=""><strong>学习</strong></span>的人</section></li></ul>')
+
+
+@pytest.mark.parametrize("rendered", [
+    # section 带属性：不是已知渲染标记
+    '<ul><li><strong>要点</strong><section class="x">续行</section></li></ul>',
+    # section 里还有子元素（图片/段落）：不是纯文字续行包裹
+    "<ul><li><strong>要点</strong><section><p>续行</p></section></li></ul>",
+    # section 出现在段落等其它容器里：不在已实测的 li/blockquote 范围
+    "<p><strong>要点</strong><section>续行</section></p>",
+])
+def test_publish_canonical_body_keeps_unconfirmed_continuation_sections(rendered: str):
+    model = "<ul><li><strong>要点</strong>续行</li></ul>"
+    assert canonical_body(model) != canonical_body(rendered)
+
+
+def test_publish_continuation_section_link_still_audited():
+    """续行 section 里若藏了外链，正文审查仍必须先拦下（归一化在审查之后）。"""
+    with pytest.raises(LinkError):
+        LinkAudit([]).body('<ul><li><strong>要点</strong>'
+                           '<section>见 <a href="https://other.example.test/x">这里</a>'
+                           "</section></li></ul>")
+
+
 
 def test_publish_leaf_span_attribute_still_audited():
     """leaf 只认空值；其它值仍按未核实编辑属性拦截。"""

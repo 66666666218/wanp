@@ -50,6 +50,12 @@ _PASSIVE_TAGS = _BLOCK_TAGS | frozenset("""
     a abbr b br cite code del em i img ins mark s small span strong sub sup u wbr
     mp-style-type
 """.split())
+# 行内元素：2026-12-02 实测（`wx.version` 29252160）编辑器会把列表项里「文字 +
+# 行内元素」的连续片段包进无属性 `<section>`，模型侧没有这层。归一化只认「内容
+# 全是行内元素」的壳；壳里出现块级、图片或锚链接时原样保留，仍被比较拦下。
+_INLINE_TAGS = frozenset("""
+    abbr b br cite code del em i ins mark s small span strong sub sup u wbr
+""".split())
 _COMMON_ATTRS = frozenset({"id", "class", "style", "lang", "dir", "title", "aria-label", "align"})
 _IMAGE_ATTRS = frozenset("""
     alt src width height loading decoding referrerpolicy draggable data-src data-w data-ratio
@@ -359,8 +365,11 @@ def _strip_pm_markers(root: etree._Element) -> None:
                         parent.insert(pos + i, kid)
     # 2026-11-30 实测：新编辑器把每个块容器的内容再包一层**无属性**的
     # `<section>`（`<li>` 和 `<blockquote>` 都实测出现过；12 个列表项正好多出
-    # 228 字节 = 19×12）。只剥「唯一子节点、无属性」的这一层；带属性或混排的
-    # section 原样保留，仍会被比较拦下。
+    # 228 字节 = 19×12）。只剥「唯一子节点、无属性、子节点不是行内元素」的这一
+    # 层；带属性或混排的 section 原样保留，仍会被比较拦下。2026-12-02 实测
+    # 29252160 的 `<li><section>适合<strong>…</strong>的人…</section></li>` 也
+    # 只满足这一条，但开头文字属于父节点而不是第一个行内元素，所以含行内子元素
+    # 的这种交给下面那段单独处理。
     for node in list(root.iter()):
         if not isinstance(node.tag, str) or node.tag not in {"li", "blockquote"}:
             continue
@@ -370,6 +379,8 @@ def _strip_pm_markers(root: etree._Element) -> None:
         if not isinstance(sec.tag, str) or sec.tag != "section" or sec.attrib:
             continue
         kids = list(sec)
+        if any(isinstance(k.tag, str) and k.tag in _INLINE_TAGS for k in kids):
+            continue
         if kids:
             kids[0].text = (sec.text or "") + (kids[0].text or "")
             idx = node.index(sec)
@@ -380,6 +391,44 @@ def _strip_pm_markers(root: etree._Element) -> None:
         else:
             node.text = (node.text or "") + (sec.text or "")
             node.remove(sec)
+    # 2026-12-02 实测（7 号 `100000247`，16 号 `100000162`，`wx.version` 29252160）：
+    # 新编辑器在列表项里把「一段行内内容」包进**同级**的无属性 `<section>`。
+    # 实测两种形态：`<li><strong>要点</strong><section>续行文字</section></li>`（纯文字
+    # 壳）和 `<li><section>适合<strong>…</strong>的人</section></li>`（文字+行内元素
+    # 混排）。模型侧这两种都没有那层 section。只剥「`li`/`blockquote` 直接子节点、
+    # 零属性、内容是纯文字 + 行内元素」的这一种，且必须按**左侧兄弟的实际内容**
+    # 选接法：左侧已有行内元素时，模型侧那段文字本来就是它的 tail，要接回 tail；
+    # 左侧是裸文字时，模型侧那段文字是父节点文字，编辑器再把它包进 span（span 壳
+    # 会被上一步剥掉），所以接回父节点文字。子节点按原位置逐个插回，末尾文字接到
+    # 最后一个子节点的 tail。带属性、含块级/图片、出现在其它容器里的 section 一律
+    # 原样保留，仍会被逐字比较拦下。正文审查跑在归一化之前（`LinkAudit.body` 用
+    # 原始 HTML），所以壳里的外链照旧会被拦。
+    for node in list(root.iter()):
+        if not isinstance(node.tag, str) or node.tag not in {"li", "blockquote"}:
+            continue
+        for sec in [c for c in node if isinstance(c.tag, str) and c.tag == "section"]:
+            if sec.attrib or any(not (isinstance(k.tag, str) and k.tag in _INLINE_TAGS)
+                                 for k in sec):
+                continue
+            idx = node.index(sec)
+            lead, trail, kids = sec.text or "", sec.tail or "", list(sec)
+            prev = node[idx - 1] if idx > 0 else None
+            if prev is not None and isinstance(prev.tag, str):
+                prev.tail = (prev.tail or "") + lead
+            else:
+                node.text = (node.text or "") + lead
+            node.remove(sec)
+            for i, kid in enumerate(kids):
+                sec.remove(kid)
+                node.insert(idx + i, kid)
+            if not trail:
+                continue
+            if kids:
+                kids[-1].tail = (kids[-1].tail or "") + trail
+            elif prev is not None:
+                prev.tail = (prev.tail or "") + trail
+            else:
+                node.text = (node.text or "") + trail
     for node in root.iter():
         if not isinstance(node.tag, str):
             continue
