@@ -2950,6 +2950,36 @@ def _aw_card_table(rows, csrf: str) -> str:
 {trs}</table>"""
 
 
+def _aw_key_table(rows, csrf: str) -> str:
+    """AI key 列表:与软件卡分开,不显示机器码(key 不绑机器)。"""
+    trs = ""
+    for r in rows:
+        st = {"active": "生效中", "revoked": "已停用"}.get(r["status"], r["status"])
+        expired = bool(r["expires_at"]) and r["expires_at"] < _now()
+        stc = "bad" if (r["status"] == "revoked" or expired) else "ok"
+        if r["status"] == "active" and expired:
+            st = "已过期"
+        quota = int(r["quota"] or 0)
+        used = int(r["used"] or 0)
+        q = "不限额" if quota == 0 else f"{used:,} / {quota:,}"
+        exp = r["expires_at"] or "长期有效"
+        act = ""
+        if r["status"] != "revoked":
+            act = f"""<form method=post action=/adminweb/key/revoke style=display:inline>
+              <input type=hidden name=csrf value="{csrf}">
+              <input type=hidden name=key value="{_html.escape(r['key'])}">
+              <button style="background:#c0392b;font-size:12px;padding:3px 10px"
+                onclick="return confirm('确定停用 AI key {_html.escape(r['key'])} ?')">停用</button></form>"""
+        trs += (f"<tr><td style=font-family:monospace>{_html.escape(r['key'])}</td>"
+                f"<td>{_html.escape(r['note'] or '-')}</td>"
+                f"<td class={stc}>{st}</td><td>{q}</td>"
+                f"<td>{_html.escape(exp)}</td><td>{act}</td></tr>")
+    return f"""<table>
+<tr style=color:#888><td>AI key</td><td>备注</td><td>状态</td>
+<td>本月用量/额度</td><td>到期</td><td>操作</td></tr>
+{trs or '<tr><td colspan=6>暂无 AI key</td></tr>'}</table>"""
+
+
 @app.get("/adminweb")
 def adminweb(request: Request):
     sess = _aw_sess_ok(request)
@@ -2959,6 +2989,9 @@ def adminweb(request: Request):
     with _db() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM cards ORDER BY rowid DESC LIMIT 200")]
+        key_rows = [dict(r) for r in conn.execute(
+            "SELECT key,note,status,quota,used,expires_at FROM api_keys"
+            " ORDER BY rowid DESC LIMIT 100")]
     prod_opts = "".join(
         f'<option value="{_html.escape(pid)}">{_html.escape(p["name"])}</option>'
         for pid, p in _PRODUCTS.items())
@@ -2993,6 +3026,30 @@ def adminweb(request: Request):
 <div class=card>
   <h2>卡列表(最近 200 张)</h2>
   {_aw_card_table(rows, csrf)}
+</div>
+<div class=card>
+  <h2>发 AI key(只买额度、不买软件的客户)</h2>
+  <form method=post action=/adminweb/key/issue>
+    <input type=hidden name=csrf value="{csrf}">
+    <table>
+      <tr><td>数量</td><td><input name=n value=1 required pattern="[0-9]+" style="width:80px"></td></tr>
+      <tr><td>每月额度</td><td><input name=quota value=1000000 required pattern="[0-9]+" style="width:130px">
+        <span class=mut>(token 数;0=不限额)</span></td></tr>
+      <tr><td>有效期</td><td>
+        <button type=button onclick="this.form.days.value=30" style="background:#888;font-size:12px;padding:4px 10px">30天</button>
+        <button type=button onclick="this.form.days.value=90" style="background:#888;font-size:12px;padding:4px 10px">季</button>
+        <button type=button onclick="this.form.days.value=365" style="background:#888;font-size:12px;padding:4px 10px">年</button>
+        <button type=button onclick="this.form.days.value=0" style="background:#888;font-size:12px;padding:4px 10px">长期</button>
+        <input name=days value=30 required pattern="[0-9]+" style="width:80px;display:inline-block"> 天
+        <span class=mut>(0=长期有效)</span></td></tr>
+      <tr><td>备注</td><td><input name=note placeholder="客户名/渠道(选填)" maxlength=120></td></tr>
+    </table>
+    <button type=submit>生成 AI key</button>
+    <p class=mut>客户在 .env 填 <code>LLM_VIA_LICENSE_SERVER=1</code> +
+      <code>LLM_KEY=wpk_...</code> 即用;不查软件卡、不绑机器码。</p>
+  </form>
+  <h3 style=margin-top:20px>AI key 列表(最近 100 条)</h3>
+  {_aw_key_table(key_rows, csrf)}
 </div>
 <div class=card>
   <h2>审计回查</h2>
@@ -3080,6 +3137,57 @@ async def adminweb_issue(request: Request):
             f"<ul style=line-height:1.9>{lis}</ul>"
             f"<a href=/adminweb>&larr; 返回后台</a></div>")
     return _aw_resp(body, request=request)
+
+
+@app.post("/adminweb/key/issue")
+async def adminweb_key_issue(request: Request):
+    sess = _aw_sess_ok(request)
+    if not sess:
+        return _aw_resp(_shell("管理后台", _aw_login_page(), 401))
+    ip = _client_ip(request)
+    if not _rate_ok(f"awak:{ip}", 60):
+        return _err_page("操作过于频繁", 429)
+    form = await _form(request)
+    if str(form.get("csrf") or "") != _AW_CSRF.get(sess, ""):
+        return _err_page("页面已过期,请返回重试", 400)
+    try:
+        n = int(form.get("n") or 1)
+        quota = int(form.get("quota") or 0)
+        days = int(form.get("days") or 30)
+    except ValueError:
+        return _err_page("数量/额度/天数必须是数字", 400)
+    keys, exp = _issue_api_keys(n, quota, days, str(form.get("note") or ""))
+    lis = "".join(
+        f'<li style="font-family:monospace;font-size:16px;margin:6px 0">{_html.escape(k)}</li>'
+        for k in keys)
+    qlabel = "不限额" if quota == 0 else f"每月 {quota:,} token"
+    elabel = f"有效期至 {exp}" if exp else "长期有效"
+    body = (f"<div class=card><h2>发 AI key 成功:{n} 张({qlabel},{elabel})</h2>"
+            f"<div class=err>key 只显示这一次,请立即复制保存!</div>"
+            f"<ul style=line-height:1.9>{lis}</ul>"
+            f"<a href=/adminweb>&larr; 返回后台</a></div>")
+    return _aw_resp(body, request=request)
+
+
+@app.post("/adminweb/key/revoke")
+async def adminweb_key_revoke(request: Request):
+    sess = _aw_sess_ok(request)
+    if not sess:
+        return _aw_resp(_shell("管理后台", _aw_login_page(), 401))
+    ip = _client_ip(request)
+    if not _rate_ok(f"awak:{ip}", 60):
+        return _err_page("操作过于频繁", 429)
+    form = await _form(request)
+    if str(form.get("csrf") or "") != _AW_CSRF.get(sess, ""):
+        return _err_page("页面已过期,请返回重试", 400)
+    key = str(form.get("key") or "")
+    with _lock, _db() as conn:
+        cur = conn.execute(
+            "UPDATE api_keys SET status='revoked' WHERE key=?", (key,))
+        if cur.rowcount:
+            _audit(conn, key, "admin_key_revoke", ip, "网页后台停用 AI key")
+    return _aw_resp(_err_page(f"已停用 {key}" if cur.rowcount
+                              else "AI key 不存在", 200), request=request)
 
 
 @app.post("/adminweb/revoke")

@@ -108,8 +108,11 @@ def check_browser_match(site: Path) -> None:
     want = {b["name"]: b["revision"] for b in
             json.loads(bj.read_text(encoding="utf-8"))["browsers"]}
     got = int(BROWSERS[0].split("-")[1])
-    if want.get("chromium") != got:
-        raise SystemExit(f"浏览器版本不匹配:playwright 要 {want.get('chromium')},"
+    # ★ browsers.json 里的 revision 是字符串,got 是 int —— 直接比较永远
+    # 不相等,明明版本一致也会 SystemExit(2026-12-03 重打包踩到)。统一转 int。
+    want_rev = int(want.get("chromium", -1))
+    if want_rev != got:
+        raise SystemExit(f"浏览器版本不匹配:playwright 要 {want_rev},"
                          f"本地缓存是 {got}。改 PW_VER 或重下浏览器。")
 
 
