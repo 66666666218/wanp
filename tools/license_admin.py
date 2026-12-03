@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
-"""发卡管理工具(卖给客户的人用):issue/list/revoke/reset。
+"""发卡管理工具(卖给客户的人用):issue/list/revoke/reset + 独立 AI key。
 
     python tools/license_admin.py --server http://127.0.0.1:9777 \
         --admin-key test123 issue --n 10 --days 30 --note "客户A"
     python tools/license_admin.py ... list
     python tools/license_admin.py ... revoke  --card <卡密>
     python tools/license_admin.py ... reset   --card <卡密>   # 换机解绑
+
+    # 只买 AI 额度的客户:发独立 key,和软件卡完全分开
+    python tools/license_admin.py ... issue-key --quota 1000000 --days 30 --note "客户A"
+    python tools/license_admin.py ... list-key
+    python tools/license_admin.py ... revoke-key --key wpk_xxx
 """
 from __future__ import annotations
 
@@ -53,6 +58,16 @@ def main() -> int:
     p_s.add_argument("--card", required=True)
     p_s.add_argument("--force", action="store_true",
                      help="重置超 5 次仍要解绑时使用")
+    p_ik = sub.add_parser("issue-key", help="发独立 AI key(不占软件卡)")
+    p_ik.add_argument("--n", type=int, default=1)
+    p_ik.add_argument("--quota", type=int, default=0,
+                      help="每月 token 上限,0=不限额")
+    p_ik.add_argument("--days", type=int, default=0,
+                      help="有效天数,0=长期有效")
+    p_ik.add_argument("--note", default="")
+    sub.add_parser("list-key", help="列独立 AI key")
+    p_rk = sub.add_parser("revoke-key", help="禁用独立 AI key")
+    p_rk.add_argument("--key", required=True)
     args = ap.parse_args()
 
     try:
@@ -95,6 +110,30 @@ def main() -> int:
             r = call(args.server, args.admin_key, "POST", "/admin/reset",
                      {"card_key": args.card, "force": args.force})
             print("已解绑:", r["reset"], f"(第 {r['reset_count']} 次重置,可在新机器重新激活)")
+        elif args.cmd == "issue-key":
+            r = call(args.server, args.admin_key, "POST", "/admin/key/issue",
+                     {"n": args.n, "quota": args.quota,
+                      "days": args.days, "note": args.note})
+            q = int(r.get("quota") or 0)
+            extra = f",每月 {q / 10000:.0f} 万 tok" if q else ",不限额"
+            exp = r.get("expires_at") or "长期有效"
+            print(f"已发 {r['issued']} 个 AI key({exp}{extra}):")
+            for k in r["keys"]:
+                print(" ", k)
+        elif args.cmd == "list-key":
+            r = call(args.server, args.admin_key, "GET", "/admin/key/list")
+            print(f"{'AI key':<34}{'状态':<10}{'到期':<20}{'本月AI':<16}备注")
+            for k in r["keys"]:
+                q = int(k.get("quota") or 0)
+                u = int(k.get("used") or 0)
+                usage = f"{u}/{q}" if q else "不限额"
+                print(f"{k['key']:<34}{k['status']:<10}"
+                      f"{(k.get('expires_at') or '-'):<20}{usage:<16}"
+                      f"{k.get('note') or ''}")
+        elif args.cmd == "revoke-key":
+            r = call(args.server, args.admin_key, "POST", "/admin/key/revoke",
+                     {"key": args.key})
+            print("已禁用:", r["revoked"], "(客户端下次调用 AI 即停)")
     except Exception as exc:
         detail = ""
         if hasattr(exc, "read"):

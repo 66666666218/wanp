@@ -79,6 +79,19 @@ _DDL_EVENTS = """CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts TEXT, card_key TEXT, kind TEXT, ip TEXT, detail TEXT)"""
 
+# ★ 独立 AI key(2026-12-03):和 cards 彻底分开 —— 只想买 AI 额度的客户
+#   不必先买软件卡,也不会因为软件卡过期/换机而被掐掉 AI。
+#   quota 按自然月重置(period=YYYY-MM),0=不限额;expires_at 可空=长期有效。
+_DDL_API_KEYS = """CREATE TABLE IF NOT EXISTS api_keys(
+        key         TEXT PRIMARY KEY,
+        note        TEXT DEFAULT '',
+        status      TEXT DEFAULT 'active',   -- active/revoked
+        quota       INTEGER DEFAULT 0,       -- 每月 token 上限(0=不限额)
+        used        INTEGER DEFAULT 0,
+        period      TEXT DEFAULT '',
+        expires_at  TEXT DEFAULT '',
+        created_at  TEXT DEFAULT '')"""
+
 
 def _migrate() -> None:
     """存量库自动补列(2026-10-31 买卡后防线:IP/审计/限次;
@@ -87,6 +100,7 @@ def _migrate() -> None:
     conn.execute(_DDL_CARDS)
     conn.execute(_DDL_ORDERS)
     conn.execute(_DDL_EVENTS)
+    conn.execute(_DDL_API_KEYS)
     have = {r[1] for r in conn.execute("PRAGMA table_info(cards)")}
     for col, ddl in (("last_ip", "TEXT DEFAULT ''"),
                      ("reset_count", "INTEGER DEFAULT 0"),
@@ -388,6 +402,17 @@ class CardIn(BaseModel):
     card_key: str
 
 
+class ApiKeyIssueIn(BaseModel):
+    n: int = 1
+    quota: int = 0              # 每月 token 上限,0=不限额
+    days: int = 0               # 有效天数,0=长期有效
+    note: str = ""
+
+
+class ApiKeyIn(BaseModel):
+    key: str
+
+
 class ActivateIn(BaseModel):
     card_key: str
     machine_code: str
@@ -454,6 +479,30 @@ def _issue_cards(product: str, n: int, days: int, note: str,
     return out
 
 
+def _issue_api_keys(n: int, quota: int, days: int, note: str) -> tuple[list[str], str]:
+    """签发独立 AI key。days=0 表示不过期;quota=0 表示本月不限额。
+
+    ★ 与 `_issue_cards` 不共用:key 不绑机器码、不占软件授权,只记 AI 额度。
+    """
+    n = max(1, min(int(n), 200))
+    quota = max(0, int(quota))
+    days = max(0, min(int(days), 3650))
+    exp = ""
+    if days:
+        exp = (datetime.strptime(_now(), "%Y-%m-%d %H:%M:%S")
+               + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    out: list[str] = []
+    with _lock, _db() as conn:
+        for _ in range(n):
+            key = "wpk_" + secrets.token_urlsafe(18)
+            conn.execute(
+                "INSERT INTO api_keys(key,note,status,quota,used,period,"
+                "expires_at,created_at) VALUES(?,?,'active',?,0,'',?,?)",
+                (key, (note or "")[:120], quota, exp, _now()))
+            out.append(key)
+    return out, exp
+
+
 def _norm_fixed(date_str: str) -> str | None:
     """把用户输入的到期日规范化为 '%Y-%m-%d 23:59:59';非法返回 None。"""
     date_str = (date_str or "").strip()
@@ -489,6 +538,40 @@ def issue(payload: IssueIn, x_admin_key: str = Header(default="")):
     return {"issued": len(keys), "product": payload.product,
             "plan": plan or "custom", "days": days,
             "llm_quota": quota, "keys": keys}
+
+
+# ---- 独立 AI key 管理(2026-12-03) ------------------------------------
+# 与软件卡完全分开:给"只买 AI 额度"的客户发 wpk_ 开头的 key。
+# 管理接口沿用同一个 .admin_key,不引入第二套管理员凭据。
+@app.post("/admin/key/issue")
+def issue_api_key(payload: ApiKeyIssueIn,
+                  x_admin_key: str = Header(default="")):
+    _require_admin(x_admin_key)
+    keys, exp = _issue_api_keys(payload.n, payload.quota,
+                                payload.days, payload.note)
+    return {"issued": len(keys), "keys": keys,
+            "quota": max(0, int(payload.quota)),
+            "expires_at": exp}
+
+
+@app.get("/admin/key/list")
+def list_api_keys(x_admin_key: str = Header(default="")):
+    _require_admin(x_admin_key)
+    with _db() as conn:
+        rows = conn.execute(
+            "SELECT key,note,status,quota,used,period,expires_at,created_at"
+            " FROM api_keys ORDER BY created_at DESC, key").fetchall()
+    return {"keys": [dict(r) for r in rows]}
+
+
+@app.post("/admin/key/revoke")
+def revoke_api_key(payload: ApiKeyIn,
+                   x_admin_key: str = Header(default="")):
+    _require_admin(x_admin_key)
+    with _lock, _db() as conn:
+        cur = conn.execute(
+            "UPDATE api_keys SET status='revoked' WHERE key=?", (payload.key,))
+    return {"revoked": cur.rowcount > 0}
 
 
 @app.get("/admin/list")
@@ -1553,6 +1636,67 @@ def _llm_forward(up: dict, body: bytes) -> tuple[int, bytes]:
         return exc.code, exc.read()
 
 
+async def _llm_proxy_by_api_key(request: Request, key: str) -> Response:
+    """独立 AI key 路径(2026-12-03)。
+
+    ★ 只查 api_keys,不查 cards、不校验机器码 —— 给"只买 AI 额度"的客户用。
+      老客户仍走下面 `卡密|机器码` 那条路,行为完全不变。
+    """
+    from starlette.concurrency import run_in_threadpool
+
+    if not _rate_ok(f"llmk:{key}", 60):
+        raise HTTPException(429, "AI 调用过于频繁(每分钟 30 次),请稍后再试")
+    ip = _client_ip(request)
+    period = _now()[:7]
+    with _db() as conn:
+        row = conn.execute(
+            "SELECT status,quota,used,period,expires_at FROM api_keys WHERE key=?",
+            (key,)).fetchone()
+    if row is None:
+        raise HTTPException(403, "AI key 不存在")
+    if row["status"] == "revoked":
+        with _lock, _db() as c2:
+            _audit(c2, key, "llm_key_denied", ip, "已禁用")
+        raise HTTPException(403, "AI key 已被禁用")
+    if row["expires_at"] and row["expires_at"] < _now():
+        raise HTTPException(403, "AI key 已过期")
+
+    quota = int(row["quota"] or 0)
+    used = int(row["used"] or 0) if row["period"] == period else 0
+    if quota > 0 and used >= quota:
+        with _lock, _db() as c2:
+            _audit(c2, key, "llm_key_quota", ip, f"{used}/{quota} tok")
+        raise HTTPException(
+            429, f"本月 AI 额度已用完({used}/{quota} tokens),"
+                 "下月 1 日自动恢复;需要更多可联系服务商",
+            headers={"X-LLM-Quota": str(quota), "X-LLM-Used": str(used)})
+
+    up = _llm_upstream()
+    if not up.get("url") or not up.get("key"):
+        raise HTTPException(502, "服务器未配置 LLM 上游")
+    body = await request.body()
+    status, content = await run_in_threadpool(_llm_forward, up, body)
+
+    add = 0
+    if status < 400:
+        try:
+            add = int(json.loads(content).get("usage", {}).get("total_tokens") or 0)
+        except Exception:  # noqa: BLE001
+            add = 0
+    with _lock, _db() as c2:
+        _audit(c2, key, "llm_key", ip, f"{status} {add}tok")
+        if add:
+            if row["period"] == period:
+                c2.execute("UPDATE api_keys SET used=used+? WHERE key=?", (add, key))
+            else:
+                c2.execute("UPDATE api_keys SET used=?, period=? WHERE key=?",
+                           (add, period, key))
+    headers = ({"X-LLM-Quota": str(quota),
+                "X-LLM-Used": str(min(quota, used + add))} if quota else {})
+    return Response(content=content, status_code=status,
+                    media_type="application/json", headers=headers)
+
+
 @app.post("/llm/chat/completions")
 async def llm_proxy(request: Request,
                     authorization: str = Header(default="")):
@@ -1561,7 +1705,11 @@ async def llm_proxy(request: Request,
     token = (authorization or "")
     if token.startswith("Bearer "):
         token = token[7:]
-    card_key, sep, mc = token.strip().partition("|")
+    token = token.strip()
+    # ★ 独立 AI key:wpk_ 开头且不带 `|` —— 不碰软件卡那一套校验。
+    if token.startswith("wpk_") and "|" not in token:
+        return await _llm_proxy_by_api_key(request, token)
+    card_key, sep, mc = token.partition("|")
     if not sep or not card_key or not mc:
         raise HTTPException(401, "鉴权头格式错误(应传 卡密|机器码)")
     if not _rate_ok(f"llm:{card_key}", 60):

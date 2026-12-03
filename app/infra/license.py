@@ -279,19 +279,27 @@ def action_token(action: str = "publish", st=None) -> tuple[bool, str]:
 def llm_credentials(st=None) -> tuple[str, str] | None:
     """LLM 云代理凭据(第二档防破解,2026-10-31)。
 
-    `llm_via_license_server=1` 时返回 `(授权服务器/llm, 卡密|机器码)`:
-    真实 LLM key 只存在授权服务器上,客户端凭卡密鉴权转发 —— 软件被
-    破解也调不了 AI,卡被禁用 AI 一起停。未启用/未激活返回 None,
-    调用方回落本地 .env 配置(自用模式/客户自配 key)。
+    `llm_via_license_server=1` 时返回 `(授权服务器/llm, 凭据)`:
+
+    * 配了 `LLM_KEY`(wpk_ 独立 AI key)→ 直接用它作 Bearer。这类客户只买
+      AI 额度,不装软件卡;禁软件卡不会掐掉 AI,禁 key 也不影响软件。
+    * 否则 → 老路径 `卡密|机器码`,真实 LLM key 只存在授权服务器上,
+      软件被破解也调不了 AI,软件卡被禁用 AI 一起停。
+
+    未启用/没有可用凭据时返回 None,调用方回落本地 .env(客户自配 key)。
     """
     st = st or get_settings()
     if not st.llm_via_license_server or not st.license_server_url:
         return None
+    base = st.license_server_url.rstrip("/") + "/llm"
+    # ★ 独立 key 优先:它自己就是 Bearer,不带 `|`、不查机器码
+    key = (getattr(st, "llm_key", "") or "").strip()
+    if key:
+        return (base, key)
     ck = _load().get("card_key", "")
     if not ck:
         return None
-    return (st.license_server_url.rstrip("/") + "/llm",
-            f"{ck}|{machine_code()}")
+    return (base, f"{ck}|{machine_code()}")
 
 
 def _post(url: str, payload: dict, timeout: int = 12) -> dict:
