@@ -397,7 +397,12 @@ from setuptools import setup                 # noqa: E402,F401 激活 distutils 
 
 rc = 0
 try:
+    # ★ annotation_typing=False: Python 的类型注解只是给人看的,不该被
+    #   Cython 当成 C 层类型断言。默认开启时 `x: dict = defaultdict(...)`
+    #   会生成 PyDict_CheckExact 并在运行时 TypeError(2026-12-02 客户机
+    #   /api/dashboard 500 的根因)。关掉后注解不再产生运行时检查。
     exts = cythonize([rel], language_level="3", quiet=True,
+                     compiler_directives={"annotation_typing": False},
                      build_dir=os.path.join(work, "c", sub))
     setup(name="_pkg", ext_modules=exts, script_args=[
         "build_ext", "--inplace",

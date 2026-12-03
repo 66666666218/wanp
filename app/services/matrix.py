@@ -14,7 +14,6 @@ profile / IP / UA / CUID 全隔离。**IP 数量就是矩阵规模的硬上限**
 """
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import datetime
 
 from sqlalchemy import func, select
@@ -26,6 +25,11 @@ from config.settings import Settings, get_settings
 from vendor._compat import get_logger
 
 logger = get_logger(__name__)
+
+# ★ 本模块全量编成 .pyd。Cython 3 默认把 `x: dict[...] = ...` 当作 C 层
+#   类型声明,生成 PyDict_CheckExact —— 只认纯 dict,defaultdict 这类子类
+#   会在赋值当场 TypeError,进而让 /api/dashboard 返回 500。
+#   所以这里一律用 `{}` + setdefault,别再把 defaultdict 塞回带注解的变量。
 
 #: 分层:warm_level → (档位名, 日配额)
 TIERS: tuple[tuple[int, str, int], ...] = (
@@ -41,10 +45,10 @@ def tier_of(acc: Account) -> tuple[str, int]:
 
 
 def tiers(db: Session) -> dict[str, list[Account]]:
-    out: dict[str, list[Account]] = defaultdict(list)
+    out: dict[str, list[Account]] = {}
     for a in db.scalars(select(Account).where(Account.enabled.is_(True))).all():
         name, _ = tier_of(a)
-        out[name].append(a)
+        out.setdefault(name, []).append(a)
     return dict(out)
 
 
@@ -107,32 +111,32 @@ def validate_isolation(db: Session) -> list[str]:
     accounts = list(db.scalars(select(Account).where(Account.enabled.is_(True))).all())
 
     # 1 一号一 IP
-    ip_map: dict[str, list[int]] = defaultdict(list)
+    ip_map: dict[str, list[int]] = {}
     for a in accounts:
         ident = db.scalars(select(Identity).where(
             Identity.account_id == a.id)).first()
         ip = (ident.egress_ip_at_login if ident else "") or ""
         if ip:
-            ip_map[ip].append(a.id)
+            ip_map.setdefault(ip, []).append(a.id)
     for ip, ids in ip_map.items():
         if len(ids) > 1:
             problems.append(f"IP {ip} 上绑了 {len(ids)} 个号(会连坐): {ids}")
 
     # 2 一号一 UA(同 UA 也是暴露点)
-    ua_map: dict[str, list[int]] = defaultdict(list)
+    ua_map: dict[str, list[int]] = {}
     for a in accounts:
         ident = db.scalars(select(Identity).where(
             Identity.account_id == a.id)).first()
         if ident and ident.ua:
-            ua_map[ident.ua].append(a.id)
+            ua_map.setdefault(ident.ua, []).append(a.id)
     for ua, ids in ua_map.items():
         if len(ids) > 1:
             problems.append(f"UA 重复被 {len(ids)} 个号共用: {ids}")
 
     # 3 一号一 profile(同平台同 label 视为重复登记)
-    label_map: dict[str, list[int]] = defaultdict(list)
+    label_map: dict[str, list[int]] = {}
     for a in accounts:
-        label_map[f"{a.platform}|{a.label}"].append(a.id)
+        label_map.setdefault(f"{a.platform}|{a.label}", []).append(a.id)
     for k, ids in label_map.items():
         if len(ids) > 1:
             problems.append(f"重复登记 {k}: {ids}")
@@ -142,20 +146,20 @@ def validate_isolation(db: Session) -> list[str]:
     #   cookie 猜的,所以只有平台侧 uid 能证明"这两个档案是同一个人"。
     #   2026-10-18 实测:同一部手机扫两次,两套完全不同的 cookie,
     #   隔离体检一条都不报,但 /api/v4/me 的 uid 一模一样。
-    uid_map: dict[str, list[int]] = defaultdict(list)
+    uid_map: dict[str, list[int]] = {}
     for a in accounts:
         uid = (a.platform_uid or "").strip()
         if uid:
-            uid_map[f"{a.platform}:{uid}"].append(a.id)
+            uid_map.setdefault(f"{a.platform}:{uid}", []).append(a.id)
     for k, ids in uid_map.items():
         if len(ids) > 1:
             problems.append(f"平台 uid 重复(同一个号登记了两遍): {k} → {ids}")
 
     # 5 账号标识重复(两个档案其实是同一个号)
-    tag_map: dict[str, list[int]] = defaultdict(list)
+    tag_map: dict[str, list[int]] = {}
     for a in accounts:
         if a.account_tag:
-            tag_map[a.account_tag].append(a.id)
+            tag_map.setdefault(a.account_tag, []).append(a.id)
     for tag, ids in tag_map.items():
         if len(ids) > 1:
             problems.append(f"账号标识重复(可能是同一个号): {tag} → {ids}")
@@ -250,9 +254,9 @@ def overview(db: Session) -> dict:
     """矩阵总览(控制台用)。"""
     t = tiers(db)
     accounts = list(db.scalars(select(Account).where(Account.enabled.is_(True))).all())
-    by_platform: dict[str, int] = defaultdict(int)
+    by_platform: dict[str, int] = {}
     for a in accounts:
-        by_platform[a.platform] += 1
+        by_platform[a.platform] = by_platform.get(a.platform, 0) + 1
     proxies = list(db.scalars(select(Proxy)).all())
     # ★ 预热在号侧:一条出口上所有绑它的号都过线,这条出口才算"已预热"
     warm_by_proxy: dict[int, bool] = {}
