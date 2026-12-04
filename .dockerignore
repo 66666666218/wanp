@@ -1,0 +1,50 @@
+# 构建上下文排除：运行时数据、凭证、抓包与可重建产物一律不进镜像。
+# 注意 .gitignore 里的 data/ outputs/ logs/ shots/ .env 等只挡 git，不挡 docker，
+# 必须在这里再列一遍，否则本机数据/登录态会被打进镜像层。
+
+# 运行时数据与输出（含数据库、草稿存档、封面、告警）
+data/
+outputs/
+backups/
+
+# 凭证与授权（可能含登录态密文/密钥）
+.env
+.env.bak-*
+license.key
+cloud_license.json
+
+# 抓包、截图、日志（含 token/cookie 片段）
+logs/
+shots/
+
+# 构建与缓存产物（desktop/build 是 Electron 图标/安装器资源，容器不需要）
+build/
+frontend/node_modules/
+frontend/dist/
+web/dist/
+desktop/build/
+desktop/node_modules/
+desktop/release/
+desktop/dist-server/
+desktop/ms-playwright/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.workbuddy/
+
+# 归档与临时探测脚本（不进版本管理，也不进镜像）
+*.bundle
+*.bak
+*.bak-*
+*备份*
+tools/_tmp_*.py
+tools/_scan_*.json
+.wanp_tree.json
+
+# 镜像里另带 playwright，桌面安装包源码快照不需要
+license-server-snapshot/
+
+# VCS
+.git/
+.github/
