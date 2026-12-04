@@ -1,0 +1,630 @@
+      下游不知道" ⇒ 判词接不到信号(第 5 条纪律)。
+    """
+    if errno in (-21, 105, -9):
+        return f"分享已失效(errno={errno}):分享已过期或不存在,重试无意义"
+    return f"列分享目录失败(errno={errno} {dir_path})"
+
+
+def quota_info(cookie: str, timeout: float = 30.0) -> dict:
+    """★ 本仓新增(2026-10-19):查百度盘配额。**转存前必须先看这个**。
+
+    为什么:2026-10-19 实测 `POST /pipeline/bridge` 连打两条**0 字节目录**的分享,
+    全部回 `errno=-32 剩余空间不足`。查 `/api/quota` 才看清真相:
+    `total=5.10TB used=4.74TB expire=true` —— SVIP **已过期**,
+    空间降级到 2TB 后账号处于**超额**状态,百度一律拒绝转存(哪怕目标只有 0 字节)。
+    ⇒ 这不是"这条链坏了",是**整个账号的写能力被锁**。不知道这件事的后果:
+    队列里每条链都被记一次 `failed`,试满 `pan_retry_max` 次后转 `skipped` ——
+    等续费之后,那些其实完好的链**已经被系统自己判死了**。
+
+    返回 `{"ok","total","used","free","expire","blocked","reason"}`;
+    `blocked=True` 表示"现在别转存"。
+    """
+    c = BaiduPanClient(cookie=cookie)
+    try:
+        j = c._browser().get(f"{PAN_API}/api/quota",
+                             params={"checkfree": 1, "checkexpire": 1},
+                             timeout=timeout).json()
+    except Exception as exc:  # noqa: BLE001 - 查不到配额不该挡住转存
+        return {"ok": False, "blocked": False,
+                "reason": f"查配额失败:{type(exc).__name__}: {exc}"[:160]}
+    if j.get("errno") not in (0, None):
+        return {"ok": False, "blocked": False,
+                "reason": f"查配额失败(errno={j.get('errno')})"}
+    total = int(j.get("total") or 0)
+    used = int(j.get("used") or 0)
+    expire = bool(j.get("expire"))
+    left = max(0, total - used)
+    # ★ 判据两条,缺一不可:
+    #   ① `expire=True` 且已用超过免费额度(2TB)—— 这是百度"降级后超额"的实际状态,
+    #      此时 leftover 可能还有几百 GB,但转存一律被 -32 拒(实测 0 字节目录也拒);
+    #   ② 剩得连 512MB 都不到 —— 真的满了。
+    _FREE_QUOTA = 2 * 1024 ** 4
+    over_after_expire = expire and used > _FREE_QUOTA
+    really_full = left < 512 * 1024 ** 2
+    blocked = over_after_expire or really_full
+    if over_after_expire:
+        reason = (f"SVIP 已过期且已用 {used / 2**40:.2f}TB 超过免费额度 2TB"
+                  f"(剩 {left / 2**40:.2f}TB)—— 百度会拒绝一切转存(errno=-32)")
+    elif really_full:
+        reason = f"空间将满(剩 {left / 2**30:.0f}MB)"
+    else:
+        reason = ""
+    return {"ok": True, "total": total, "used": used, "left": left,
+            "expire": expire, "blocked": blocked, "reason": reason}
+
+
+def _transfer_error(errno, show_msg: str = "") -> str:
+    """转存失败的**可读**错误串:必须带上百度的 `show_msg`。
+
+    ⚠️ **为什么不能只报 errno**(2026-10-03 实测):贴吧/知乎发现的影视盘链大批回
+    `errno=-6`,而**光看数字分不清是"分享已失效"(终态,别再重试)还是"转存被限制"(等一会就好)**;
+    这两者对下游的意义完全相反 —— 前者该标 skipped,后者该留 failed 下轮重来。
+=== walk_share ===
+            except ValueError as exc:
+                raise BaiduPanError(f"列分享目录失败:HTTP {r.status_code}") from exc
+            if j.get("errno") not in (0, None):
+                raise BaiduPanError(_share_list_error(j.get("errno"), dir_path))
+            items = list(j.get("list") or [])
+            out.extend(items)
+            if len(items) < page_size:
+                break
+            page += 1
+        return out
+
+    def walk_share(self, share_url: str, password: str = "", *,
+                   depth: int = 3, max_items: int = 2000) -> list[dict]:
+        """★ 本仓新增门面(2026-10-19):**递归展开分享里的文件**,只读不转存。
+
+        为什么必须递归(实测数据):`https://pan.baidu.com/s/1peVKsc…` 顶层只有
+        **一个目录** `2025考研英语`,`size=0`。只读顶层得到的清单里没有一个
+        文件名 ⇒ `resource_key` 是个空指纹 ⇒ 判重**永远比不中**,
+        后果是"每次都重转一份自己早就有的资源"——正好是这套判重想省掉的开销。
+
+        `root=1`(列分享根)与 `root=0`+绝对 path(列子目录)的差别见 `_share_list`。
+
+        返回**只含文件**的条目(`server_filename`/`size`/`md5`/`fs_id`/`path`),
+        目录不返回:指纹只算文件(见 `pan_library.resource_key`)。
+        """
+        surl = share_url.split("/s/1")[1] if "/s/1" in share_url else share_url
+        surl = surl.split("?")[0].strip("/")
+        self._verify(surl, password)
+        uk, shareid, bdstoken, _top = self._share_meta(surl)
+        # 起点用 `root=1` 而不是页面里的 `file_list`:只有 API 返回的条目带 `path`,
+        # 而递归下钻**必须**用绝对 path(页面 file_list 没有这个字段)。
+        root_items = self._share_list_root(shareid, uk, bdstoken)
+        files: list[dict] = []
+        queue: list[tuple[dict, int]] = [(it, 0) for it in root_items]
+        visited: set[str] = set()
+        while queue and len(files) < max_items:
+            it, lv = queue.pop(0)
+            name = str(it.get("server_filename") or "").strip()
+            if not name:
+                continue
+            if not _is_dir_flag(it.get("isdir")):
+                files.append(it)
+                continue
+            path = str(it.get("path") or "")
+            if not path or lv >= depth or path in visited:
+                continue
+            visited.add(path)
+            for child in self._share_list(shareid, uk, bdstoken, path):
+                queue.append((child, lv + 1))
+        return files[:max_items]
+
+    def _share_list_root(self, shareid: str, uk: str,
+                         bdstoken: str) -> list[dict]:
+        """列**分享根**(`root=1`)。与 `_share_list` 是两条不同路由,别合并:
+        带 `root=1` 时 `dir` 会被忽略,带 `dir` 时 `root=1` 又会回显自己。"""
+        r = self._browser().get(
+            f"{PAN_API}/share/list",
+            params={"shareid": shareid, "uk": uk, "root": 1, "page": 1,
+                    "num": 200, "order": "other", "desc": 0, "showempty": 0,
+                    "web": 1, "bdstoken": bdstoken, "channel": "chunlei",
+                    "clienttype": 0},
+            timeout=self.timeout)
+        try:
+            j = r.json()
+        except ValueError as exc:
+            raise BaiduPanError(f"列分享根失败:HTTP {r.status_code}") from exc
+        if j.get("errno") not in (0, None):
+            raise BaiduPanError(_share_list_error(j.get("errno"), "分享根"))
+        return list(j.get("list") or [])
+
+    def transfer_and_share(self, share_url: str, password: str = "",
+                           target_dir: str = "/redian百度转存",
+                           share_pwd: str = "8888", intro_dir: str = "") -> dict:
+        """转存分享到自己网盘、**放进宣传简介**、创建新分享。返回 {share_url, password, files}。
+
+        ⚠️ **简介必须夹在「转存」与「建分享」之间**(2026-10-10,照夸克侧同一条纪律):
+        先建链再放简介,链子快照的就是没有简介的那份 —— 对方保存下来永远看不到它。
+        `intro_dir` = **我们盘里**那个装着简介的目录(如 `/redian宣传`),留空 = 不做。
+        """
+        surl = share_url.split("/s/1")[1]
+        self._verify(surl, password)
+        uk, shareid, bdstoken, files = self._share_meta(surl)
+        if not files:
+            # ★ 兜底(2026-10-19):`file_list` 正则可能截断成空(见 `_share_meta`)。
+            #   转存要的是**顶层** fs_id 列表,`_share_list_root` 正好给的就是它,
+            #   而且走 API 不会有正则截断问题。不兜底的话,一条完好的链会报
+            #   "分享内无文件" ⇒ 下游记失败 ⇒ 白丢一条资源。
+            files = self._share_list_root(shareid, uk, bdstoken)
+        if not files:
+            raise BaiduPanError("分享内无文件")
+        fs_ids = [int(f["fs_id"]) for f in files]
+        names = [f.get("server_filename", "") for f in files]
+
+        S = self._browser()
+        r = S.post(f"{PAN_API}/share/transfer",
+                   params={"shareid": shareid, "from": uk, "bdstoken": bdstoken,
+                           "channel": "chunlei", "clienttype": "0", "web": "1"},
+                   data={"fsidlist": json.dumps(fs_ids), "path": target_dir},
+                   headers={"X-Requested-With": "XMLHttpRequest",
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "Origin": PAN_API, "Referer": share_url},
+
+Stderr: (empty)
+Exit Code: 0
+Signal: (none)
+
+===== CHUNK line 132 =====
+    def list_share_files(self, share_url: str, password: str = "") -> list[dict]:
+        """★ 本仓新增门面(2026-10-19):**只看分享里有什么，不转存**。
+
+        为什么需要它:判重必须先知道"这条链里装的到底是不是我已经有的那份"。
+        没有这个门面就只能"先转存再发现重复"，而转存是**不可撤销的开销**
+        (占我盘空间 + 一次平台侧风控暴露)。
+
+        口径与 `transfer_and_share` 完全一致(同一份 `_share_meta`)，
+        只是止步于解析，不发 transfer 请求。
+        返回 `[{server_filename, size, isdir, fs_id, md5}]`。
+        """
+        surl = share_url.split("/s/1")[1] if "/s/1" in share_url else share_url
+        self._verify(surl, password)
+        _uk, _shareid, _bdstoken, files = self._share_meta(surl)
+        return files
+
+    def _share_list(self, shareid: str, uk: str, bdstoken: str,
+                    dir_path: str, page_size: int = 100) -> list[dict]:
+        """列**分享内**某个目录(分页跟到列完)。
+
+        ⚠️ `dir_path` 必须是条目的**绝对完整路径**(`item["path"]`,形如
+        `/考研加油/2025考研英语`)。用相对路径 `/2025考研英语` 会回 `errno=2` ——
+        而 `errno=2` 长得像"没权限",实际只是路径形态不对(与 `mkdir` 那个
+        `errno=2 转存路径不存在` 同一族陷阱:同一个数字,两种含义)。
+        ⚠️ **不许传 `root=1`**:那个参数的含义是"列分享根",一旦带上,
+        `dir` 会被忽略并原样回显当前目录 —— 递归会变成死循环。
+        """
+        out: list[dict] = []
+        page = 1
+        while page <= 50:
+            r = self._browser().get(
+                f"{PAN_API}/share/list",
+                params={"shareid": shareid, "uk": uk, "dir": dir_path,
+                        "page": page, "num": page_size, "order": "other",
+                        "desc": 0, "showempty": 0, "web": 1,
+                        "bdstoken": bdstoken, "channel": "chunlei",
+                        "clienttype": 0},
+                timeout=self.timeout)
+            try:
+                j = r.json()
+            except ValueError as exc:
+=== quark list_share_files ===
+    def _list_share_files(self, share_id: str, stoken: str,
+                          pdir_fid: str = "0") -> list[dict]:
+        items: list[dict] = []
+        for page in range(1, 51):
+            data = self._request("GET", "/1/clouddrive/share/sharepage/detail",
+                                 params={"pwd_id": share_id, "stoken": stoken,
+                                         "pdir_fid": pdir_fid,
+                                         "force": "0", "_page": page, "_size": 200})
+            page_items = list(data.get("data", {}).get("list", []) or [])
+            items.extend(x for x in page_items if x.get("fid"))
+            if len(page_items) < 200:
+                break
+        return items
+
+    def _list_dir(self, fid: str = "0") -> list[dict]:
+        entries = []
+        for page in range(1, 51):
+            data = self._request("GET", "/1/clouddrive/file/sort", api=QUARK_FILE_API,
+                                 params={"pdir_fid": fid, "_page": page, "_size": 200,
+                                         "_sort": "file_name:asc"})
+            items = list(data.get("data", {}).get("list", []) or [])
+            entries.extend(x for x in items if x.get("fid"))
+            if len(items) < 200:
+                break
+        return entries
+
+    def list_dir(self, fid: str = "0") -> list[dict]:
+        """列目录的**公开门面**(2026-10-06)。夸克口令那条链要"在 App 把文件存进我盘后把它找出来",
+        而原方法叫 `_list_dir`(私有)—— 跨模块调私有方法等于把两边实现焊死。"""
+        return self._list_dir(fid)
+
+    def search_files(self, keyword: str, size: int = 20) -> list[dict]:
+=== quark 有无配额接口 ===
+10:- 错误语义: 401=Cookie 失效;"capacity limit"=容量不足
+180:            if "capacity limit" in message.lower():
+181:                raise QuarkError("夸克网盘容量不足,请清理空间或更换账号")
+212:            if "capacity limit" in msg.lower():
+213:                raise QuarkError("夸克网盘容量不足,请清理空间或更换账号")
+384:        ★★ 这是 2026-10-08 那次「夸克反复保存同一个资源、白占空间」的**正解**。
+429:            "而查重按目录做 ⇒ 同一资源在新目录里又存一份,这就是空间被重复占用的根因)",
+543:        # 已有文件并入分享——避免同资源重复占空间;大小任一侧缺失不参与匹配
+647:            #    认不出来,每次都重新复制一遍,简介自己就变成了新的空间占用。
+689:        "占空间 + 平台侧暴露"再发现是重复。走 `_parse_share` +
+
+Stderr: (empty)
+Exit Code: 0
+Signal: (none)
+
+===== CHUNK line 134 =====
+Quark has no quota API implemented — "capacity limit" error string is the only signal. So `free_bytes("quark")` returns None → 不知道 → 放行 (and the error string "capacity limit" can be caught in _fail → treat as space error, but we can't tell 盘满 vs 包太大 without free bytes... we can use the manifest's need vs unknown free. If free is unknown, we can't distinguish. In that case: treat as quota_hold? No — quota_hold blocks the whole round. For quark we don't know if the disk is full. redian's approach: `is_space_error` → 可重试 (not terminal). 
+
+Design for quark: on "capacity limit" error → treat as space error; since free is unknown, we can't say 盘满. The honest action: record as `space_short`? No — that's "single package too big". Better: record as `failed` (retryable, since it may be transient/cleanable) but with a clear message, and DON'T mark quota blocked. Actually redian treats space errors as retryable-failed. Hmm, but our discipline says "外部前置条件缺失不能写成业务失败". For quark we genuinely don't know the disk state. I'll classify quark capacity errors as `space_hold` — hmm, adding a third status is getting complex.
+
+Let me simplify the status vocabulary:
+- `quota_hold` (existing) = 账号级写能力被锁（盘满/SVIP超额）→ 整轮不落盘，队列不动，不污染 dead_rate。
+- `space_short` (new) = 这一条比剩余空间大（或容量报错但不知道盘况）→ 这一条不动，其他照常；带具体数字；不增 tries；N 小时后重探。
+
+For quark capacity error: free unknown → we can say "容量不足（夸克只回 'capacity limit'，盘况未知）" → status space_short with need from manifest (known!) and free=? That's honest: we know how big the package is, we don't know how much is free. And it won't increment tries. Good — that's consistent and doesn't block the queue.
+
+Wait, but is `space_short` right for quark? If the quark disk is actually full, then ALL links will hit it and each becomes space_short — the queue still gets consumed (each link gets marked space_short, then skipped for 24h). That's the same "queue eaten" problem! Hmm.
+
+Let me think again. The key distinction:
+- If we KNOW the disk state (baidu: quota_info gives free bytes) and free < need → single package too big → space_short for that link only. Other links with smaller need still transfer. Correct.
+- If free is unknown (quark) and we get a capacity error → we cannot distinguish. The safe action that doesn't eat the queue: treat it like quota_hold (don't touch the link at all — leave it pending, don't increment tries) but only for the current round... but quota_hold is a round-level decision made before the loop.
+
+Better: make it per-link "hold" semantics: status unchanged (stays pending/failed), tries rolled back, and a per-kind cache of "capacity blocked" set so subsequent links in the same round short-circuit to `quota_hold` (which already exists and is round-level, driven by `quota_ready`). 
+
+So: for unknown-free kinds (quark), on capacity error → roll back tries, set a module-level `_CAPACITY_BLOCKED[kind]` cache (like `_mark_quota_blocked`), and return `{"status": "quota_hold", ...}` — and `quota_ready()` checks that cache too so the rest of the round short-circuits. The link stays pending. That preserves the queue. 
+
+And for baidu (free known): if need > free → `space_short` (this link only, with numbers, re-check after N hours). If the error comes back as -32 and free >= need (i.e., the disk is genuinely full / SVIP expired) → existing quota_hold path.
+
+Hmm wait, but if free >= need and we still get -32, that's the "blocked" state (SVIP expired) → quota_hold. And if free < need → space_short. So at the error site we need free bytes. Fine — `quota_info` is cached.
+
+But there's a subtlety: the pre-check happens BEFORE transfer using manifest need vs free. If need > free → space_short immediately (no request wasted). If need <= free → attempt transfer; if -32 comes back → then either the disk became full in the meantime or the account is blocked → mark quota blocked (existing behavior). Good, that's clean and avoids double-classification.
+
+Also need: what if manifest is unavailable (ok=False)? Then need is unknown → no pre-check → attempt transfer → error → quota_hold (existing). Fine.
+
+Now the `space_short` re-check: `bridge_pending` selection currently picks `status in (pending, failed)`. Add `space_short` to the pool but with a freshness guard: `checked_at` older than `pan_space_recheck_h`. Since `_fail`/space_short sets `checked_at`, that works. And tries is not incremented so it won't be flipped to skipped by the `over` query (which only looks at `failed`). 
+
+Let me write it.
+
+**Now the content check (货不对版).** Need `find_share_by_url` in pan_library. Let me add:
+```python
+def find_share_by_url(db, share_url) -> PanShare | None
+```
+Compare by share_url (exact) — our own links are recorded via remember_share with `pan.our_url`. So exact match on the first 512 chars. Good.
+
+Then in link_audit:
+```python
+def probe_top(kind, url, pwd, st) -> dict  # {"ok":bool, "names":[...], "n_files":int, "total_size":int, "reason":str}
+```
+- baidu: BaiduPanClient(cookie).list_share_files(url, password=pwd) → normalize → names
+- quark: QuarkTransfer(cookie)._parse_share(url) → (share_id, pwd); _get_stoken; _list_share_files → names. But `_parse_share` and `_get_stoken` and `_list_share_files` are private. Hmm — the discipline says cross-module private calls weld implementations together. But `pan_bridge.verify` already calls `QuarkTransfer(ck)._get_stoken(...)`. So there's precedent in this codebase. Better: add a public `list_share_files(share_url)` façade to vendor/quark_transfer.py — but **vendor 禁改**! The discipline says vendor must not be modified (changes go through upstream sync).
+
+Hmm. So I can't add a public façade to vendor. Options:
+- Use the private methods with a comment acknowledging the precedent (verify already does `_get_stoken`).
+- Write the adapter in app/services (allowed) that calls the private methods.
+
+I'll write it in `app/services/link_audit.py` with a clear docstring noting why we call `_parse_share`/`_get_stoken`/`_list_share_files` (vendor 禁改 ⇒ 不能在 vendor 加公开门面；pan_bridge.verify 已有同一先例). That's honest.
+
+Actually wait — for quark, `pan_library.share_manifest` uses `c.walk_share(...) if hasattr(c, "walk_share") else c.list_share_files(share_url)`. quark has no walk_share and no public list_share_files... Actually quark HAS `list_share_files`? Let me check: grep showed `_list_share_files` (private, line 234) and `list_share_files`? The earlier structure grep showed:
+```
+234:    def _list_share_files(self, share_id: str, stoken: str,
+```
+and there's `share_fids`, `list_dir`... Let me grep for a public `def list_share_files` in quark.
+
+From the structure dump earlier for quark_transfer.py:
+```
+226:    def _get_stoken(self, share_id: str, password: str) -> str:
+234:    def _list_share_files(self, share_id: str, stoken: str,
+248:    def _list_dir(self, fid: str = "0") -> list[dict]:
+260:    def list_dir(self, fid: str = "0") -> list[dict]:
+```
+No public `list_share_files`. But `pan_library.share_manifest` calls `c.list_share_files(share_url)` for the non-baidu branch when walk_share is absent → that would AttributeError for quark! Wait: `raw = (c.walk_share(...) if hasattr(c, "walk_share") else c.list_share_files(share_url))`. For quark, hasattr(c, 'walk_share') is False → calls `c.list_share_files(share_url)` → AttributeError → caught by the except → returns ok=False "AttributeError..." 
+
+**That's a real bug**: quark dedup (判重) never works — it always fails with AttributeError, which is silently swallowed into `{"ok": False, "reason": "AttributeError: 'QuarkTransfer' object has no attribute 'list_share_files'"}`. And in `_reuse`, `if not man.get("ok")` → logs "判重跳过(清单读不到)" and returns None → proceeds to transfer. So quark links are ALWAYS transferred, never deduped. That's exactly the "假接线" family — 判重对夸克是空转!
+
+Let me verify this by actually running it. That's a significant find. Let me test with a quick python check of hasattr.
+
+This is worth verifying and fixing. Since vendor is frozen, the fix goes in `pan_library.share_manifest` (app side): for quark, call the private methods via a small app-side adapter (or use `walk_share` if... no). Let me write the app-side helper in pan_library:
+
+```python
+def _list_share(kind, client, url, pwd=""):
+    """列分享内容。百度有公开门面 walk_share/list_share_files;
+    夸克只有私有方法(_parse_share/_get_stoken/_list_share_files)——
+    vendor 禁改,所以在 app 侧包一层,并明确记下这个取舍。"""
+```
+
+Hmm wait, but pan_library is app code — fine to add.
+
+Actually, hold on. Let me check if quark's `_parse_share` is the right entry. Let me read quark's `_parse_share` and `_get_stoken` and `_list_share_files` signatures.
+
+Let me look at lines 219-250 of vendor/quark_transfer.py.
+
+This is an important find — let me verify it first with a real run before claiming it.
+
+===== babc509a line 2426 =====
+好，架构清楚。现在我要做的：
+
+1. **`BaiduPanClient.walk_share()`** —— 递归展开分享内的文件，用 `root=1` 列根 + `root=0`+绝对 path 下钻。
+2. `share_manifest` 改用 `walk_share`（拿真文件名）。
+3. `quota_ready()` 前置门 + `-32` 归类。
+4. 全量只读判重扫描报告。
+
+先写 walk_share。注意分页：share/list 支持 page/num。用 num=100, page 递增直到返回 < num。
+
+代码：
+
+```python
+def walk_share(self, share_url: str, password: str = "", *,
+               depth: int = 3, max_items: int = 2000) -> list[dict]:
+    """★ 本仓新增门面(2026-10-19):递归展开分享里的文件,只读、不转存。
+
+    为什么必须递归:分享顶层经常**只有一个目录**(实测 `2025考研英语` 顶层 1 个
+    dir、size 0)。只读顶层拿到的清单里一个文件名都没有 ⇒ `resource_key`
+    算出来是空指纹 ⇒ 判重永远比不中,后果是"每次都重转一份自己早就有的资源"。
+
+    ⚠️ `share/list` 的两个陷阱(2026-10-19 实测定性):
+      ① **`root=1` 才列分享根**,此时传 `dir` 会被**忽略并原样回显自己**
+         (三种 dir 写法都返回同一条) —— 看起来"有数据",其实是死循环;
+      ② 列子目录必须 **`root=0` + `dir` 用条目的**绝对完整路径**
+         (如 `/考研加油/2025考研英语`,来自 `item['path']`),
+         用相对路径 `/2025考研英语` 会回 `errno=2`。
+    """
+    surl = share_url.split("/s/1")[1] if "/s/1" in share_url else share_url
+    surl = surl.split("?")[0].strip("/")
+    self._verify(surl, password)
+    uk, shareid, bdstoken, top = self._share_meta(surl)
+    ...
+```
+
+注意 `_share_meta` 返回的 files 就是分享根顶层，但它们的 path 是分享者原始路径。可以直接用。
+
+实现：
+
+```python
+    out: list[dict] = []
+    queue: list[tuple[dict, int]] = [(f, 0) for f in top]
+    seen_dirs: set[str] = set()
+    while queue and len(out) < max_items:
+        it, lv = queue.pop(0)
+        name = str(it.get("server_filename") or "").strip()
+        if not name:
+            continue
+        isdir = bool(int(it.get("isdir") or 0)) if str(it.get("isdir","")).isdigit() else bool(it.get("isdir"))
+        path = str(it.get("path") or "")
+        if not isdir:
+            out.append(it)
+            continue
+        if lv >= depth or path in seen_dirs:
+            continue
+        seen_dirs.add(path)
+        for child in self._share_list(shareid, uk, bdstoken, path):
+            queue.append((child, lv + 1))
+    return out[:max_items]
+```
+
+需要 `_share_list` 辅助方法。
+
+```python
+def _share_list(self, shareid, uk, bdstoken, dir_path, page_size=100):
+    out=[]; page=1
+    while page <= 50:
+        r = self._browser().get(f"{PAN_API}/share/list", params={
+            "shareid": shareid, "uk": uk, "dir": dir_path, "page": page,
+            "num": page_size, "order": "other", "desc": 0, "showempty": 0,
+            "web": 1, "bdstoken": bdstoken, "channel": "chunlei", "clienttype": 0},
+            headers={"Referer": f"{PAN_API}/s/1..."}, timeout=self.timeout)
+        j = r.json()
+        if j.get("errno") not in (0, None):
+            raise BaiduPanError(...)
+        items = list(j.get("list") or [])
+        out.extend(items)
+        if len(items) < page_size: break
+        page += 1
+    return out
+```
+
+注意 root=0 是默认（不传 root 就是 0）。刚才 `dir='/考研加油/2025考研英语'` 不带 root 是 errno=0。所以不传 root 即可（默认 0）。但要确保不传 root=1。
+
+而列根：`root=1` 不带 dir。
+
+其实 `_share_meta` 的 file_list 就是根的内容（1 条）。可以直接用它做起点，省一次请求。但 file_list 的项有没有 `path`？刚才打印的 file_list 是 `[('2025考研英语', 1, 0)]`……实际上我打印的是 share/list root=1 的项，它有 path。而 `_share_meta` 的 files 是页面里的 file_list，字段可能是 `server_filename/isdir/size/fs_id`，**没有 path**。
+
+验证一下 `_share_meta` files 的完整字段。之前 list_share_files 返回的只有 server_filename/size/isdir/fs_id/md5（docstring 说的）。
+
+保险做法：起点用 `root=1` 拉一次（返回带 path），而不是用 file_list。
+
+好，写代码。
+
+另外 `_verify` 幂等性问题不存在（我搞错了）。
+
+现在还有个大问题需要确认：**转存失败 errno=-32** 是否因为配额超额。既然两条分享都是 0 字节目录，转存 0 字节也报空间不足 ⇒ 一定是配额门。用 quota 接口能确认：`total=5.1TB used=4.74TB expire=true`。
+
+百度规则（事实）：SVIP 到期后，网盘空间降为 2TB（不可扩容），超额部分**只读**，并且**不能转存新文件**（包括目录）。所以确实是配额门。
+
+我要做的：
+- `quota_ready(kind, st) -> (bool, detail)`：百度调 `/api/quota`，若 `expire==True` 或 `used >= total*0.98` → 不可转存。
+- `bridge_pending` 里，若不 ready → 整轮跳过，**不消耗 tries**。
+- `-32` 的报错归到"配额门"（本进程内缓存放行，之后整轮跳过）。
+- doctor 里加一条红。
+
+不过要小心：`expire` 字段在百度配额 API 里，`expire: true` 可能是"会员已过期"。也可能是"配额过期时间已到"。无论如何 used > 2TB 是事实。
+
+保守判断：`(total - used) < 512MB` 或 `expire and used > 2TB` → 阻塞。
+
+好，开工。先写 vendor 的 walk_share + _share_list。
+
+用 Edit 在 list_share_files 后面加。
+
+注意：vendor 文件是"本仓新增门面"区。之前加的 list_share_files 就在那儿。
+
+写代码。
+
+===== babc509a line 2433 =====
+{"file_path": "D:\\code\\zidongfatieyanghao\\vendor\\baidupan_transfer.py", "new_string": "def _looks_like_auth_issue(show_msg: str) -> bool:\n    text = show_msg or \"\"\n    return any(h in text for h in _AUTH_HINTS)\n\n\ndef _is_dir_flag(v) -> bool:\n    \"\"\"`isdir` 判真。★ 百度 `share/list` 回的是**字符串** `\"0\"`/`\"1\"`,\n    而 `bool(\"0\")` 是 `True` —— 直接 `bool()` 会把每个文件都当目录,\n    递归下来一个文件都收不到(而且是静默的:不报错,清单为空)。\"\"\"\n    if isinstance(v, str):\n        return v.strip().lower() in (\"1\", \"true\", \"yes\")\n    return bool(v)\n\n\ndef quota_info(cookie: str, timeout: float = 30.0) -> dict:\n    \"\"\"★ 本仓新增(2026-10-19):查百度盘配额。**转存前必须先看这个**。\n\n    为什么:2026-10-19 实测 `POST /pipeline/bridge` 连打两条**0 字节目录**的分享,\n    全部回 `errno=-32 剩余空间不足`。查 `/api/quota` 才看清真相:\n    `total=5.10TB used=4.74TB expire=true` —— SVIP **已过期**,\n    空间降级到 2TB 后账号处于**超额**状态,百度一律拒绝转存(哪怕目标只有 0 字节)。\n    ⇒ 这不是\"这条链坏了\",是**整个账号的写能力被锁**。不知道这件事的后果:\n    队列里每条链都被记一次 `failed`,试满 `pan_retry_max` 次后转 `skipped` ——\n    等续费之后,那些其实完好的链**已经被系统自己判死了**。\n\n    返回 `{\"ok\",\"total\",\"used\",\"free\",\"expire\",\"blocked\",\"reason\"}`;\n    `blocked=True` 表示\"现在别转存\"。\n    \"\"\"\n    c = BaiduPanClient(cookie=cookie)\n    try:\n        j = c._browser().get(f\"{PAN_API}/api/quota\",\n                             params={\"checkfree\": 1, \"checkexpire\": 1},\n                             timeout=timeout).json()\n    except Exception as exc:  # noqa: BLE001 - 查不到配额不该挡住转存\n        return {\"ok\": False, \"blocked\": False,\n                \"reason\": f\"查配额失败:{type(exc).__name__}: {exc}\"[:160]}\n    if j.get(\"errno\") not in (0, None):\n        return {\"ok\": False, \"blocked\": False,\n                \"reason\": f\"查配额失败(errno={j.get('errno')})\"}\n    total = int(j.get(\"total\") or 0)\n    used = int(j.get(\"used\") or 0)\n    expire = bool(j.get(\"expire\"))\n    left = max(0, total - used)\n    # ★ 判据两条,缺一不可:\n    #   ① `expire=True` 且已用超过免费额度(2TB)—— 这是百度\"降级后超额\"的实际状态,\n    #      此时 leftover 可能还有几百 GB,但转存一律被 -32 拒(实测 0 字节目录也拒);\n    #   ② 剩得连 512MB 都不到 —— 真的满了。\n    _FREE_QUOTA = 2 * 1024 ** 4\n    over_after_expire = expire and used > _FREE_QUOTA\n    really_full = left < 512 * 1024 ** 2\n    blocked = over_after_expire or really_full\n    if over_after_expire:\n        reason = (f\"SVIP 已过期且已用 {used / 2**40:.2f}TB 超过免费额度 2TB\"\n                  f\"(剩 {left / 2**40:.2f}TB)—— 百度会拒绝一切转存(errno=-32)\")\n    elif really_full:\n        reason = f\"空间将满(剩 {left / 2**30:.0f}MB)\"\n    else:\n        reason = \"\"\n    return {\"ok\": True, \"total\": total, \"used\": used, \"left\": left,\n            \"expire\": expire, \"blocked\": blocked, \"reason\": reason}", "old_string": "def _looks_like_auth_issue(show_msg: str) -> bool:\n    text = show_msg or \"\"\n    return any(h in text for h in _AUTH_HINTS)"}
+
+===== EDIT babc509a:2426 (old='        surl = share_url.split("/s/1")[1] if "/s/1" in share'...) =====
+        surl = share_url.split("/s/1")[1] if "/s/1" in share_url else share_url
+        self._verify(surl, password)
+        _uk, _shareid, _bdstoken, files = self._share_meta(surl)
+        return files
+
+    def _share_list(self, shareid: str, uk: str, bdstoken: str,
+                    dir_path: str, page_size: int = 100) -> list[dict]:
+        """列**分享内**某个目录(分页跟到列完)。
+
+        ⚠️ `dir_path` 必须是条目的**绝对完整路径**(`item["path"]`,形如
+        `/考研加油/2025考研英语`)。用相对路径 `/2025考研英语` 会回 `errno=2` ——
+        而 `errno=2` 长得像"没权限",实际只是路径形态不对(与 `mkdir` 那个
+        `errno=2 转存路径不存在` 同一族陷阱:同一个数字,两种含义)。
+        ⚠️ **不许传 `root=1`**:那个参数的含义是"列分享根",一旦带上,
+        `dir` 会被忽略并原样回显当前目录 —— 递归会变成死循环。
+        """
+        out: list[dict] = []
+        page = 1
+        while page <= 50:
+            r = self._browser().get(
+                f"{PAN_API}/share/list",
+                params={"shareid": shareid, "uk": uk, "dir": dir_path,
+                        "page": page, "num": page_size, "order": "other",
+                        "desc": 0, "showempty": 0, "web": 1,
+                        "bdstoken": bdstoken, "channel": "chunlei",
+                        "clienttype": 0},
+                timeout=self.timeout)
+            try:
+                j = r.json()
+            except ValueError as exc:
+                raise BaiduPanError(f"列分享目录失败:HTTP {r.status_code}") from exc
+            if j.get("errno") not in (0, None):
+                raise BaiduPanError(f"列分享目录失败(errno={j.get('errno')} "
+                                    f"{dir_path})")
+            items = list(j.get("list") or [])
+            out.extend(items)
+            if len(items) < page_size:
+                break
+            page += 1
+        return out
+
+    def walk_share(self, share_url: str, password: str = "", *,
+                   depth: int = 3, max_items: int = 2000) -> list[dict]:
+        """★ 本仓新增门面(2026-10-19):**递归展开分享里的文件**,只读不转存。
+
+        为什么必须递归(实测数据):`https://pan.baidu.com/s/1peVKsc…` 顶层只有
+        **一个目录** `2025考研英语`,`size=0`。只读顶层得到的清单里没有一个
+        文件名 ⇒ `resource_key` 是个空指纹 ⇒ 判重**永远比不中**,
+        后果是"每次都重转一份自己早就有的资源"——正好是这套判重想省掉的开销。
+
+        `root=1`(列分享根)与 `root=0`+绝对 path(列子目录)的差别见 `_share_list`。
+
+        返回**只含文件**的条目(`server_filename`/`size`/`md5`/`fs_id`/`path`),
+        目录不返回:指纹只算文件(见 `pan_library.resource_key`)。
+        """
+        surl = share_url.split("/s/1")[1] if "/s/1" in share_url else share_url
+        surl = surl.split("?")[0].strip("/")
+        self._verify(surl, password)
+        uk, shareid, bdstoken, _top = self._share_meta(surl)
+        # 起点用 `root=1` 而不是页面里的 `file_list`:只有 API 返回的条目带 `path`,
+        # 而递归下钻**必须**用绝对 path(页面 file_list 没有这个字段)。
+        root_items = self._share_list_root(shareid, uk, bdstoken)
+        files: list[dict] = []
+        queue: list[tuple[dict, int]] = [(it, 0) for it in root_items]
+        visited: set[str] = set()
+        while queue and len(files) < max_items:
+            it, lv = queue.pop(0)
+            name = str(it.get("server_filename") or "").strip()
+            if not name:
+                continue
+            if not _is_dir_flag(it.get("isdir")):
+                files.append(it)
+                continue
+            path = str(it.get("path") or "")
+            if not path or lv >= depth or path in visited:
+                continue
+            visited.add(path)
+            for child in self._share_list(shareid, uk, bdstoken, path):
+                queue.append((child, lv + 1))
+        return files[:max_items]
+
+    def _share_list_root(self, shareid: str, uk: str,
+                         bdstoken: str) -> list[dict]:
+        """列**分享根**(`root=1`)。与 `_share_list` 是两条不同路由,别合并:
+        带 `root=1` 时 `dir` 会被忽略,带 `dir` 时 `root=1` 又会回显自己。"""
+        r = self._browser().get(
+            f"{PAN_API}/share/list",
+            params={"shareid": shareid, "uk": uk, "root": 1, "page": 1,
+                    "num": 200, "order": "other", "desc": 0, "showempty": 0,
+                    "web": 1, "bdstoken": bdstoken, "channel": "chunlei",
+                    "clienttype": 0},
+            timeout=self.timeout)
+        try:
+            j = r.json()
+        except ValueError as exc:
+            raise BaiduPanError(f"列分享根失败:HTTP {r.status_code}") from exc
+        if j.get("errno") not in (0, None):
+            raise BaiduPanError(f"列分享根失败(errno={j.get('errno')})")
+        return list(j.get("list") or [])
+
+===== EDIT babc509a:2433 (old='def _looks_like_auth_issue(show_msg: str) -> bool:\n    text '...) =====
+def _looks_like_auth_issue(show_msg: str) -> bool:
+    text = show_msg or ""
+    return any(h in text for h in _AUTH_HINTS)
+
+
+def _is_dir_flag(v) -> bool:
+    """`isdir` 判真。★ 百度 `share/list` 回的是**字符串** `"0"`/`"1"`,
+    而 `bool("0")` 是 `True` —— 直接 `bool()` 会把每个文件都当目录,
+    递归下来一个文件都收不到(而且是静默的:不报错,清单为空)。"""
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes")
+    return bool(v)
+
+
+def quota_info(cookie: str, timeout: float = 30.0) -> dict:
+    """★ 本仓新增(2026-10-19):查百度盘配额。**转存前必须先看这个**。
+
+    为什么:2026-10-19 实测 `POST /pipeline/bridge` 连打两条**0 字节目录**的分享,
+    全部回 `errno=-32 剩余空间不足`。查 `/api/quota` 才看清真相:
+    `total=5.10TB used=4.74TB expire=true` —— SVIP **已过期**,
+    空间降级到 2TB 后账号处于**超额**状态,百度一律拒绝转存(哪怕目标只有 0 字节)。
+    ⇒ 这不是"这条链坏了",是**整个账号的写能力被锁**。不知道这件事的后果:
+    队列里每条链都被记一次 `failed`,试满 `pan_retry_max` 次后转 `skipped` ——
+    等续费之后,那些其实完好的链**已经被系统自己判死了**。
+
+    返回 `{"ok","total","used","free","expire","blocked","reason"}`;
+    `blocked=True` 表示"现在别转存"。
+    """
+    c = BaiduPanClient(cookie=cookie)
+    try:
+        j = c._browser().get(f"{PAN_API}/api/quota",
+                             params={"checkfree": 1, "checkexpire": 1},
+                             timeout=timeout).json()
+    except Exception as exc:  # noqa: BLE001 - 查不到配额不该挡住转存
+        return {"ok": False, "blocked": False,
+                "reason": f"查配额失败:{type(exc).__name__}: {exc}"[:160]}
+    if j.get("errno") not in (0, None):
+        return {"ok": False, "blocked": False,
+                "reason": f"查配额失败(errno={j.get('errno')})"}
+    total = int(j.get("total") or 0)
+    used = int(j.get("used") or 0)
+    expire = bool(j.get("expire"))
+    left = max(0, total - used)
+    # ★ 判据两条,缺一不可:
+    #   ① `expire=True` 且已用超过免费额度(2TB)—— 这是百度"降级后超额"的实际状态,
+    #      此时 leftover 可能还有几百 GB,但转存一律被 -32 拒(实测 0 字节目录也拒);
+    #   ② 剩得连 512MB 都不到 —— 真的满了。
+    _FREE_QUOTA = 2 * 1024 ** 4
+    over_after_expire = expire and used > _FREE_QUOTA
+    really_full = left < 512 * 1024 ** 2
+    blocked = over_after_expire or really_full
+    if over_after_expire:
+        reason = (f"SVIP 已过期且已用 {used / 2**40:.2f}TB 超过免费额度 2TB"
+                  f"(剩 {left / 2**40:.2f}TB)—— 百度会拒绝一切转存(errno=-32)")
+    elif really_full:
+        reason = f"空间将满(剩 {left / 2**30:.0f}MB)"
+    else:
+        reason = ""
+    return {"ok": True, "total": total, "used": used, "left": left,
+            "expire": expire, "blocked": blocked, "reason": reason}
