@@ -43,7 +43,10 @@ def main() -> int:
     if work.exists():
         shutil.rmtree(work)
     dst = work / TOP
-    shutil.copytree(rel, dst)
+    # ★ 必须排除 _q:make_release 把自测产生的 data/license.json(含本机卡密+
+    # 机器码)隔离在那里。完整版(build_green)的复制逻辑本来就跳过 _q,
+    # 一键版漏了 —— 2026-12-03 上传网站前扫出来,不然卡密就随包泄露了。
+    shutil.copytree(rel, dst, ignore=shutil.ignore_patterns("_q"))
 
     # 覆盖/补入一键安装模板(模板内容永远用仓库里的最新版)
     for f in TPL.iterdir():
@@ -54,7 +57,7 @@ def main() -> int:
     n = 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in sorted(dst.rglob("*")):
-            if p.is_file():
+            if p.is_file() and "_q" not in p.relative_to(dst).parts:
                 z.write(p, str(Path(TOP) / p.relative_to(dst)))
                 n += 1
     print(f"一键版: {out} ({n} 文件, {out.stat().st_size/1024/1024:.1f} MB)")

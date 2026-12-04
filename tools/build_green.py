@@ -44,6 +44,9 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import launcher_exe  # noqa: E402  客户版 exe 构建(与 build_full.py 共用)
+
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / "build_cache"
 TPL = ROOT / "tools" / "green_templates"
@@ -139,6 +142,13 @@ def copy_templates(work: Path) -> None:
             shutil.copy2(f, work / f.name)
 
 
+def ensure_launcher(work: Path) -> None:
+    """把「矩阵控制台.exe」放进包根(与 build_full.py 共用同一份构建逻辑)。"""
+    print("[6.5/7] 工作台 exe")
+    dst = launcher_exe.copy_into(work)
+    print(f"      {dst.stat().st_size / 1e6:.1f} MB")
+
+
 def make_zip(work: Path, out: Path) -> None:
     print(f"[7/7] 压缩 → {out.name}")
     top = f"{TOP_NAME}-v{_ver()}"
@@ -204,7 +214,8 @@ def main() -> int:
 
     copy_release(rel, work)
     copy_templates(work)
-    print("[6/7] 模板与交付包已就位")
+    ensure_launcher(work)
+    print("[6/7] 模板、工作台 exe 与交付包已就位")
 
     if not args.skip_zip:
         out = Path(args.out) if args.out else (

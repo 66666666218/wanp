@@ -11,6 +11,9 @@ import sys
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import launcher_exe  # noqa: E402  客户版 exe 构建/校验（与 build_green.py 共用）
+
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "build_green"
 WORK = ROOT / "build_cache" / "pc_installer"
@@ -22,6 +25,12 @@ OUT = DIST / "矩阵控制台-安装包.exe"
 def make_payload() -> None:
     if not SRC.is_dir():
         raise SystemExit(f"找不到绿色版目录：{SRC}")
+    # ★ 安装包快捷方式指向 <安装目录>\矩阵控制台.exe（见 portable_installer.py），
+    #   build_green 里缺它就会装出一个"快捷方式指向空气"的包。这里补一次并校验，
+    #   不靠人记得先跑 build_green.py。
+    dst = launcher_exe.copy_into(SRC)
+    print(f"工作台 exe 已就位：{dst}（{dst.stat().st_size / 1e6:.1f} MB）",
+          flush=True)
     WORK.mkdir(parents=True, exist_ok=True)
     print(f"正在压缩程序本体：{SRC} -> {PAYLOAD}", flush=True)
     with zipfile.ZipFile(PAYLOAD, "w", zipfile.ZIP_DEFLATED,

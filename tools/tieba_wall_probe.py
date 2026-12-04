@@ -113,6 +113,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="只开编辑器，不点发布（最小副作用）")
     ap.add_argument("--keep", type=int, default=0,
                     help="撞墙后保留窗口等待人工处理的秒数（0=立刻关）")
+    ap.add_argument("--clear-wall", action="store_true",
+                    help="人工过验证成功后,顺手摘掉该号的 egress_wall 状态与告警")
     args = ap.parse_args(argv)
 
     from app.db.database import get_session_factory
@@ -160,7 +162,7 @@ def _run(acc, args, open_session, BrowserUnavailable) -> int:
         if _wall_present(s):
             _report(_dump_wall(s, "wall-on-forum"), "吧页直接就是墙")
             if args.keep:
-                return _wait_human(s, args.keep)
+                return _wait_human(s, args.keep, args.clear_wall, args.account)
             return 0
 
         logged_in = not s.wait_for("text=登录", timeout=2500)
@@ -187,7 +189,7 @@ def _run(acc, args, open_session, BrowserUnavailable) -> int:
         if _wall_present(s):
             _report(_dump_wall(s, "wall-on-entry"), "点入口时弹墙")
             if args.keep:
-                return _wait_human(s, args.keep)
+                return _wait_human(s, args.keep, args.clear_wall, args.account)
             return 0
 
         # 2) 填标题与正文
@@ -244,16 +246,47 @@ def _run(acc, args, open_session, BrowserUnavailable) -> int:
             print("\n★ 结论：浏览器里同样弹墙 ⇒ 这是**账号/动作级**挑战，"
                   "换 IP 无效；只能(1)人工过验证 (2)过完复用凭证。")
             if args.keep:
-                return _wait_human(s, args.keep)
+                return _wait_human(s, args.keep, args.clear_wall, args.account)
             return 0
         print("\n? 既没跳转也没识别到墙 —— 可能是慢，也可能是静默拦截；"
               "看截图确认")
         if args.keep:
-            return _wait_human(s, args.keep)
+            return _wait_human(s, args.keep, args.clear_wall, args.account)
         return 3
 
 
-def _wait_human(s, seconds: int) -> int:
+def _clear_wall(account_id: int) -> None:
+    """人工过验证后摘掉 `egress_wall` 状态与告警 —— 只在墙真的消失后调用。
+
+    ★ 两个动作都要做:`clear_egress_wall()` 的语义是"撤一条还立着的墙",
+      冷却已过期时它返回 False 且**不摘告警**,而告警会一直留在活跃表里
+      (2026-12-03 实测:#227 挂了 3 天,墙早过期了)。
+    """
+    from app.db.database import get_session_factory
+    from app.db.models import Account
+    from app.services.account_hub import AccountHub
+    from app.services.alerting import resolve_alert
+    from config.settings import get_settings
+
+    db = get_session_factory()()
+    try:
+        acc = db.get(Account, account_id)
+        if acc is None:
+            return
+        hub = AccountHub(db, get_settings())
+        cleared = hub.clear_egress_wall(
+            acc, "人工过一次百度验证通过(墙已消失),浏览器与协议路同时恢复")
+        resolved = resolve_alert(db, "egress_wall", str(account_id))
+        db.commit()
+        print(f"✓ 清墙:状态={cleared} 告警={resolved}")
+    except Exception as exc:  # noqa: BLE001 - 记账失败不影响已验证通过这件事
+        print(f"! 清墙失败(不影响发帖):{type(exc).__name__}: {exc}")
+    finally:
+        db.close()
+
+
+def _wait_human(s, seconds: int, clear_wall: bool = False,
+                account_id: int = 0) -> int:
     """留窗口等人过验证，过完当场用协议发一次，验证凭证是否可复用。"""
     print(f"\n窗口保留 {seconds}s —— 请在浏览器里手动完成验证。")
     print("（通过后我会立刻打一次协议请求，验证免验凭证是按账号还是按浏览器）")
@@ -270,6 +303,8 @@ def _wait_human(s, seconds: int) -> int:
     s.human_pause(1.0, 2.0)
     info = _dump_wall(s, "after-human")
     _report(info, "人工过验证之后")
+    if clear_wall:
+        _clear_wall(account_id)
     print("\n★ 下一步请手动跑：\n"
           "  python tools/tieba_publish.py --account <id> --forum 个人吧 "
           "--title 测试 --content 测试一下 --confirm\n"

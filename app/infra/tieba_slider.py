@@ -212,6 +212,60 @@ def drag(page, dx: float, *, x0: float, y0: float) -> None:
     page.mouse.up()
 
 
+def drag_touch(page, dx: float, *, x0: float, y0: float) -> None:
+    """用 **CDP touch 事件**拖 `dx` 像素（移动端验证码只认真的触摸事件）。
+
+    ★ 为什么要单独一条（2026-12-04 实测）：aiCode 票据页在移动端 UA 下渲染，
+    wappass 那套 cap SDK 只挂 `touchstart/touchmove/touchend`，`page.mouse`
+    发的是 mouse 事件 —— 拖完截图里滑块**回到起点**，等于这次拖动根本没被
+    接收。必须走 `Input.dispatchTouchEvent`。
+
+    轨迹来源与 mouse 版共用 `human_track()`，不另起一套曲线。
+    """
+    from app.infra.human_track import human_track
+
+    cdp = page.context.new_cdp_session(page)
+    try:
+        def _send(kind: str, x: float, y: float) -> None:
+            cdp.send("Input.dispatchTouchEvent", {
+                "type": kind,
+                "touchPoints": ([] if kind == "touchEnd"
+                                else [{"x": x, "y": y, "id": 1}]),
+            })
+
+        _send("touchStart", x0, y0)
+        page.wait_for_timeout(random.randint(60, 130))
+        for ddx, ddy in human_track(dx):
+            _send("touchMove", x0 + ddx, y0 + ddy)
+            time.sleep(random.uniform(0.012, 0.030))
+        back = random.uniform(0.6, 1.6)
+        _send("touchMove", x0 + dx - back, y0)
+        page.wait_for_timeout(random.randint(140, 280))
+        _send("touchMove", x0 + dx, y0)
+        page.wait_for_timeout(random.randint(90, 200))
+        _send("touchEnd", x0 + dx, y0)
+    finally:
+        try:
+            cdp.detach()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _handle_moved(page, handle: str, x_before: float) -> bool:
+    """滑块是否真的被拖动了（用于判定鼠标事件有没有被 SDK 接收）。
+
+    ★ 判不出来一律当"动过"：这个函数只用来决定**要不要补一次 touch**，
+      不是过关判据。宁可少补一次，也不要在结构变化的页面上多拖一遍。
+    """
+    try:
+        b = page.locator(handle).first.bounding_box()
+        if not b:
+            return True
+        return abs((b["x"] + b["width"] / 2) - x_before) > 6
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def _pass_from_shot(png: str | Path) -> bool:
     """从过关截图里找**亮绿色圆标**（绿勾 + 验证通过图标）。
 
@@ -344,6 +398,19 @@ def solve(page, *, screens_dir: str | Path | None = None,
     except Exception as exc:  # noqa: BLE001
         out["note"] = f"拖动异常: {exc}"
         return out
+    # ★ 2026-12-04：移动端 UA 下 cap SDK 只监听 touch，mouse 拖了等于没拖
+    #   （截图里滑块弹回起点）。判据是**滑块 DOM 有没有位移**，不是"有没有过关"
+    #   —— 位移为 0 说明事件根本没进 SDK，这次票据还没被消耗，补一次 touch 是
+    #   修同一个动作，不是重试。
+    out["drag"] = "mouse"
+    if not _handle_moved(page, handle, x0):
+        out["drag"] = "touch"
+        try:
+            drag_touch(page, dx, x0=x0, y0=y0)
+        except Exception as exc:  # noqa: BLE001
+            # 补拖失败不改结论：mouse 那次已经发出去了，过没过由下面的
+            # 页面判据决定。这里只记账，不把一次可能的成功判成失败。
+            out["drag"] = "mouse(touch失败:%s)" % type(exc).__name__
 
     # ★ 2026-11-26 修「判早了」：拖完页面常先转「加载中...」（过场动画/下一题
     #   加载/过关跳转），11-26 11:17 实测拖完 3s 就 dump，把一次可能已过的验证

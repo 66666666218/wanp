@@ -524,12 +524,28 @@ class TiebaAdapter(PlatformAdapter):
             if why == "wall":
                 shot = s.screenshot("slider-wall")
                 note = gated.get("note") or "未尝试"
+                # ★ 2026-12-03 归因纠正(实测三条,别再写成"出口 IP 被标记"):
+                #   ① 本机济南联通家宽 / tx02 广州电信 / tx01 上海电信 三条
+                #      出口**全部**跳验证；
+                #   ② 同一出口上**匿名、无 cookie** 的浏览器与 curl_cffi
+                #      (Chrome TLS 指纹) 同样 403 —— 不是账号被罚；
+                #   ③ 同一时刻 App 协议接口(自读/查吧/取 tbs)**全部正常** ——
+                #      只有网页 HTML 通道被挑战。
+                #   ⇒ 换代理、等"出口轮换"都无效(11-21 起反复撞墙就是证据)。
+                #   实证有效解:人工过一次验证,凭证写回账号 storage_state 后
+                #   浏览器与协议路**同时**恢复(12-03 人工过关后 errno=0 发帖成功,
+                #   tid=11255526486,新会话也不再弹墙)。
                 return PublishResult(
                     False, needs_human=False,
-                    error=f"env:出口被百度安全验证拦截(滑块墙,"
-                          f"该出口 IP 已被风控标记 —— 是出口"
-                          f"问题不是账号问题,等出口轮换后自动"
-                          f"恢复;自动解滑块未成功({note});截图 {shot})")
+                    error=f"env:网页通道被百度安全验证拦截(账号与出口均未被封:"
+                          f"匿名访问同样跳验证、App 协议接口正常,只有网页 HTML "
+                          f"被挑战);自动解滑块未成功({note});"
+                          f"需人工过一次验证,过后凭证写回账号档案,"
+                          f"浏览器与协议路同时恢复 —— "
+                          f"python tools/tieba_wall_probe.py "
+                          f"--account {getattr(account, 'id', '?')} "
+                          f"--forum {forum} --keep 300 --clear-wall;"
+                          f"截图 {shot}")
         if why:
             if why == "net":
                 # 不是选择器、不是账号问题 —— 出口连接被断,已自动重试一次。
@@ -1469,6 +1485,44 @@ class TiebaAdapter(PlatformAdapter):
         #   代价可控:浏览器 `_publish_in` 自己撞墙会带截图**快速**失败(`env:` 前缀,
         #   不动状态机);且有 `egress_wall` 冷却兜着,同一个号不会被反复拉起来。
         if reason == "captcha":
+            # ★ 2026-12-04 新路径：**先就地过一次验证，再重发**。
+            #   实测链条：errno=5 → 过掉 pic_url 那道验证 → 同一条协议请求
+            #   变成 `230020 标题为空`（业务拒绝），即验证码消失。
+            #   验证状态挂在账号会话上，所以不需要把 stk 塞回 DataReq.vcode
+            #   （§23 的排除矩阵已证明那条不通，真机也不填）。
+            #   只解一次、只重发一次；解不开就落回浏览器兜底，绝不连拖连发。
+            pic = ""
+            vc = res.get("vcode")
+            if isinstance(vc, dict):
+                pic = (vc.get("pic_url") or "").strip()
+            # ★ 没有票据也照样试：aiCode 页不带 ext 也能出题，验证状态按
+            #   BDUSS+出口 记，过一次就把这次发帖救回来了。失败只是白开一次
+            #   无头窗口（~20s），代价远小于丢一条帖。
+            from app.infra.tieba_vcode import solve as solve_vcode
+
+            vr = solve_vcode(account, pic)
+            if vr.get("ok"):
+                logger.info("贴吧验证码已过(dx=%s drag=%s)，协议重发一次",
+                            vr.get("dx"), vr.get("drag", ""))
+                try:
+                    from app.infra.tools_bridge import publish_thread_sync
+
+                    again = publish_thread_sync(account.id, forum, title, body)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("过码后重发异常: %s: %s",
+                                   type(exc).__name__, str(exc)[:120])
+                    again = {}
+                if again.get("ok"):
+                    tid = str(again.get("tid") or "")
+                    logger.info("贴吧发布成功(过码后重发) tid=%s", tid)
+                    return PublishResult(True, url=again.get("url", ""),
+                                         tid=tid)
+                logger.warning("过码后重发仍被拒 errno=%s reason=%s msg=%s",
+                               again.get("errno"), again.get("reason"),
+                               (again.get("errmsg") or "")[:60])
+            else:
+                logger.info("贴吧验证码未过(单次，不重试)：%s",
+                            (vr.get("note") or "")[:100])
             logger.info("贴吧协议路要验证码(errno=%s),改走浏览器兜底试一次", errno)
             return None
         if reason == "banned":

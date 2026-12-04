@@ -1,6 +1,12 @@
 # -*- coding: utf-8 -*-
 """网盘资源矩阵系统 —— 安装器(把主程序装成"软件",不是扔个 exe 在桌面)。
 
+★★ 2026-12-03 起【已废弃,勿再用于客户包】
+   本安装器装的是 desktop_launcher.py 那层"薄壳",它写死开发机路径
+   D:\\code\\zidongfatieyanghao;客户机没有这个目录,装完双击就是
+   「找不到项目目录」。客户安装包改用 tools/build_pc_installer.py
+   (portable_installer.py + 整包 payload,自包含、不依赖任何开发机路径)。
+
 ## 装什么、装到哪
 
 - 主程序本体(**启动器 exe**) → `%LOCALAPPDATA%\\Programs\\矩阵控制台\\`

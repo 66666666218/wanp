@@ -54,7 +54,8 @@ _DDL_CARDS = """CREATE TABLE IF NOT EXISTS cards(
         product     TEXT DEFAULT 'matrix',
         fixed_expires TEXT DEFAULT '',
         plan        TEXT DEFAULT 'custom',  -- 套餐名(monthly/quarterly/yearly)
-        llm_quota   INTEGER DEFAULT 0,      -- 每月 token 上限(0=不限额)
+        llm_quota   INTEGER DEFAULT 0,      -- 每月 token 上限(0=不含额度,
+                                            --  2026-12-03 起;此前 0 曾当"不限额")
         llm_used    INTEGER DEFAULT 0,      -- 本月已用 token
         llm_period  TEXT DEFAULT '')"""
 
@@ -129,6 +130,18 @@ def _migrate() -> None:
 #      非空且 /opt/license_server/downloads/ 里存在该文件时,详情页亮下载按钮)。
 _PRODUCT_FILE_DIR = Path(__file__).resolve().parent / "downloads"
 _PRODUCTS: dict[str, dict] = {
+    "aikey": {
+        "name": "AI 写作额度",
+        "desc": "独立 AI 额度卡(不绑软件、不绑机器码)",
+        "long": "给已有软件的用户单独补充 AI 写作额度:付款后得到一个 wpk_ "
+                "开头的 key,填进程序目录 .env 的 LLM_KEY= 即可。不绑机器码、"
+                "不占软件授权,软件卡到期/换机都不影响它。",
+        "features": [
+            "独立额度:与软件卡分开购买、分开管理,禁用其中一个不影响另一个",
+            "即买即用:付款后自动发 wpk_ key,填入 .env 的 LLM_KEY= 后重启服务",
+            "按自然月重置:每月额度自动刷新,不用手动续期",
+        ],
+    },
     "matrix": {
         "name": "自动发帖矩阵系统",
         "desc": "多平台内容发布与账号养护工具",
@@ -163,7 +176,7 @@ _PRODUCTS: dict[str, dict] = {
             "草稿投放:成品直接投进公众号后台草稿箱,登录后台手动发即可",
             "多号管理:多个公众号轮换操作,各自的领域与风格独立配置",
         ],
-        "dl": "gzhzdfw-2.2.0.zip",
+        "dl": "gzhzdfw-2.2.2.zip",
     },
     "wanp": {
         "name": "QQ频道运营台",
@@ -790,6 +803,15 @@ _PLANS: dict[str, dict] = {
         "yearly":    {"name": "年卡", "money": "89.00", "days": 365,
                       "tokens": 1_000_000},
     },
+    # ★ 独立 AI 额度(2026-12-03):同样三档价,但结算发 wpk_ key 不发软件卡。
+    "aikey": {
+        "monthly":   {"name": "AI 月卡", "money": "9.90",  "days": 30,
+                      "tokens": 1_000_000},
+        "quarterly": {"name": "AI 季卡", "money": "26.90", "days": 90,
+                      "tokens": 1_000_000},
+        "yearly":    {"name": "AI 年卡", "money": "89.00", "days": 365,
+                      "tokens": 1_000_000},
+    },
 }
 _DEFAULT_PLAN_PRODUCT = "gzhzdfw"
 
@@ -1074,7 +1096,7 @@ def pay_order(payload: PayOrderIn, request: Request):
         "notify_url": base + "/pay/notify",
         "client_ip": ip or "127.0.0.1",       # 付款人 IP(经本地后端透传即用户公网 IP)
         "attach": (payload.machine_code or "")[:80],
-        "return_url": base + "/pay/return",
+        "return_url": base + "/pay/return?order_no=" + order_no,
         "sitename": prod_name,
     }
     resp = _openapi_post("/openapi/v1/pay/cashier", body)
@@ -1185,9 +1207,14 @@ def _settle_order(order_no: str, trade_no: str = "", money: str = "") -> str:
         if cur.rowcount != 1:
             return "ok"                                   # 并发被抢先: 幂等
     try:
-        card = _issue_cards(str(row["product"]), 1, days,
-                            f"自动发卡 {row['plan']} {order_no}",
-                            "", str(row["plan"]), tokens)[0]
+        if str(row["product"]) == "aikey":
+            # 独立 AI 额度:发 wpk_ key,不建软件卡、不绑机器码
+            card = _issue_api_keys(1, tokens, days,
+                                   f"自动发key {row['plan']} {order_no}")[0][0]
+        else:
+            card = _issue_cards(str(row["product"]), 1, days,
+                                f"自动发卡 {row['plan']} {order_no}",
+                                "", str(row["plan"]), tokens)[0]
     except Exception as e:  # noqa: BLE001
         _log_pay("issue_error", f"{order_no} {e}")
         with _lock, _db() as conn:
@@ -1211,13 +1238,30 @@ def _log_pay(kind: str, detail: str) -> None:
 
 
 @app.get("/pay/return")
-def pay_return(request: Request):
-    """支付完成后的浏览器落点: 提示回客户端, 不承载任何逻辑。"""
+def pay_return(request: Request, order_no: str = ""):
+    tip = "软件卡请回到客户端查看激活结果。"
+    if order_no:
+        try:
+            with _db() as conn:
+                r = conn.execute(
+                    "SELECT product,status,card_key FROM orders WHERE order_no=?",
+                    (order_no,)).fetchone()
+            if r and r["status"] == "paid" and r["product"] == "aikey":
+                tip = ("<h3>你的 AI key(请立即复制保存)</h3>"
+                       "<p style='font-family:monospace;font-size:18px;user-select:all'>"
+                       + _html.escape(r["card_key"]) + "</p>"
+                       "<p class=mut>填入程序目录 .env 的 LLM_KEY= 后重启服务即可。"
+                       "忘了可到<a href=/buy/aikey?order_no=" + _html.escape(order_no)
+                       + ">订单查询</a>再取。</p>")
+            elif r and r["status"] == "paid":
+                tip = "软件卡已生成,请回到客户端查看激活结果。"
+        except Exception:
+            pass
     return HTMLResponse(
         "<meta charset='utf-8'><body style='font-family:sans-serif;"
         "text-align:center;padding-top:80px'>"
-        "<h2>支付已完成</h2><p>请回到「公众号二创工作台」查看激活结果。</p>"
-        "</body>")
+        "<h2>支付已完成</h2>" + tip +
+        "<p><a href=/>返回首页</a></p></body>")
 
 
 @app.get("/pay/order/{order_no}")
@@ -1271,9 +1315,14 @@ def pay_status(order_no: str):
             row = conn.execute("SELECT * FROM orders WHERE order_no=?",
                                (order_no,)).fetchone()
     out = {"order_no": order_no, "status": row["status"],
-           "plan": row["plan"], "money": row["money"]}
+           "plan": row["plan"], "money": row["money"],
+           "product": row["product"]}
     if row["status"] == "paid":
         out["card_key"] = row["card_key"]
+        # ★ aikey 订单的 card_key 实为 wpk_ key,单给一字段避免客户端误当软件卡激活
+        if str(row["product"]) == "aikey":
+            out["api_key"] = row["card_key"]
+            out["card_key"] = ""
     return out
 
 
@@ -1736,7 +1785,15 @@ async def llm_proxy(request: Request,
     #   (不能让上线新套餐把已售卡的 AI 掐掉)。按自然月重置,不依赖定时任务。
     quota = int(row["llm_quota"] or 0)
     used = int(row["llm_used"] or 0) if row["llm_period"] == period else 0
-    if quota > 0 and used >= quota:
+    # ★ 2026-12-03:quota=0 不再当"不限额"。后台手发的卡没有 AI 额度;
+    #   只有支付套餐发的卡才带 tokens。老口径把 0 当无限=白送 AI,已堵。
+    if quota <= 0:
+        with _lock, _db() as c2:
+            _audit(c2, card_key, "llm_no_quota", ip, "卡无AI额度")
+        raise HTTPException(
+            403, "该软件卡不含 AI 额度。请在客户端或网站购买 AI 额度套餐,"
+                 "拿到 wpk_ 开头的 key 后填入 .env 的 LLM_KEY=")
+    if used >= quota:
         with _lock, _db() as c2:
             _audit(c2, card_key, "llm_quota", ip, f"{used}/{quota} tok")
         raise HTTPException(
@@ -2347,6 +2404,11 @@ _INSTALL_GUIDE: dict[str, str] = {
         同样不用装 Python、不用敲命令。</td>
     </tr>
   </table>
+  <p class=mut style='margin-bottom:0'><b>AI 额度</b>:每张软件卡每月送
+  100 万 token(够仿写约 1000 篇),按自然月自动重置,<b>不用另买 key</b>。
+  用超了、或想要一份不绑软件卡的额度,到
+  <a href=/buy/aikey>AI 写作额度</a> 买 <code>wpk_</code> 开头的 key,
+  填进程序目录 <code>.env</code> 的 <code>LLM_KEY=</code> 即可。</p>
 </div>
 
 <div class=card>
@@ -2358,8 +2420,9 @@ _INSTALL_GUIDE: dict[str, str] = {
         <b>不要关</b>(关掉服务就停了)。<br>
         <span class=mut>Windows 若提示「已保护你的电脑」,点「更多信息」→
         「仍要运行」;被杀毒拦了就双击同目录的 <b>启动.bat</b>,效果一样。</span></li>
-    <li>浏览器自动弹出设置页:先记下<b>控制台口令</b>,粘贴卡密点激活,
-        之后自动进入控制台。</li>
+    <li>浏览器自动弹出设置页:粘贴卡密点激活,之后自动进入控制台。
+        <span class=mut>控制台会自动登录,口令不用记;只有换过浏览器才需要手填一次
+        (口令在程序目录 .env 的 WEB_PASSWORD= 后面)。</span></li>
   </ol>
   <p class=mut>包内还有《使用说明.txt》和《安装教程.md》,内容一样。</p>
 </div>
@@ -2424,7 +2487,10 @@ _INSTALL_GUIDE: dict[str, str] = {
   <pre style="{_PRE}">SECRET_KEY=上一步复制的那串
 WEB_PASSWORD=自己设一个控制台登录口令</pre>
   <p class=mut>其余项不用动:<code style="{_CODE}">LICENSE_SERVER_URL</code>
-  已填好,AI 写作默认走卡密自带的云端额度,不用另外买 key。</p>
+  已填好。AI 额度两种来源:买矩阵套餐时软件卡自带每月额度;
+  额外需要就到本站 <a href=/buy/aikey>购买独立 AI 额度</a>,拿到
+  <code style="{_CODE}">wpk_</code> 开头的 key,填一行
+  <code style="{_CODE}">LLM_KEY=wpk_你的key</code>。</p>
 </div>
 
 <div class=card>
@@ -2432,6 +2498,25 @@ WEB_PASSWORD=自己设一个控制台登录口令</pre>
   <pre style="{_PRE}">python tools/license_activate.py --card 你的20位卡密</pre>
   <p class=mut>回「激活成功」即完成,一卡绑一台电脑。换电脑请先到本站
   <a href=/console>查询卡密</a> 里自助换绑(每卡 5 次),再在新机器上激活。</p>
+</div>
+
+<div class=card>
+  <h2>五·补、AI 额度不够用?买独立 key</h2>
+  <p class=mut>买矩阵套餐时,软件卡自带每月 100 万 token 额度;额度用完,
+  到本站 <a href=/buy/aikey>购买独立 AI 额度</a>,付款后自动得到一个
+  <code style="{_CODE}">wpk_</code> 开头的 key。<b>它和软件卡是两回事</b>:
+  key 不绑机器码、不占软件授权,软件卡到期/换机都不影响它。</p>
+  <ol style='padding-left:20px;line-height:1.9;margin:0'>
+    <li>用记事本打开程序目录的 <code style="{_CODE}">.env</code>,加一行:
+        <pre style="{_PRE}">LLM_KEY=wpk_付款后拿到的那串</pre></li>
+    <li><code style="{_CODE}">LLM_VIA_LICENSE_SERVER=1</code> 保持默认,不要改;
+        不需要填 <code style="{_CODE}">LLM_API_KEY</code>。</li>
+    <li>保存后回到控制台点一次<b>「重启服务」</b>(看门狗 1–5 分钟自动拉起),
+        AI 写作就会走这张 key 的额度。</li>
+  </ol>
+  <p class=mut>★ 填了 key 就优先用它;没填时走软件卡自带的额度
+  (仅买的矩阵套餐卡有,后台手发的卡不含 AI)。
+  key 的额度用完再到购买页续一份即可。</p>
 </div>
 
 <div class=card>
@@ -2447,7 +2532,34 @@ WEB_PASSWORD=自己设一个控制台登录口令</pre>
 </div>
 
 <div class=card>
-  <h2>七、以后升级 / 换机</h2>
+  <h2>七、控制台日常操作（加号 / 加网盘 / 风险 / 重启）</h2>
+  <p class=mut>控制台地址 <a href="http://127.0.0.1:9006" target="_blank"
+  rel="noopener">http://127.0.0.1:9006</a>,打开即是登录状态
+  (手动安装的版本需输一次口令),日常就这几件事。
+  老包里没有这一节,可到<a href=/guide/matrix/manual>新版教程</a>下载替换。</p>
+  <ol style='padding-left:20px;line-height:1.9;margin:0'>
+    <li><b>加平台号(贴吧/知乎/微博)</b>:「账号矩阵」顶部选平台、填备注、
+        填<b>领域</b>(必填,如「考研资料」)、选出口 IP,点
+        <b>「扫码登记(推荐)」</b> —— 一步到位:建号、绑出口、弹浏览器扫码、
+        抓凭据、封印 UA 和出口。「登记空号」只是占位,还要再点卡片上的
+        「扫码登录」才会活。手填 Cookie 只用于替换失效旧号。</li>
+    <li><b>微博号显示「需重新授权」</b>:点号卡片上的「去重新授权」,
+        登录后把回调地址里的 <code style="{_CODE}">code</code> 复制回来提交。</li>
+    <li><b>加网盘号(百度/夸克/迅雷)</b>:「网盘账号池」选盘型、填备注,
+        点<b>「扫码添加(推荐)」</b>,扫码后自动抓凭据、验活、进池。
+        百度 <code style="{_CODE}">BDUSS</code>+<code style="{_CODE}">STOKEN</code>,
+        夸克 <code style="{_CODE}">__puus</code>,迅雷只能扫码;填进去的值加密保存。</li>
+    <li><b>看风险提醒</b>:控制台第一屏「养号与发帖风险」,上面是当前告警,
+        下面是红线(贴吧/知乎每天 1 条、微博 5 条,养号时段别乱动)。照红线走。</li>
+    <li><b>重启服务</b>:改了配置或续费后点「重启服务」,看门狗 1–5 分钟
+        自动拉起。重启会中断正在跑的任务,避开发帖时间点再点。</li>
+  </ol>
+  <p class=mut>★ 扫码窗口开在<b>运行服务的那台电脑桌面</b>上;远程访问控制台
+  时看不到窗口,要在服务电脑上操作。</p>
+</div>
+
+<div class=card>
+  <h2>八、以后升级 / 换机</h2>
   <ul style='padding-left:20px;line-height:1.9;margin:0'>
     <li><b>升级</b>:下载新 zip 解压到<b>另一个目录</b>,把旧目录里的
         <code style="{_CODE}">.env</code> 和 <code style="{_CODE}">data</code>
@@ -2459,7 +2571,7 @@ WEB_PASSWORD=自己设一个控制台登录口令</pre>
 </div>
 
 <div class=card>
-  <h2>八、常见问题</h2>
+  <h2>九、常见问题</h2>
   <table>
     <tr><td style="width:150px">提示「不是内部或外部命令」</td>
         <td>Python 没勾 PATH,重装并勾选;或改用
@@ -2471,8 +2583,9 @@ WEB_PASSWORD=自己设一个控制台登录口令</pre>
     <tr><td>发帖报「拿不到动作令牌」</td>
         <td>授权服务器暂时连不上,等一会儿即可(6 小时内缓存自动兜底)</td></tr>
     <tr><td>AI 仿写不出内容</td>
-        <td>确认 .env 里 <code style="{_CODE}">LLM_VIA_LICENSE_SERVER=1</code>;
-        用自己的 key 才需要填 LLM_BASE_URL / LLM_API_KEY 并把它改成 0</td></tr>
+        <td>先看 .env 里 <code style="{_CODE}">LLM_VIA_LICENSE_SERVER=1</code> 是否被改成 0;
+        用独立 AI key 的,确认 <code style="{_CODE}">LLM_KEY=wpk_...</code> 填对且额度没用完,
+        改完 .env 要重启服务;用卡密自带额度的,确认卡的有效期与额度</td></tr>
     <tr><td>发帖时弹出浏览器窗口</td>
         <td>正常现象。无头模式风控风险高,默认就是弹真窗</td></tr>
     <tr><td>9006 端口被占用</td>
@@ -2535,8 +2648,8 @@ def home():
   <h2>更多服务</h2>
   <p class=mut>
   · <a href=/downloads>下载中心</a>(全部软件安装包)<br>
-  · 在线购买 / 续费 — 敬请期待<br>
-  · 使用教程 — 敬请期待</p>
+  · <a href=/buy/aikey>购买独立 AI 额度</a>(wpk_ key,不绑软件)<br>
+  · 使用教程 — <a href=/guide/matrix>看这里</a></p>
 </div>
 <div class=card>
   <h2>常见问题</h2>
@@ -2600,15 +2713,49 @@ def product_page(pid: str):
             rows += (f"<tr><td style='padding:6px 10px'>{v['name']}</td>"
                      f"<td style='padding:6px 10px'><b>{v['money']} 元</b></td>"
                      f"<td style='padding:6px 10px'>{v['days']} 天</td>{ai}</tr>")
-        note = ("<p class=mut>卡密自带 AI 写作额度,<b>不需要自己申请 API key</b>;"
-                "额度按自然月重置,用完可自填 key 继续用。</p>"
-                if has_ai else "")
+        if pid == "aikey":
+            note = ("<p class=mut>付款后自动发 <code>wpk_</code> key,填进 .env 的 "
+                    "<code>LLM_KEY=</code> 即可;不绑机器码、不占软件授权。"
+                    "<b>立即购买:<a href=/buy/aikey>去支付</a></b></p>")
+        elif has_ai:
+            note = ("<p class=mut>此套餐的软件卡自带每月 100 万 token 额度"
+                    "(够仿写约 1000 篇),按自然月重置,有额度就不用另买 key;"
+                    "额度用超了、或想要一份不绑软件卡的额度,可到"
+                    "<a href=/buy/aikey>购买独立 AI 额度</a>(wpk_ key,"
+                    "不绑软件、不绑机器码)。</p>")
+        else:
+            note = ""
         plans_html = f"""
 <div class=card>
   <h2>价格</h2>
   <table style='border-collapse:collapse'><tr class=mut>{head}</tr>{rows}</table>
   {note}
 </div>"""
+    if pid == "aikey":
+        flow_html = """<p class=mut>
+  ① 点上方「去支付」,选套餐并付款<br>
+  ② 付完页面直接显示 <code>wpk_</code> key(也可到
+  <a href=/buy/aikey>订单查询</a>用订单号取回)<br>
+  ③ 打开程序目录 .env,加一行 <code>LLM_KEY=wpk_你的key</code><br>
+  ④ 回控制台点「重启服务」,AI 仿写即走这张 key 的额度</p>
+  <p class=mut><b>不需要安装包、不需要卡密激活、不绑机器码。</b></p>"""
+    else:
+        flow_html = """<p class=mut>
+  ① 购买获得卡密(20 位)<br>
+  ② 下载安装包并解压,双击「启动」按提示初始化<br>
+  ③ 首次启动输入卡密激活(绑定本机,一卡一机)<br>
+  ④ 换电脑:在本站「查询卡密」里自助换绑(每卡 5 次)</p>""" + dl_html
+
+    # 2026-12-04:口径定为「买软件送 100 万 token/月,不够再买 key」。
+    # 包内 README 的「卡密自带额度、不用买 key」现在是对的,只是没写完
+    # 「用完之后怎么办」—— 价格表下方已写明每月额度,这里只补后半句,不重复。
+    ai_note = ("<p class=mut style='margin-bottom:0'>"
+               "<b>额度用超了、或想要一份不绑软件卡的额度</b>:到 "
+               "<a href=/buy/aikey>AI 写作额度</a> 买 <code>wpk_</code> key,"
+               "填进程序目录 <code>.env</code> 的 <code>LLM_KEY=</code>,"
+               "重启服务即生效。</p>"
+               if pid == "matrix" else "")
+
     body = f"""
 <div class=card>
   <h1>{_html.escape(p["name"])}</h1>
@@ -2620,12 +2767,7 @@ def product_page(pid: str):
 </div>{plans_html}
 <div class=card>
   <h2>使用流程</h2>
-  <p class=mut>
-  ① 购买获得卡密(20 位)<br>
-  ② 下载安装包并解压,双击「启动」按提示初始化<br>
-  ③ 首次启动输入卡密激活(绑定本机,一卡一机)<br>
-  ④ 换电脑:在本站「查询卡密」里自助换绑(每卡 5 次)</p>
-  {dl_html}
+  {flow_html}{ai_note}
   <p><a href=/console>&rarr; 已有卡密?查询状态 / 换绑</a></p>
 </div>
 <div class=card>
@@ -2652,8 +2794,11 @@ def downloads_page():
                 links += (f"<br><a style='color:#888;font-size:12px' "
                           f"href=/dl/{pid}?ver=2>"
                           f"{_html.escape(p.get('dl2_label') or '备用下载')}</a>")
+            extra = (f"<br><a style='color:#0a58ca;font-size:12px' "
+                      f"href='/guide/matrix/manual'>新版教程(2026-12-03,含独立 AI key)</a>"
+                      if pid == "matrix" else "")
             rows += (f"<tr><td>{name}</td><td>{links}</td>"
-                     f"<td><a href=/guide/{pid}>安装教程</a></td></tr>")
+                     f"<td><a href=/guide/{pid}>安装教程</a>{extra}</td></tr>")
         else:
             rows += (f"<tr><td>{name}</td>"
                      f"<td class=mut>安装包整理中</td>"
@@ -2662,11 +2807,26 @@ def downloads_page():
 <div class=card>
   <h1>下载中心</h1>
   <p class=mut>安装包不含卡密,首次启动输入购买的卡密激活。
-  不知道怎么装?每行右侧有<b>安装教程</b>,照着做即可。</p>
+  不知道怎么装?每行右侧有<b>安装教程</b>,照着做即可。<br>
+  <b>AI 额度</b>:每张软件卡每月送 100 万 token,自然月自动重置,不用另买 key;
+  用超了到 <a href=/buy/aikey>AI 写作额度</a> 买 <code>wpk_</code> key 填
+  <code>LLM_KEY=</code>。</p>
   <table>{rows}</table>
   <p><a href=/>&larr; 返回授权中心</a></p>
 </div>"""
     return _shell("下载中心", body)
+
+
+@app.get("/guide/matrix/manual")
+def matrix_manual():
+    """下载新版《安装教程.md》(2026-12-01,含控制台日常操作节),
+    供老包用户替换包内旧教程。只认固定文件名,无目录穿越面。"""
+    from fastapi.responses import FileResponse
+    f = _PRODUCT_FILE_DIR / "矩阵系统-安装教程-20261201.md"
+    if not f.is_file():
+        return _err_page("教程整理中,请联系客服", 404)
+    return FileResponse(f, filename="安装教程-20261201.md",
+                        media_type="text/markdown; charset=utf-8")
 
 
 @app.get("/guide/{pid}")
@@ -2696,7 +2856,9 @@ def dl(pid: str, request: Request, ver: int = 0):
     """下载安装包。文件名取自注册表(不收用户路径,无目录穿越面);
     文件没上传就是友好的「整理中」,不暴露服务器路径。
     2026-11-03:支持 ?ver=2 取第二下载项(dl2)。
-    2026-11-26:支持 ?ver=3 取第三下载项(dl3,PC 安装包 exe)。"""
+    2026-11-26:支持 ?ver=3 取第三下载项(dl3,PC 安装包 exe)。
+    2026-12-03:附加包(dl2/dl3)换包/下架期间回落到主包 —— 老链接不能 404,
+    也别让人下到正在被替换的半截文件。"""
     if not _rate_ok(f"dl:{_client_ip(request)}", 20):
         return _err_page("下载过于频繁,请 1 分钟后再试", 429)
     p = _PRODUCTS.get(pid)
@@ -2705,6 +2867,10 @@ def dl(pid: str, request: Request, ver: int = 0):
     fn = (p.get("dl2") if ver == 2 else
           p.get("dl3") if ver == 3 else p.get("dl")) or ""
     f = _PRODUCT_FILE_DIR / fn if fn else None
+    if (not f or not f.is_file()) and ver in (2, 3):
+        # 附加包暂缺:回落到主包(同一个软件,客户拿到照样能装)
+        fn = p.get("dl") or ""
+        f = _PRODUCT_FILE_DIR / fn if fn else None
     if not f or not f.is_file():
         return _err_page(f"「{p['name']}」安装包整理中,请联系客服获取", 404)
     from fastapi.responses import FileResponse
@@ -2712,6 +2878,95 @@ def dl(pid: str, request: Request, ver: int = 0):
     media = ("application/zip" if f.suffix.lower() == ".zip"
              else "application/octet-stream")
     return FileResponse(f, filename=f.name, media_type=media)
+
+
+@app.get("/buy/aikey")
+def buy_aikey(order_no: str = ""):
+    extra = ""
+    if order_no:
+        try:
+            with _db() as conn:
+                r = conn.execute(
+                    "SELECT status,plan,money,card_key FROM orders WHERE order_no=?",
+                    (order_no,)).fetchone()
+            if r:
+                if r["status"] == "paid":
+                    extra = ("<div class=card><h2>订单已完成 - 你的 AI key</h2>"
+                             "<p style='font-family:monospace;font-size:17px;user-select:all'>"
+                             + _html.escape(r["card_key"]) + "</p>"
+                             "<p class=mut>填入 .env 的 <code>LLM_KEY=</code> 并重启服务。"
+                             + _html.escape(r["card_key"][:8]) + "... </p></div>")
+                else:
+                    extra = ("<div class=card><p class=mut>订单 "
+                             + _html.escape(order_no) + " 状态:"
+                             + _html.escape(r["status"]) +
+                             "。支付完成后刷新本页即可看到 key。</p></div>")
+        except Exception:
+            pass
+    opts = ""
+    for code, pp in _plans_for("aikey").items():
+        opts += ('<label style="display:block;padding:8px 0">'
+                 '<input type=radio name=plan value="' + code + '" '
+                 'style="width:auto;margin:0 8px" '
+                 + ('checked' if code == "monthly" else '') + '>'
+                 '<b>' + _html.escape(pp["name"]) + '</b> · ' + pp["money"] + ' 元 · '
+                 + str(pp["days"]) + ' 天 · 每月 '
+                 + str(int(pp.get("tokens", 0)) / 10000) + ' 万 token</label>')
+    body = """<div class=card>
+  <h1>购买 AI 写作额度</h1>
+  <p class=mut>独立 key,不绑软件、不绑机器码。付款后得到
+  <code>wpk_</code> 开头的 key,填进程序目录 <code>.env</code> 的
+  <code>LLM_KEY=</code> 即可,软件卡到期或换机都不影响它。</p>
+</div>
+<div class=card>
+  <h2>选择套餐</h2>
+  <form method=post action=/buy/aikey/order>
+    """ + opts + """
+    <p style='margin-top:10px'>支付方式:
+      <select name=pay_type style="width:auto;padding:8px">
+        <option value=alipay>支付宝</option>
+        <option value=wxpay>微信支付</option>
+      </select></p>
+    <button type=submit>去支付</button>
+  </form>
+</div>
+<div class=card>
+  <h2>已付款?查订单取 key</h2>
+  <form method=get action=/buy/aikey>
+    <input name=order_no placeholder="订单号(付款后页面会显示)">
+    <button style=background:#888>查 询</button>
+  </form>
+</div>""" + extra
+    return _shell("购买 AI 额度", body)
+
+
+@app.post("/buy/aikey/order")
+async def buy_aikey_order(request: Request):
+    form = await _form(request)
+    ip = _client_ip(request)
+    if not _rate_ok("aibuy:" + ip, 20):
+        return _err_page("下单过于频繁,请稍后再试", 429)
+    plan = str(form.get("plan") or "")
+    if plan not in _plans_for("aikey"):
+        return _err_page("未知套餐", 400)
+    pay_type = str(form.get("pay_type") or "alipay")
+    if pay_type not in ("alipay", "wxpay"):
+        pay_type = "alipay"
+    try:
+        out = pay_order(PayOrderIn(plan=plan, machine_code="",
+                                   product="aikey", pay_type=pay_type), request)
+    except HTTPException as exc:
+        return _err_page(str(exc.detail), exc.status_code)
+    pay_url = str(out.get("pay_url") or "")
+    if not pay_url.startswith("http"):
+        return _err_page("支付平台未返回收银台地址,请联系客服", 502)
+    return HTMLResponse(
+        "<meta charset='utf-8'><body style='font-family:sans-serif;"
+        "text-align:center;padding-top:60px'><h2>正在跳转收银台…</h2>"
+        "<p>订单 " + _html.escape(str(out.get("order_no", ""))) + " · "
+        + _html.escape(str(out.get("money", ""))) + " 元</p>"
+        "<script>location.href=" + json.dumps(pay_url) + "</script>"
+        "<p><a href=" + _html.escape(pay_url) + ">点此手动跳转</a></p></body>")
 
 
 @app.get("/console")
@@ -2997,7 +3252,7 @@ def adminweb(request: Request):
         for pid, p in _PRODUCTS.items())
     body = _aw_dash(f"""
 <div class=card>
-  <h2>发卡</h2>
+  <h2>发卡 · 软件卡密(激活软件、绑机器)</h2>
   <form method=post action=/adminweb/issue>
     <input type=hidden name=csrf value="{csrf}">
     <table>
@@ -3024,11 +3279,7 @@ def adminweb(request: Request):
   </form>
 </div>
 <div class=card>
-  <h2>卡列表(最近 200 张)</h2>
-  {_aw_card_table(rows, csrf)}
-</div>
-<div class=card>
-  <h2>发 AI key(只买额度、不买软件的客户)</h2>
+  <h2>发 AI key · 独立 AI 额度(不买软件的客户)</h2>
   <form method=post action=/adminweb/key/issue>
     <input type=hidden name=csrf value="{csrf}">
     <table>
@@ -3051,6 +3302,11 @@ def adminweb(request: Request):
   <h3 style=margin-top:20px>AI key 列表(最近 100 条)</h3>
   {_aw_key_table(key_rows, csrf)}
 </div>
+<div class=card>
+  <h2>卡列表(最近 200 张)</h2>
+  {_aw_card_table(rows, csrf)}
+</div>
+
 <div class=card>
   <h2>审计回查</h2>
   <form method=get action=/adminweb/events>

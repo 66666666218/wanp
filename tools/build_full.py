@@ -19,11 +19,15 @@ import sys
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import launcher_exe  # noqa: E402  客户版 exe 构建(与 build_green.py 共用)
+
 ROOT = Path(__file__).resolve().parent.parent
 WORK = ROOT / "build_green"
 TEMPLATES = ROOT / "tools" / "green_templates"
-LAUNCHER = ROOT / "dist" / "launcher" / "matrix_launcher.exe"
-LAUNCHER_NAME = "矩阵控制台.exe"
+#: ★ 2026-12-03 前这里指 dist/launcher/matrix_launcher.exe —— 那是
+#:   desktop_launcher.py 打的开发机专用壳(写死 D:\code\zidongfatieyanghao),
+#:   客户解压到 D:\matrix 会「找不到项目目录」。改由 launcher_exe 提供正解。
 
 #: 由 release 提供、需要整目录替换的（runtime/browsers 不在内）
 BODY_DIRS = ["app", "config", "vendor", "web", "docs", "tools"]
@@ -77,10 +81,8 @@ def install_templates() -> None:
         if not src.is_file():
             raise SystemExit(f"模板缺失: {src}")
         shutil.copy2(src, WORK / dst_name)
-    if not LAUNCHER.is_file():
-        raise SystemExit(f"启动器 exe 缺失: {LAUNCHER}（先跑 PyInstaller）")
-    shutil.copy2(LAUNCHER, WORK / LAUNCHER_NAME)
-    # 客户目录里不该有 .env / data / logs / _q
+    dst = launcher_exe.copy_into(WORK)   # 缺 exe / 源码更新时会自动打包
+    print(f"      工作台 exe:{dst.stat().st_size / 1e6:.1f} MB")    # 客户目录里不该有 .env / data / logs / _q
     for junk in (".env", "data", "logs", "_q"):
         p = WORK / junk
         if p.is_dir():
