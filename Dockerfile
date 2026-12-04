@@ -51,7 +51,7 @@ COPY . .
 # 用阶段 1 的构建产物覆盖（源码树里 web/dist 被 gitignore，未必存在/未必最新）
 COPY --from=frontend /build/web/dist ./web/dist
 
-# 健康检查用 python urllib，不额外装 curl；这里只补回容器里缺的时区数据软链
+# TZ 生效需要系统时区数据（noble 基础镜像已带 tzdata），实机验证用 date 核对
 RUN ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime || true
 
 ENV GZH_HOME=/data \
