@@ -6,6 +6,11 @@
 data/
 outputs/
 backups/
+# qqqindao 子项目（QQ 频道采集/运营台）的运行时数据，镜像不需要
+qqqindao/data/
+qqqindao/logs/
+qqqindao/outputs/
+qqqindao/.backup_*
 
 # 凭证与授权（可能含登录态密文/密钥）
 .env
